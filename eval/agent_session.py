@@ -22,6 +22,10 @@ Return one JSON object per turn. No Markdown. Example actions:
 Supply source when changing the file. Tools act on the updated file. You can call several
 in one turn. Submit with the current or a new source and no tools when finished.
 Only these tools are available. There is no live data. Submit within the stated budget."""
+EDIT_OPTION = """You can also change job.dana by replacing a single fragment instead of supplying source.
+Use edit with the exact old text (must occur exactly once) and replacement text, for example:
+{"edit":{"old":"wrong fragment","new":"correct fragment"},"tools":[{"name":"check","arguments":{"file":"job.dana"}}]}
+Use either edit or source. Include tools or submit as usual. A rejected edit leaves the file unchanged and runs no tools."""
 
 
 @dataclass(frozen=True)
@@ -84,11 +88,40 @@ def mcp(binary, root, deadline, call=None):
     return dict(error=error, text=text)
 
 
-def parse_action(text, has_source):
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field")
+    return fields
+
+
+def replace_fragment(current, edit):
+    old, new = edit["old"], edit["new"]
+    if not old or old == new:
+        return None, "invalid"
+    start = current.find(old)
+    if start < 0:
+        return None, "missing"
+    if current.rfind(old) != start:
+        return None, "ambiguous"
+    updated = current[:start] + new + current[start + len(old):]
+    if not updated.strip() or len(updated.encode()) > MAX_SOURCE:
+        return None, "invalid"
+    return updated, "applied"
+
+
+def parse_action(text, has_source, allow_edit=False):
     try:
-        data = json.loads(text)
-        if not isinstance(data, dict) or data.keys() - {"source", "tools", "submit"}:
+        data = json.loads(text, object_pairs_hook=unique_fields if allow_edit else None)
+        if not isinstance(data, dict) or data.keys() - {"source", "tools", "submit", "edit"}:
             return None
+        edit = data.get("edit")
+        if "edit" in data:
+            if (not allow_edit or not has_source or "source" in data or not isinstance(edit, dict)
+                    or set(edit) != {"old", "new"} or not all(isinstance(v, str) for v in edit.values())):
+                return None
+            for value in edit.values():
+                value.encode()
         source = data.get("source")
         if "source" in data and (not isinstance(source, str) or not source.strip()
                                  or len(source.encode()) > MAX_SOURCE):
@@ -103,7 +136,7 @@ def parse_action(text, has_source):
                     or not isinstance(call["name"], str) or not isinstance(call["arguments"], dict)):
                 return None
         json.dumps(calls, ensure_ascii=False, allow_nan=False).encode()
-        return source, calls, submit
+        return source, calls, submit, edit
     except (ValueError, RecursionError):
         return None
 
@@ -160,7 +193,7 @@ def prepare(root, task):
 
 
 def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_feedback=False,
-             pause=False, resume=None, fresh=False):
+             pause=False, resume=None, fresh=False, allow_edit=False):
     deadline = time.monotonic() + (resume.seconds_left if resume else budget.seconds)
     job = prepare(root, task)
     tools = mcp(binary, root, deadline)
@@ -178,6 +211,8 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
                            last_tools=[c["name"] for c in trace[-1]["calls"]])
         else:
             messages = resume.messages.copy()
+            if allow_edit:
+                messages[0] = message("system", INSTRUCTIONS + "\n" + EDIT_OPTION)
             context = dict(feedback=resume.feedback)
     seen = set()
     for turn in range(len(trace) + 1, budget.turns + 1):
@@ -205,7 +240,7 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
                 return "output_token_limit"
             if len(text.encode()) > MAX_REPLY:
                 return "reply_limit"
-            action = parse_action(text, bool(drafts))
+            action = parse_action(text, bool(drafts), allow_edit)
         except (OSError, ValueError, subprocess.CalledProcessError, RecursionError):
             raise Stop("adapter_unavailable") from None
         messages.append(message("assistant", text))
@@ -213,9 +248,15 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
             event["error"] = "invalid_action"
             context = dict(error="Invalid action. Send one JSON object with tools or submit.")
             continue
-        source, calls, submit = action
+        source, calls, submit, edit = action
         if len(calls) > tools_left:
             return "tool_limit"
+        if edit is not None:
+            source, event["edit"] = replace_fragment(drafts[-1][1], edit)
+            if source is None:
+                context = dict(error=f"Edit rejected ({event['edit']}). File unchanged. "
+                               "Use a unique exact fragment or supply the complete source.")
+                continue
         if source is not None and (not drafts or source != drafts[-1][1]):
             job.write_text(source)
             drafts.append((turn, source))

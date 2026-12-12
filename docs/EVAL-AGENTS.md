@@ -60,6 +60,28 @@ The `agent-recovery-v1` report stores the shared turns once under `initial`. Sta
 
 Divide `next_edits`, `cleared` and `verified` by `pairs`. For an immediate edit, the host replays the triggering calls on that revision in a separate workspace. `cleared` requires all replays to succeed. A different error on any replay counts under `changed_error`. A missing `probe` means there was no immediate edit. A null probe means replay failed. Inspect `unavailable` and confirm the planned task and repeat coverage before interpreting results. The CLI stops on unavailable infrastructure. The [first recovery study](AGENT-RECOVERY.md) includes the recorded traces and limitations.
 
+## Compare targeted edits with whole-file replacement
+
+Use `--candidate edit` for the [targeted edit trial](AGENT-EDITS.md). Both continuations retain full history, the same draft, feedback and remaining budgets. Only the experimental continuation gets an extra instruction describing a new JSON action after the first stall. The standard runner and the default recovery comparison keep their original action set.
+
+```sh
+python3 -B eval/agent_recovery.py --adapter eval/chat_adapter.py --model "$MODEL" \
+  --candidate edit --task T01 --task T02 --task T03 --task T04 --repeats 3 \
+  --out-json build/agent-edits.json
+```
+
+The agent can still submit a complete program. To edit its latest draft it can send an action like this one.
+
+```json
+{"edit":{"old":"sum(.amunt)","new":"sum(.amount)"},"tools":[{"name":"check","arguments":{"file":"job.dana"}}]}
+```
+
+The runner applies one literal replacement only to `job.dana`. It requires one exact match, counting overlapping occurrences. An empty replacement deletes a fragment. The old string must be nonempty, the result must change and the new draft must remain nonblank and within the source limit. An action containing both `source` and `edit` is invalid. A rejected edit consumes a turn, leaves the file unchanged and runs no tools. A batch over the remaining tool budget ends the session before writing.
+
+In `agent-edit-v1` reports, compare `full` and `edit` across `complete_pairs`. The latter measures offering the option. If infrastructure fails on either path, both traces are retained and both paths are excluded from the comparison. `used_fragment` counts continuations with at least one applied fragment. `fragment_outcomes` counts individual requests that reached matching and validation. Malformed actions are recorded separately as `invalid_action`.
+
+If the first revision came after the next turn, its diagnostic replay is stored under `later_probe`. Only immediate revisions contribute to `cleared`. For either replay, `parser_edits` counts continuations with a located `E0002`. The runner compares the text at the original line number (`line_changed`) and checks whether the same parser message recurred at the identical line and column (`same_site`). These indicators count each continuation at most once. Inserting a line earlier can shift the location. The report keeps no line text, positions or fragments.
+
 ## Read a report
 
 The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each session. Check the protocol, simulation flag, guide digest, budgets, task IDs, repetition numbers and expected denominators before comparing reports. A missing run is incomplete evidence. Keep infrastructure failures visible and repeat affected conditions before drawing conclusions.

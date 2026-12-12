@@ -9,10 +9,10 @@ from unittest.mock import patch
 
 from agent_baseline import inspect_reports, unchanged_errors
 from agent_eval import PROTOCOL, TASKS, Budget, capture_guide, evaluate, simulate, summary
-from agent_recovery import compare, summarize
-from agent_session import TOOLS
+from agent_recovery import compare, parser_change, summarize
+from agent_session import EDIT_OPTION, MAX_SOURCE, TOOLS, parse_action, replace_fragment
 from chat_adapter import complete
-from phase5_mutations import wrong_answers
+from phase5_mutations import EDITS, wrong_answers
 
 BINARY = Path("target/debug/dana")
 TASK = TASKS[0]
@@ -191,6 +191,145 @@ class AgentTest(unittest.TestCase):
             self.assertNotIn(SOURCE, report.read_text())
             self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
             self.assertEqual(json.loads(report.read_text()), data)
+
+            edit_report = Path(tmp) / "edits.json"
+            subprocess.run([*cmd[:-1], edit_report, "--candidate", "edit"], stdout=subprocess.PIPE, check=True)
+            data = json.loads(edit_report.read_text())
+            self.assertEqual(data["protocol"], "agent-edit-v1")
+            self.assertEqual([s["edit_first"] for s in data["starts"]], [True, False])
+            self.assertEqual(data["summary"], summarize(data["starts"], "edit"))
+            self.assertEqual(data["summary"]["edit"]["used_fragment"], 0)
+            self.assertEqual(data["summary"]["edit"]["line_changed"], 2)
+            self.assertNotIn("fresh", data["summary"])
+
+    def test_edit_is_opt_in_and_requires_exactly_one_replacement(self):
+        action = dict(edit=dict(old="old", new="new"), submit=True)
+        self.assertIsNone(parse_action(json.dumps(action), True))
+        self.assertIsNone(parse_action(json.dumps(action), False, True))
+        for invalid in (dict(action, source=SOURCE), dict(action, path="schema.lock"),
+                        dict(action, tools=[CHECK]), dict(action, edit=None),
+                        dict(action, edit=[action["edit"]]), dict(action, edit=dict(old="a")),
+                        dict(action, edit=dict(old="a", new=0)),
+                        dict(action, edit=dict(old="a", new="x", file="dana.policy")),
+                        dict(action, edit=dict(old="a", new="\ud800"))):
+            self.assertIsNone(parse_action(json.dumps(invalid), True, True))
+        duplicate = '{"edit":{"old":"a","old":"b","new":"c"},"submit":true}'
+        self.assertIsNone(parse_action(duplicate, True, True))
+        self.assertEqual(replace_fragment("é\nx", dict(old="é\n", new="")), ("x", "applied"))
+        for source, old, new, reason in [
+            ("aaa", "aa", "b", "ambiguous"), ("a b a", "a", "b", "ambiguous"),
+            ("abc", "d", "e", "missing"), ("abc", "", "x", "invalid"),
+            ("abc", "b", "b", "invalid"), ("abc", "abc", " ", "invalid"),
+            ("abc", "a", "é" * (MAX_SOURCE // 2), "invalid"),
+        ]:
+            self.assertEqual(replace_fragment(source, dict(old=old, new=new)), (None, reason))
+
+    def test_fragment_rejections_are_atomic_and_do_not_spend_tools(self):
+        prefix = "aaa_marker "
+        actions = iter([
+            dict(source=prefix + SOURCE, tools=[CHECK]), dict(tools=[CHECK]),
+            dict(edit=dict(old="aa", new=""), tools=[CHECK]),
+            dict(edit=dict(old="missing_fragment", new=""), submit=True),
+            dict(edit=dict(old=prefix, new=""), tools=[CHECK]), dict(submit=True),
+            dict(submit=True),
+        ])
+        history = []
+
+        def agent(messages, timeout):
+            history.append(messages.copy())
+            return dict(text=json.dumps(next(actions)))
+
+        run = compare(BINARY, TASK, self.guide, agent, Budget(6, 3), True, candidate="edit")
+        self.assertEqual(history[2][1:], history[-1][1:])
+        self.assertTrue(history[2][0]["content"].endswith(EDIT_OPTION))
+        self.assertNotIn(EDIT_OPTION, history[-1][0]["content"])
+        self.assertEqual(run["full"]["status"], "check")
+        self.assertEqual(run["edit"]["status"], "verified")
+        edits = run["edit"]["trace"]
+        self.assertEqual([e.get("edit") for e in edits], ["ambiguous", "missing", "applied", None])
+        self.assertEqual([len(e["calls"]) for e in edits], [0, 0, 1, 0])
+        self.assertEqual([e["revision"] for e in edits], [1, 1, 2, 2])
+        self.assertNotIn("probe", run["edit"])
+        self.assertTrue(run["edit"]["later_probe"][0]["line_changed"])
+        self.assertFalse(run["edit"]["later_probe"][0]["same_site"])
+        self.assertNotIn(prefix, json.dumps(run))
+        self.assertNotIn("missing_fragment", json.dumps(run))
+        summary_edit = summarize([run], "edit")["edit"]
+        self.assertEqual(summary_edit["used_fragment"], 1)
+        self.assertEqual(summary_edit["next_edits"], 0)
+        self.assertEqual(summary_edit["fragment_outcomes"], {"ambiguous": 1, "missing": 1, "applied": 1})
+
+    def test_edit_fallback_and_tool_budget_before_write(self):
+        actions = iter([dict(source="bad", tools=[CHECK]), dict(tools=[CHECK]),
+                        dict(submit=True), dict(edit=dict(old="bad", new=SOURCE), tools=[TEST])])
+        run = compare(BINARY, TASK, self.guide, lambda *_: dict(text=json.dumps(next(actions))),
+                      Budget(3, 2), False, candidate="edit")
+        self.assertEqual(run["edit"]["status"], "tool_limit")
+        self.assertFalse(run["edit"]["revisions"])
+        actions = iter([dict(source="bad", tools=[CHECK]), dict(tools=[CHECK]),
+                        dict(source=SOURCE, submit=True), dict(edit=dict(old="bad", new=SOURCE), submit=True)])
+        run = compare(BINARY, TASK, self.guide, lambda *_: dict(text=json.dumps(next(actions))),
+                      Budget(3, 2), True, candidate="edit")
+        self.assertEqual(run["edit"]["status"], "verified")
+        self.assertEqual(run["full"]["status"], "turn_limit")
+        self.assertEqual(run["full"]["trace"][0]["error"], "invalid_action")
+
+    def test_edits_apply_to_the_latest_draft_and_can_submit(self):
+        actions = iter([dict(source="bad_one " + SOURCE, tools=[CHECK]), dict(tools=[CHECK]),
+                        dict(submit=True), dict(edit=dict(old="bad_one", new="bad_two"), tools=[CHECK]),
+                        dict(edit=dict(old="bad_two ", new=""), submit=True)])
+        run = compare(BINARY, TASK, self.guide, lambda *_: dict(text=json.dumps(next(actions))),
+                      Budget(4, 3), False, candidate="edit")
+        self.assertEqual(run["edit"]["status"], "verified")
+        self.assertTrue(run["edit"]["probe"][0]["same_site"])
+        totals = summarize([run], "edit")["edit"]
+        self.assertEqual(totals["fragment_outcomes"], {"applied": 2})
+        self.assertEqual(totals["used_fragment"], 1)
+        self.assertEqual(totals["cleared"], 0)
+        self.assertEqual(totals["verified"], 1)
+
+    def test_parser_comparison_uses_position_and_message_without_retaining_either(self):
+        prior = dict(error="E0002", text="error[E0002]: job.dana:2:3: expected a name\n  2 | wrong")
+        before = "one\nwrong"
+        after = "one\nnew"
+        same = dict(prior, text=prior["text"].replace("wrong", "new"))
+        self.assertEqual(parser_change(prior, same, before, after), dict(line_changed=True, same_site=True))
+        escaped = dict(prior, text=prior["text"].replace("\n", "\\n"))
+        self.assertEqual(parser_change(escaped, same, before, after), dict(line_changed=True, same_site=True))
+        for text in (prior["text"].replace("2:3", "2:4"), prior["text"].replace("name", "symbol")):
+            self.assertEqual(parser_change(prior, dict(prior, text=text), before, before + "\nextra"),
+                             dict(line_changed=False, same_site=False))
+        self.assertEqual(parser_change(dict(text="no position"), same, before, after), {})
+
+    def test_interrupted_edit_pair_keeps_trace_but_skips_both_outcomes(self):
+        actions = iter([dict(source="bad", tools=[CHECK]), dict(tools=[CHECK]),
+                        dict(source=SOURCE, submit=True)])
+
+        def agent(messages, timeout):
+            if EDIT_OPTION in messages[0]["content"]:
+                return {}
+            return dict(text=json.dumps(next(actions)))
+
+        sample = compare(BINARY, TASK, self.guide, agent, Budget(3, 2), False, candidate="edit")
+        self.assertEqual(sample["full"]["status"], "verified")
+        self.assertEqual(sample["edit"]["status"], "adapter_unavailable")
+        totals = summarize([sample], "edit")
+        self.assertEqual((totals["pairs"], totals["complete_pairs"], totals["unavailable"]), (1, 0, 1))
+        self.assertEqual(totals["full"]["verified"], 0)
+        self.assertIsNone(totals["cost_microusd"])
+
+    def test_fragment_repair_restores_reference_programs(self):
+        restored = set()
+        for task, wrong in wrong_answers(TASKS):
+            correct, mistake = EDITS[task.task_id]
+            if mistake not in wrong:
+                continue
+            with self.subTest(task=task.task_id):
+                fixed, status = replace_fragment(wrong, dict(old=mistake, new=correct))
+                self.assertEqual(status, "applied")
+                self.assertEqual(fixed, task.reference_solution)
+                restored.add(task.task_id)
+        self.assertEqual(restored, {task.task_id for task in TASKS})
 
     def test_repair_and_aggregation(self):
         repaired = self.trial(
