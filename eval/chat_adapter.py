@@ -23,9 +23,13 @@ def complete(request):
             raise ValueError("Chat request failed")
         data = json.load(response)
         usage = data.get("usage") or {}
-        return dict(text=data["choices"][0]["message"]["content"],
-                    input_tokens=usage.get("prompt_tokens"),
-                    output_tokens=usage.get("completion_tokens"))
+        choice = data["choices"][0]
+        reply = dict(text=choice["message"].get("content"),
+                     input_tokens=usage.get("prompt_tokens"),
+                     output_tokens=usage.get("completion_tokens"))
+        if choice.get("finish_reason") == "length" and not reply["text"]:
+            reply.update(text="", finish_reason="length")
+        return reply
     finally:
         connection.close()
 

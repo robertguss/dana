@@ -2,6 +2,8 @@
 
 The primary measure is **verified submissions by turn budget, out of all sessions**. A short run that ends with the wrong result is a failure. Compare time, edits and cost alongside completion. First-draft correctness is useful for diagnosing onboarding friction and has no pass threshold.
 
+The [December 2026 baseline](AGENT-BASELINE.md) records the first live comparison and its limitations.
+
 ## Run the offline rehearsal
 
 Use the [synthetic grader prerequisites](EVAL-PHASE5.md), including PostgreSQL and PyArrow. From the repository root, choose a fresh output path.
@@ -35,6 +37,8 @@ python3 -B eval/agent_baseline.py build/agent-baseline.json
 For separate providers, run the same command once per model with its own configuration and output file. Preselect the models, versions, provider settings, budget and task set. Record the checkout commit and build with the report. A complete baseline contains 108 sessions, 36 per model. Each starts with a fresh conversation and workspace. The public regression tasks can be familiar to models and are unsuitable for held-out claims.
 
 `--max-output-tokens` requests a per-response `max_tokens` limit from the adapter. Omit it to keep the provider default. Confirm support before a trial. This setting alone cannot cap total spend. Count input tokens, reasoning and repeated calls in the cost budget.
+
+When the chat endpoint reports `finish_reason: length` and returns no usable text, the runner records the response as one turn and ends the session with `output_token_limit`. Keep it in the denominator. A missing provider response remains an infrastructure failure.
 
 Pass one combined report or several report paths to the [baseline checker](../eval/agent_baseline.py). It verifies three distinct model IDs, task and repeat coverage, a common guide digest and budgets, turn and draft consistency, and recomputed summaries. It exits nonzero for incomplete evidence, including unavailable infrastructure. Check family independence and provider configuration separately. Preserve failed requests when a provider outage requires a fresh run.
 

@@ -181,6 +181,21 @@ class AgentTest(unittest.TestCase):
             self.assertEqual(json.loads(conn.request.call_args.kwargs["body"]), request)
             conn.close.assert_called_once()
 
+    def test_token_limit_without_text_is_a_model_outcome(self):
+        sample = b'{"choices":[{"message":{"content":null},"finish_reason":"length"}],"usage":{"completion_tokens":4096}}'
+        with patch.dict("os.environ", DANA_EVAL_CHAT_URL="https://example.org/chat"), \
+                patch("chat_adapter.HTTPSConnection") as client:
+            response = io.BytesIO(sample)
+            response.status = 200
+            client.return_value.getresponse.return_value = response
+            reply = complete(dict(model="mock", messages=[], max_tokens=4096))
+        run = evaluate(BINARY, TASK, self.guide, lambda *_: reply, Budget())
+        self.assertEqual(run["status"], "output_token_limit")
+        self.assertEqual(run["turns"], 1)
+        self.assertEqual(run["trace"][0]["finish_reason"], "length")
+        self.assertEqual(summary([run], 20)["output_tokens"], 4096)
+        self.assertEqual(run["revisions"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

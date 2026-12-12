@@ -150,6 +150,9 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts):
                 event[key] = value
             text = reply["text"]
             trace.append(event)
+            if reply.get("finish_reason") == "length" and not text:
+                event["finish_reason"] = "length"
+                return "output_token_limit"
             if len(text.encode()) > MAX_REPLY:
                 return "reply_limit"
             action = parse_action(text, bool(drafts))
