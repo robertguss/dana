@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use super::{LowerState, PlanMeta};
 use crate::{
+    discover::catalog::entry_tags_within_grant,
     frontend::{
         Diagnostic, Span,
         ast::*,
@@ -23,35 +24,46 @@ fn sort_wire_set(xs: &mut Vec<String>) {
     xs.dedup();
 }
 
+fn source_target_and_label(s: &SourceDecl) -> (Target, String) {
+    match &s.input {
+        InputSpec::Db { conn, table, .. } => (
+            Target::Db(conn.name.clone(), table.clone()),
+            format!("db {} \"{table}\"", conn.name),
+        ),
+        InputSpec::File { path, .. } => (Target::File(path.clone()), format!("file \"{path}\"")),
+    }
+}
+
+fn lookup_source_lock<'a>(s: &SourceDecl, lock: &'a SchemaLock) -> Option<&'a EntryLock> {
+    match &s.input {
+        InputSpec::Db { conn, table, .. } => lock.lookup_db(&conn.name, table),
+        InputSpec::File { path, .. } => lock.lookup_file(path),
+    }
+}
+
+fn read_denied_diag(span: Span, label: &str) -> Diagnostic {
+    Diagnostic::new(
+        "E0203",
+        Some(span),
+        format!("missing or insufficient allow read grant for {label}"),
+    )
+}
+
 pub(super) fn precheck_source_grants(
     source_decls: &[&SourceDecl],
     policy: &Policy,
+    lock: Option<&SchemaLock>,
 ) -> Result<(), Diagnostic> {
     for s in source_decls {
-        match &s.input {
-            InputSpec::Db { conn, table, .. } => {
-                let target = Target::Db(conn.name.clone(), table.clone());
-                if !policy.read.contains_key(&target) {
-                    return Err(Diagnostic::new(
-                        "E0203",
-                        Some(s.span),
-                        format!(
-                            "missing or insufficient allow read grant for db {} \"{table}\"",
-                            conn.name
-                        ),
-                    ));
-                }
-            }
-            InputSpec::File { path, .. } => {
-                let target = Target::File(path.clone());
-                if !policy.read.contains_key(&target) {
-                    return Err(Diagnostic::new(
-                        "E0203",
-                        Some(s.span),
-                        format!("missing or insufficient allow read grant for file \"{path}\""),
-                    ));
-                }
-            }
+        let (target, label) = source_target_and_label(s);
+        let Some(grant_tags) = policy.read.get(&target) else {
+            return Err(read_denied_diag(s.span, &label));
+        };
+        if let Some(lk) = lock
+            && let Some(entry) = lookup_source_lock(s, lk)
+            && !entry_tags_within_grant(entry, grant_tags)
+        {
+            return Err(read_denied_diag(s.span, &label));
         }
     }
     Ok(())
@@ -340,7 +352,16 @@ pub(super) fn build_source(
     s: &SourceDecl,
     schema: &SchemaDecl,
     lock: &EntryLock,
+    policy: &Policy,
 ) -> Result<Source, Diagnostic> {
+    let (target, label) = source_target_and_label(s);
+    if !policy
+        .read
+        .get(&target)
+        .is_some_and(|grant_tags| entry_tags_within_grant(lock, grant_tags))
+    {
+        return Err(read_denied_diag(s.span, &label));
+    }
     if schema.fields.is_empty() {
         return Err(Diagnostic::new(
             "E0203",

@@ -272,7 +272,20 @@ test \"pseudonymize and shuffle parity\" {{
     assert_eq!(sum.passed, 1);
 
     let live = live_env_for(&unit.program, &unit.fixture_environments()[0])?;
-    let req = unit.to_request(live, false);
+    let denied_req = unit.to_request(live.clone(), false);
+    let denied_wire = encode(&denied_req);
+    let denied_path = temp_dir.join("pseudo_shuffle_denied.ir");
+    fs::write(&denied_path, &denied_wire).map_err(|e| e.to_string())?;
+    let o_denied = encode(&dana_core::oracle::eval(denied_req));
+    let l_denied = Command::new(lean_bin)
+        .arg("eval")
+        .arg(&denied_path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(o_denied.starts_with(b"(error 2.1 denied ") && l_denied.status.code() == Some(1));
+    assert_eq!(l_denied.stdout, o_denied);
+
+    let req = unit.to_request(live, true);
     let wire_bytes = encode(&req);
     let roundtrip: Request =
         decode(&wire_bytes).map_err(|c| format!("pseudo wire decode: {c:?}"))?;

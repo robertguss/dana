@@ -175,7 +175,7 @@ def annotations (fields : List Field) (t : ScalarTy) (term : Term) (children : L
   match term with
   | .if c .. | .bin .and c _ | .bin .or c _ | .bin .default c _ => return (l,f.join c.label,g)
   | .un op x =>
-    let outL := if (op == .validateToken && !t.nullable) || isTryParse op then ⟨l.tags,x.failure.trust⟩ else l
+    let outL := if (op == .validateToken && !t.nullable) || (isTryParse op && !x.ty.nullable) then ⟨l.tags,x.failure.trust⟩ else l
     let outF := if op == .validateToken || unaryArithFallible op x.ty.base then f.join l else f
     return (outL,outF,g)
   | .bucket .. | .round .. => return (l,f.join l,g)

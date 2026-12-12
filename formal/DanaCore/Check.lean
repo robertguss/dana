@@ -27,7 +27,7 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
     let db := match s.ty.adapter with | .db .. => true | _ => false
     let a := t.all
     let outcome := admissionOutcome s
-    require (a.within p.tags && t.outcome == outcome)
+    require (t.outcome == outcome)
     for k in s.keys do
       require (!k.isEmpty)
       discard <| t.labels k
@@ -42,6 +42,7 @@ def checkSource (p : Program) (i : Nat) (s : Source) (ctx : Option Context) : Ex
         | .db d n => Target.db d n
         | .file path _ => Target.file path
       unless c.grants.any (fun | .allowRead x ts => target == x && a.within ts | _ => false) do throw .denied
+    require (a.within p.tags)
 
 def asciiLower (s : String) : String :=
   s.map fun c => if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
@@ -127,21 +128,39 @@ def sinkControlTrusted (s : Sink) : Bool :=
 def controlTrusted (p : Program) : Bool :=
   p.sources.all sourceControlTrusted && p.plans.all (planControlTrusted p) && p.sinks.all sinkControlTrusted
 
-def approvedTags (ctx : Option Context) : TagSet :=
+def planAncestors (p : Program) (plan : Nat) : List Nat := Id.run do
+  let mut needed := if plan < p.plans.length then [plan] else []
+  for (q,i) in p.plans.zipIdx.reverse do
+    if needed.contains i then needed := q.op.parents ++ needed
+  return needed.eraseDups
+
+def sinkClearedTags (p : Program) (ctx : Option Context) (plan : Nat) : TagSet :=
   match ctx with
   | none => []
-  | some c => ((c.approvals.flatMap fun (_,_,ts) => ts).filter (· != "secret")).eraseDups.mergeSort
+  | some c =>
+    let anc := planAncestors p plan
+    let approved := c.approvals.filter fun (idx,reason,_) =>
+      anc.contains idx &&
+      match p.plans[idx]?.bind fun q => releasePoint q.op with
+      | some (_,expected) => expected == reason
+      | none => false
+    ((approved.flatMap fun (_,_,ts) => ts).filter (· != "secret")).eraseDups.mergeSort
 
-def residualOutcome (p : Program) (ctx : Option Context) : Label :=
-  (jobOutcome p).clear (approvedTags ctx)
+def sinkResidualOutcome (p : Program) (ctx : Option Context) (plan : Nat) : Label :=
+  (jobOutcome p).clear (sinkClearedTags p ctx plan)
 
 def verifySink (p : Program) (s : Sink) (ctx : Option Context) : Except Code Unit := do
   let t := s.ty.input
   require (identifier s.name && p.plans[s.plan]?.map Plan.ty == some t && subsetNames s.ty.allows p.tags)
   let jobOut := jobOutcome p
-  let resOut := residualOutcome p ctx
+  let resOut := sinkResidualOutcome p ctx s.plan
   let l := t.all.join resOut
-  if s.ty.destination == .stdout then return ← require s.ty.allows.isEmpty
+  if s.ty.destination == .stdout then
+    require s.ty.allows.isEmpty
+    if let some c := ctx then
+      if (!l.tags.isEmpty || !c.approvals.isEmpty || !jobOut.tags.isEmpty) && !c.exportEnabled then
+        throw .denied
+    return ()
   let (target,protectedDest) ← (match s.ty.destination with
     | .stdout => throw .invalid
     | .file path priv sanitize => do

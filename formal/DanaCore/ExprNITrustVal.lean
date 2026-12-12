@@ -95,21 +95,31 @@ theorem expr_ni_trust_val {fs r₁ r₂ e path v₁ v₂}
           have eqx := ih x hx hsub xtr (exprVal_un_arg veq) ex₁ ex₂
           subst eqx; rw [ev₁] at ev₂; cases ev₂; rfl
       · by_cases htp : isTryParse op = true
-        · cases eu₁ : unary op vx₁.payload with
-          | error _ => simp only [eu₁] at ev₁; cases ev₁
-          | ok p₁ =>
-            cases eu₂ : unary op vx₂.payload with
-            | error _ => simp only [eu₂] at ev₂; cases ev₂
-            | ok p₂ =>
-              simp only [eu₁,Except.map] at ev₁; cases ev₁
-              simp only [eu₂,Except.map] at ev₂; cases ev₂
-              have hnv : (op == .validateToken) = false := beq_false_of_ne hv
-              have hf := congrArg (List.filter fun pair => pair.1 == path) veq
-              rw [exprValidations,exprValidations] at hf
-              simp only [hnv,Bool.false_eq_true,↓reduceIte,htp,ex₁,ex₂,eu₁,eu₂,List.filter_append,
-                filter_exact_child (exprValidations_prefix _ _ _),List.nil_append,List.filter_cons,
-                beq_self_eq_true,List.filter_nil,List.cons.injEq,Prod.mk.injEq,Except.ok.injEq] at hf
-              rw [hf.1.2]
+        · cases hnull : x.ty.nullable with
+          | false =>
+            cases eu₁ : unary op vx₁.payload with
+            | error _ => simp only [eu₁] at ev₁; cases ev₁
+            | ok p₁ =>
+              cases eu₂ : unary op vx₂.payload with
+              | error _ => simp only [eu₂] at ev₂; cases ev₂
+              | ok p₂ =>
+                simp only [eu₁,Except.map] at ev₁; cases ev₁
+                simp only [eu₂,Except.map] at ev₂; cases ev₂
+                have hnv : (op == .validateToken) = false := beq_false_of_ne hv
+                have hf := congrArg (List.filter fun pair => pair.1 == path) veq
+                rw [exprValidations,exprValidations] at hf
+                simp only [hnv,Bool.false_eq_true,↓reduceIte,htp,hnull,Bool.not_false,Bool.and_true,
+                  ex₁,ex₂,eu₁,eu₂,List.filter_append,filter_exact_child (exprValidations_prefix _ _ _),
+                  List.nil_append,List.filter_cons,beq_self_eq_true,List.filter_nil,List.cons.injEq,
+                  Prod.mk.injEq,Except.ok.injEq] at hf
+                rw [hf.1.2]
+          | true =>
+            have hnv : (op == .validateToken) = false := beq_false_of_ne hv
+            simp [annotations,exprChildren,hnv,hnull] at hann
+            obtain ⟨rfl,_,_⟩ := hann
+            have xtr : x.label.trust = .trusted := by simpa using tr
+            have eqx := ih x hx hsub xtr (exprVal_un_arg veq) ex₁ ex₂
+            subst eqx; rw [ev₁] at ev₂; cases ev₂; rfl
         · have hnv : (op == .validateToken) = false := beq_false_of_ne hv
           have hntp : isTryParse op = false := Bool.eq_false_iff.mpr htp
           simp [annotations,exprChildren,hnv,hntp] at hann

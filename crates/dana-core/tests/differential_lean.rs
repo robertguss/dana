@@ -582,6 +582,8 @@ mod coverage;
 mod gaps_ops;
 #[path = "differential_lean/gaps_security.rs"]
 mod gaps_security;
+#[path = "differential_lean/remediation_r1.rs"]
+mod remediation_r1;
 #[path = "differential_lean/slice1b.rs"]
 mod slice1b;
 #[path = "differential_lean/slice1c.rs"]

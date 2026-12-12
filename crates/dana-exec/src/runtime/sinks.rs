@@ -46,7 +46,10 @@ pub enum CommittedEffect {
         batches: Vec<ColumnBatch>,
     },
     Postgres(PostgresUpsertTx),
-    Stdout(String),
+    Stdout {
+        text: String,
+        withheld: bool,
+    },
 }
 
 pub struct PendingCommits {
@@ -95,10 +98,9 @@ impl PendingCommits {
         mut self,
         sink_names: &[String],
         requires_export: bool,
-        withhold_stdout: bool,
     ) -> Result<String, CommitFailure> {
         let mut out = String::new();
-        let mut has_stdout = false;
+        let mut has_visible_stdout = false;
         let effects = std::mem::take(&mut self.effects);
         for (idx, maybe_eff) in effects.into_iter().enumerate() {
             let sink = sink_names.get(idx).cloned();
@@ -160,17 +162,17 @@ impl PendingCommits {
                         return Err(CommitFailure { sink, detail: e });
                     }
                 }
-                CommittedEffect::Stdout(txt) => {
-                    has_stdout = true;
-                    if !withhold_stdout {
-                        out.push_str(&txt);
+                CommittedEffect::Stdout { text, withheld } => {
+                    if !withheld {
+                        has_visible_stdout = true;
+                        out.push_str(&text);
                     }
                 }
             }
         }
         self.committed = true;
         self.created_tmps.clear();
-        if withhold_stdout || (requires_export && !has_stdout) {
+        if requires_export && !has_visible_stdout {
             Ok("ok\n".to_owned())
         } else {
             Ok(out)
@@ -640,7 +642,10 @@ impl LiveSinkWriter for RuntimeSinkWriter {
             } => {
                 let _ = sink_name;
                 if *withhold_stdout {
-                    CommittedEffect::Stdout(String::new())
+                    CommittedEffect::Stdout {
+                        text: String::new(),
+                        withheld: true,
+                    }
                 } else {
                     if !*hide_rows && *sort_rows {
                         rows_buf.sort();
@@ -648,7 +653,10 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                             buf.push_str(&line);
                         }
                     }
-                    CommittedEffect::Stdout(std::mem::take(buf))
+                    CommittedEffect::Stdout {
+                        text: std::mem::take(buf),
+                        withheld: false,
+                    }
                 }
             }
         };
