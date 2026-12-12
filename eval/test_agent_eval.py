@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_eval import TASKS, Budget, capture_guide, evaluate, simulate, summary
+from agent_baseline import inspect_reports, unchanged_errors
+from agent_eval import PROTOCOL, TASKS, Budget, capture_guide, evaluate, simulate, summary
 from agent_session import TOOLS
 from chat_adapter import complete
 from phase5_mutations import wrong_answers
@@ -64,6 +65,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(totals["median_edits_completed"], 1)
         self.assertEqual(totals["median_turns_to_working_draft_completed"], 2.5)
         self.assertEqual(totals["repeated_errors"], {"E0002": 1})
+        self.assertEqual(unchanged_errors(repaired), {"E0002": 1})
         self.assertEqual(totals["tool_calls"], {"check": 4, "test": 3})
         self.assertEqual(totals["cost_microusd"], 105)
         self.assertEqual(totals["input_tokens"], 350)
@@ -129,19 +131,42 @@ class AgentTest(unittest.TestCase):
                 "import json, sys\n"
                 "request = json.load(sys.stdin)\n"
                 "assert len(request['messages']) == 2\n"
+                "assert request['max_tokens'] == 4096\n"
                 f"source = {SOURCE!r} if request['model'] == 'a' else 'invalid'\n"
                 "json.dump(dict(text=json.dumps(dict(source=source, submit=True))), sys.stdout)\n"
             )
             cmd = [sys.executable, "-B", "eval/agent_eval.py", "--adapter", adapter,
                    "--model", "a", "--model", "b", "--repeats", "2", "--task", "T01",
-                   "--out-json", report]
+                   "--max-output-tokens", "4096", "--out-json", report]
             subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
             data = json.loads(report.read_text())
             self.assertFalse(data["simulated"])
+            self.assertEqual(data["max_tokens"], 4096)
             self.assertEqual(data["models"]["a"]["summary"]["verified"], 2)
             self.assertEqual(data["models"]["b"]["summary"]["terminal_statuses"], {"check": 2})
             self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
             self.assertEqual(json.loads(report.read_text()), data)
+
+    def test_baseline_coverage(self):
+        trial = self.trial(dict(source=SOURCE, submit=True))
+        runs = [dict(trial, task=t.task_id, repeat=n) for t in TASKS for n in (1, 2, 3)]
+        group = dict(sessions=runs, summary=summary(runs, 20))
+        report = dict(protocol=PROTOCOL, simulated=False, repeats=3, budget=dict(turns=20),
+                      max_tokens=4096, guide_sha256="test", models=dict(a=group, b=group))
+        other = dict(report, models=dict(c=group))
+        self.assertEqual(inspect_reports([report, other])["a"]["summary"]["verified"], 36)
+        for change in (dict(simulated=True), dict(max_tokens=8192), dict(guide_sha256="different"),
+                       dict(repeats=1), dict(models={}), dict(models=dict(a=group))):
+            with self.assertRaises(ValueError):
+                inspect_reports([report, dict(other, **change)])
+        runs[0] = dict(runs[0], status="adapter_unavailable")
+        with self.assertRaisesRegex(ValueError, "summary"):
+            inspect_reports([report, other])
+        group["summary"] = summary(runs, 20)
+        self.assertEqual(inspect_reports([report, other])["c"]["unavailable"], 1)
+        runs[0] = runs[1]
+        with self.assertRaisesRegex(ValueError, "per task"):
+            inspect_reports([report, other])
 
     def test_chat_mapping(self):
         sample = b'{"choices":[{"message":{"content":"answer"}}],"usage":{"prompt_tokens":32}}'

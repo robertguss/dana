@@ -101,12 +101,15 @@ def main():
     parser.add_argument("--repeats", type=positive, default=1)
     parser.add_argument("--max-turns", type=positive, default=Budget.turns)
     parser.add_argument("--max-tools", type=positive, default=Budget.tools)
+    parser.add_argument("--max-output-tokens", type=positive)
     parser.add_argument("--seconds", type=positive, default=Budget.seconds)
     parser.add_argument("--dana-bin", type=Path, default=Path("target/debug/dana"))
     parser.add_argument("--out-json", type=Path, required=True)
     args = parser.parse_args()
     if bool(args.model) != bool(args.adapter):
         parser.error("supply --model only with --adapter and at least once for live runs")
+    if args.simulate and args.max_output_tokens is not None:
+        parser.error("--max-output-tokens requires a model adapter")
     models = args.model or ["scripted-repair"]
     if len(set(models)) != len(models):
         parser.error("duplicate model, use --repeats")
@@ -117,6 +120,8 @@ def main():
     tasks = [t for t in TASKS if not args.task or t.task_id in args.task]
     report = dict(protocol=PROTOCOL, simulated=args.simulate, guide_sha256=digest,
                   budget=asdict(budget), repeats=args.repeats, models={})
+    if args.max_output_tokens is not None:
+        report["max_tokens"] = args.max_output_tokens
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     if args.out_json.exists():
         parser.error("choose a new --out-json path")
@@ -125,7 +130,9 @@ def main():
             runs = []
             for repeat in range(1, args.repeats + 1):
                 for task in tasks:
-                    agent = simulate(task) if args.simulate else partial(adapter_turn, args.adapter.resolve(), model)
+                    agent = simulate(task) if args.simulate else partial(
+                        adapter_turn, args.adapter.resolve(), model, max_tokens=args.max_output_tokens
+                    )
                     result = evaluate(args.dana_bin, task, guide, agent, budget)
                     runs.append(dict(repeat=repeat, **result))
                     totals = summary(runs, budget.turns)

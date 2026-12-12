@@ -42,8 +42,11 @@ def remaining(deadline):
     return seconds
 
 
-def adapter_turn(executable, model, messages, timeout):
-    request = json.dumps(dict(model=model, messages=messages))
+def adapter_turn(executable, model, messages, timeout, *, max_tokens=None):
+    payload = dict(model=model, messages=messages)
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    request = json.dumps(payload)
     command = [sys.executable, "-I", executable] if executable.suffix == ".py" else [executable]
     allowed_env = ("PATH", "DANA_EVAL_API_KEY", "DANA_EVAL_CHAT_URL")
     with tempfile.TemporaryDirectory() as work:

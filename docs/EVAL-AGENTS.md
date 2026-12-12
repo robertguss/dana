@@ -28,10 +28,15 @@ Start with one task to verify the provider, response format and context size. Fo
 ```sh
 python3 -B eval/agent_eval.py --adapter eval/chat_adapter.py \
   --model "$MODEL_A" --model "$MODEL_B" --model "$MODEL_C" \
-  --repeats 3 --out-json build/agent-baseline.json
+  --repeats 3 --max-output-tokens 4096 --out-json build/agent-baseline.json
+python3 -B eval/agent_baseline.py build/agent-baseline.json
 ```
 
 For separate providers, run the same command once per model with its own configuration and output file. Preselect the models, versions, provider settings, budget and task set. Record the checkout commit and build with the report. A complete baseline contains 108 sessions, 36 per model. Each starts with a fresh conversation and workspace. The public regression tasks can be familiar to models and are unsuitable for held-out claims.
+
+`--max-output-tokens` requests a per-response `max_tokens` limit from the adapter. Omit it to keep the provider default. Confirm support before a trial. This setting alone cannot cap total spend. Count input tokens, reasoning and repeated calls in the cost budget.
+
+Pass one combined report or several report paths to the [baseline checker](../eval/agent_baseline.py). It verifies three distinct model IDs, task and repeat coverage, a common guide digest and budgets, turn and draft consistency, and recomputed summaries. It exits nonzero for incomplete evidence, including unavailable infrastructure. Check family independence and provider configuration separately. Preserve failed requests when a provider outage requires a fresh run.
 
 ## Read a report
 
@@ -41,6 +46,7 @@ The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each
 - `verified_by_turn` counts correct final submissions by turns 1, 3, 5, 10, 20 and the configured limit, up to that limit. Divide by `sessions`. Inspect `terminal_statuses` for failures, especially `output_mismatch` when the author's checks passed. Exhausting a budget without submission counts as unfinished even if an earlier draft worked.
 - `first_verified_draft_by_turn` counts sessions that produced a working draft by each cutoff. A gap between this and submission can reflect useful verification, a later regression or unnecessary work. Inspect the turn trace before changing a tool. `first_draft_verified` is out of `sessions_with_drafts`.
 - Medians ending in `_completed` cover successful submissions only. `author_ms` includes agent and tool time and excludes independent grading. Each trace records draft changes, tool names, errors, timing and available usage. A repeated error means the same code appeared on consecutive drafts, counted once per pair. It can have different causes.
+- The baseline checker also counts `unchanged_error_turns`. A code counts once per later turn if the same tool already returned that code on the current source. An edit resets this history. Arguments can differ and the same code can describe several causes. Use these counts to find sessions worth examining.
 - The report omits source, raw provider replies, arguments, diagnostic text, credentials and grader data. Token and cost totals are null when unavailable. A failed adapter or unavailable grader calls for investigation. The CLI exits nonzero on infrastructure failures and failed rehearsals. Model mistakes are measured outcomes.
 
 For example, if several agents encounter the same diagnostic across consecutive revisions, check the guide and reproduce the issue on a synthetic task. Change one thing, repeat the trials with fixed budgets and compare verified completion, wrong submissions and costs. Confirm any improvement on fresh tasks before treating it as a general result.
