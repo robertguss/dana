@@ -241,7 +241,7 @@ def exprValidations (path : List Nat) (row : List (String × Value)) (e : Expr) 
           | .ok (.text s) => prior ++ [(path,.ok (.text s))]
           | .error code => prior ++ [(path,.error code)]
           | _ => prior
-      else if isTryParse op then
+      else if isTryParse op && !x.ty.nullable then
         match evalExpr row x with
         | .error _ => prior
         | .ok v =>

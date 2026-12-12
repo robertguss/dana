@@ -75,7 +75,7 @@ pub fn lower_pre_clearance(
     let ir_budget = IrBudget::default();
     check_all_fns(&fns, &ir_budget)?;
     lower_sources::check_unused_schema_constraints(&schemas, &source_decls, &fns, &ir_budget)?;
-    lower_sources::precheck_source_grants(&source_decls, policy)?;
+    lower_sources::precheck_source_grants(&source_decls, policy, lock)?;
 
     let has_db_sink = sink_decls
         .iter()
@@ -101,7 +101,7 @@ pub fn lower_pre_clearance(
             .copied()
             .ok_or_else(|| Diagnostic::new("E0101", Some(s.schema.span), "unknown schema"))?;
         let lock_entry = lower_sources::lock_entry_for_source(s, lock)?;
-        let ir_src = lower_sources::build_source(s, schema, lock_entry)?;
+        let ir_src = lower_sources::build_source(s, schema, lock_entry, policy)?;
         ir_sources.push(ir_src);
         source_spans.push(s.span);
         source_schema_decls.push(schema);

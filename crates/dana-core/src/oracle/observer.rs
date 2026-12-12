@@ -101,15 +101,18 @@ pub fn observe_released(
     clearance: &TagSet,
     agent: bool,
 ) -> Transcript {
-    if !integrity::residual_outcome(p, Some(ctx)).within(clearance) {
+    if integrity::job_outcome(p).within(clearance) {
+        return observe(p, result, clearance, agent);
+    }
+    if !ctx.export_enabled
+        || !p
+            .sinks
+            .iter()
+            .any(|s| integrity::sink_residual_outcome(p, Some(ctx), s.plan).within(clearance))
+    {
         return Transcript::Withheld;
     }
     match result {
-        Result::Error(code, l)
-            if integrity::job_outcome(p).within(clearance) && l.within(clearance) =>
-        {
-            Transcript::Failure(*code)
-        }
         Result::Error(..) => Transcript::Withheld,
         Result::Ok(_, intents, tests) => {
             let mut outputs = vec![];
@@ -117,7 +120,9 @@ pub fn observe_released(
                 let Some(s) = p.sinks.get(*i) else {
                     return Transcript::Withheld;
                 };
-                if let Some(values) = render_bag(&s.ty.1, rows, clearance, agent) {
+                if integrity::sink_residual_outcome(p, Some(ctx), s.plan).within(clearance)
+                    && let Some(values) = render_bag(&s.ty.1, rows, clearance, agent)
+                {
                     outputs.push((*i, values));
                 }
             }

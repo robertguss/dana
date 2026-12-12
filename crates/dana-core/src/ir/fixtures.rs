@@ -47,7 +47,15 @@ pub fn sink_steps(p: &Program) -> BTreeSet<usize> {
     ancestors(p, p.sinks.iter().map(|sink| sink.plan).collect())
 }
 
-fn ancestors(p: &Program, mut needed: BTreeSet<usize>) -> BTreeSet<usize> {
+pub fn plan_ancestors(p: &Program, plan: usize) -> BTreeSet<usize> {
+    let mut needed = BTreeSet::new();
+    if plan < p.plans.len() {
+        needed.insert(plan);
+    }
+    ancestors(p, needed)
+}
+
+pub(crate) fn ancestors(p: &Program, mut needed: BTreeSet<usize>) -> BTreeSet<usize> {
     for i in (0..p.plans.len()).rev() {
         if needed.contains(&i) {
             needed.extend(p.plans[i].1.parents())

@@ -125,9 +125,15 @@ def observeIntent (handle : Payload → String) (L : TagSet) (p : Program) (x : 
   p.sinks[x.sink]?.bind fun s =>
     (observeRows handle L s.ty.input x.rows).map fun rows => (x.sink,rows)
 
-def observeReleasedIntent (handle : Payload → String) (L : TagSet) (p : Program) (x : Intent) :=
+def observeReleasedIntent (handle : Payload → String) (L : TagSet) (p : Program) (ctx : Option Context)
+    (x : Intent) :=
   p.sinks[x.sink]?.bind fun s =>
-    (observeBag handle L s.ty.input x.rows).map fun rows => (x.sink,rows)
+    if (sinkResidualOutcome p ctx s.plan).within L then
+      (observeBag handle L s.ty.input x.rows).map fun rows => (x.sink,rows)
+    else none
+
+def hasVisibleSinkOutcome (p : Program) (ctx : Option Context) (L : TagSet) : Bool :=
+  p.sinks.any fun s => (sinkResidualOutcome p ctx s.plan).within L
 
 def transcript (handle : Payload → String) (L : TagSet) (p : Program) (r : Result) : Transcript :=
   if !(jobOutcome p).within L then .withheld else
@@ -137,11 +143,15 @@ def transcript (handle : Payload → String) (L : TagSet) (p : Program) (r : Res
 
 def releasedTranscript (handle : Payload → String) (L : TagSet) (p : Program) (ctx : Option Context)
     (r : Result) : Transcript :=
-  if !(residualOutcome p ctx).within L then .withheld else
-  match r with
-  | .error code label =>
-    if (jobOutcome p).within L && label.within L then .failure code else .withheld
-  | .ok _ intents tests => .success (intents.filterMap (observeReleasedIntent handle L p)) tests
+  if (jobOutcome p).within L then transcript handle L p r
+  else match ctx with
+    | none => .withheld
+    | some c =>
+      if !c.exportEnabled || !hasVisibleSinkOutcome p (some c) L then .withheld
+      else match r with
+        | .error .. => .withheld
+        | .ok _ intents tests =>
+          .success (intents.filterMap (observeReleasedIntent handle L p (some c))) tests
 
 def observe (handle : Payload → String) (L : TagSet) (p : Program) (run : Execution) :=
   transcript handle L p run.result

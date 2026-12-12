@@ -511,55 +511,62 @@ theorem released_observer_noninterference (handle : Payload → String) (L : Tag
     observeReleased handle L p (some ctx) (execute ⟨p,ctx,a,tests⟩) =
       observeReleased handle L p (some ctx) (execute ⟨p,ctx,b,tests⟩) := by
   unfold observeReleased releasedTranscript
-  rw [hres₁,hres₂]
-  cases hvis : (residualOutcome p (some ctx)).within L with
-  | false => rfl
+  cases hjob : (jobOutcome p).within L with
   | true =>
-    simp only [Bool.not_true,Bool.false_eq_true,↓reduceIte]
-    have extract : ∀ (env : Environment) (srcs : List SourceResult)
-        (os : List (Nat × Rows)) (is : List Intent) (ts : List Bool),
-        prepareSources p env = some srcs →
-        (execute ⟨p,ctx,env,tests⟩).result = .ok os is ts →
-        (∃ l d, stage (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).bags 0 p.sinks l = .ok (is,d)) ∧
-          ts = p.tests.map (fun _ => true) := by
-      intro env srcs os is ts hprep hres
-      unfold execute at hres
-      rw [checked] at hres; dsimp only at hres
-      split at hres
-      · cases hres
-      · rw [hprep] at hres; dsimp only at hres
-        unfold finish materialize at hres
-        cases hst : (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).status with
-        | error e => simp only [hst,Except.map] at hres; cases hres
-        | ok l =>
-          simp only [hst,Except.map] at hres
-          split at hres
-          · cases hres
-          · rename_i is' d' hstg
+    simp only [↓reduceIte]
+    exact observer_noninterference handle L p ctx tests a b x y checked left right same perms macs
+  | false =>
+    simp only [Bool.false_eq_true,↓reduceIte]
+    rw [hres₁,hres₂]
+    cases hgate : (!ctx.exportEnabled || !hasVisibleSinkOutcome p (some ctx) L) with
+    | true => rfl
+    | false =>
+      simp only [Bool.false_eq_true,↓reduceIte]
+      have extract : ∀ (env : Environment) (srcs : List SourceResult)
+          (os : List (Nat × Rows)) (is : List Intent) (ts : List Bool),
+          prepareSources p env = some srcs →
+          (execute ⟨p,ctx,env,tests⟩).result = .ok os is ts →
+          (∃ l d, stage (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).bags 0 p.sinks l = .ok (is,d)) ∧
+            ts = p.tests.map (fun _ => true) := by
+        intro env srcs os is ts hprep hres
+        unfold execute at hres
+        rw [checked] at hres; dsimp only at hres
+        split at hres
+        · cases hres
+        · rw [hprep] at hres; dsimp only at hres
+          unfold finish materialize at hres
+          cases hst : (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).status with
+          | error e => simp only [hst,Except.map] at hres; cases hres
+          | ok l =>
+            simp only [hst,Except.map] at hres
             split at hres
             · cases hres
-            · injection hres with _ his hts
-              subst his; subst hts; exact ⟨⟨l,d',hstg⟩,rfl⟩
-    obtain ⟨⟨l₁,d₁,hst₁⟩,hts₁⟩ := extract a x os₁ is₁ ts₁ left hres₁
-    obtain ⟨⟨l₂,d₂,hst₂⟩,hts₂⟩ := extract b y os₂ is₂ ts₂ right hres₂
-    have hlen₁ : is₁.length = p.sinks.length := stage_length hst₁
-    have hlen₂ : is₂.length = p.sinks.length := stage_length hst₂
-    have hbags := fixed_prefix_low (handle := handle) checked left right htests same perms macs hnoshuf hrel
-    have hintents := intents_low_of_bags (handle := handle) checked left right
-      (fun i q r₁ r₂ hq hb₁ hb₂ => (hbags i q r₁ r₂ hq hb₁ hb₂).1) hres₁ hres₂
-    have hmap : is₁.map (observeReleasedIntent handle L p) = is₂.map (observeReleasedIntent handle L p) := by
-      apply List.ext_getElem (by simp [hlen₁,hlen₂])
-      intro k hk₁ hk₂
-      have hks : k < p.sinks.length := by simpa [hlen₁] using hk₁
-      have hs : p.sinks[k]? = some (p.sinks[k]'hks) := List.getElem?_eq_getElem hks
-      have hi₁ : is₁[k]? = some (is₁[k]'(by simpa using hk₁)) := List.getElem?_eq_getElem (by simpa using hk₁)
-      have hi₂ : is₂[k]? = some (is₂[k]'(by simpa using hk₂)) := List.getElem?_eq_getElem (by simpa using hk₂)
-      obtain ⟨r₁,_,hm₁⟩ := stage_get hst₁ k _ _ hs hi₁
-      obtain ⟨r₂,_,hm₂⟩ := stage_get hst₂ k _ _ hs hi₂
-      have hidx₁ : (is₁[k]'(by simpa using hk₁)).sink = k := by simpa using intent_index hm₁
-      have hidx₂ : (is₂[k]'(by simpa using hk₂)).sink = k := by simpa using intent_index hm₂
-      have hob := (hintents k _ _ _ hs hi₁ hi₂).2
-      simp only [List.getElem_map,observeReleasedIntent,hidx₁,hidx₂,hs,Option.bind_some,hob]
-    rw [filterMap_eq_of_map_eq _ hmap,hts₁,hts₂]
+            · rename_i is' d' hstg
+              split at hres
+              · cases hres
+              · injection hres with _ his hts
+                subst his; subst hts; exact ⟨⟨l,d',hstg⟩,rfl⟩
+      obtain ⟨⟨l₁,d₁,hst₁⟩,hts₁⟩ := extract a x os₁ is₁ ts₁ left hres₁
+      obtain ⟨⟨l₂,d₂,hst₂⟩,hts₂⟩ := extract b y os₂ is₂ ts₂ right hres₂
+      have hlen₁ : is₁.length = p.sinks.length := stage_length hst₁
+      have hlen₂ : is₂.length = p.sinks.length := stage_length hst₂
+      have hbags := fixed_prefix_low (handle := handle) checked left right htests same perms macs hnoshuf hrel
+      have hintents := intents_low_of_bags (handle := handle) checked left right
+        (fun i q r₁ r₂ hq hb₁ hb₂ => (hbags i q r₁ r₂ hq hb₁ hb₂).1) hres₁ hres₂
+      have hmap : is₁.map (observeReleasedIntent handle L p (some ctx)) =
+          is₂.map (observeReleasedIntent handle L p (some ctx)) := by
+        apply List.ext_getElem (by simp [hlen₁,hlen₂])
+        intro k hk₁ hk₂
+        have hks : k < p.sinks.length := by simpa [hlen₁] using hk₁
+        have hs : p.sinks[k]? = some (p.sinks[k]'hks) := List.getElem?_eq_getElem hks
+        have hi₁ : is₁[k]? = some (is₁[k]'(by simpa using hk₁)) := List.getElem?_eq_getElem (by simpa using hk₁)
+        have hi₂ : is₂[k]? = some (is₂[k]'(by simpa using hk₂)) := List.getElem?_eq_getElem (by simpa using hk₂)
+        obtain ⟨r₁,_,hm₁⟩ := stage_get hst₁ k _ _ hs hi₁
+        obtain ⟨r₂,_,hm₂⟩ := stage_get hst₂ k _ _ hs hi₂
+        have hidx₁ : (is₁[k]'(by simpa using hk₁)).sink = k := by simpa using intent_index hm₁
+        have hidx₂ : (is₂[k]'(by simpa using hk₂)).sink = k := by simpa using intent_index hm₂
+        have hob := (hintents k _ _ _ hs hi₁ hi₂).2
+        simp only [List.getElem_map,observeReleasedIntent,hidx₁,hidx₂,hs,Option.bind_some,hob]
+      rw [filterMap_eq_of_map_eq _ hmap,hts₁,hts₂]
 
 end DanaCore

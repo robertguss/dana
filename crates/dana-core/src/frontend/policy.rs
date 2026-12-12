@@ -4,12 +4,13 @@ use super::{
     privacy::{CheckedProgram, plan_diagnostic},
 };
 use crate::{
+    discover::catalog::entry_tags_within_grant,
     host::lock::{DbEngine, EntryLock, SchemaLock},
     ir::{
-        Adapter, Destination, Label, Program, Risk, Target, Wire,
+        Adapter, Context, Destination, Grant, Label, Program, Risk, Target, Wire,
         check::{CheckErr, NodeId},
         hex,
-        integrity::residual_outcome,
+        integrity::sink_residual_outcome,
         release::is_certified_person_id,
     },
 };
@@ -30,9 +31,15 @@ pub fn verify_destination_locks(
         .collect();
     let mut seen_sink_targets: BTreeSet<Target> = BTreeSet::new();
 
-    let outcome = residual_outcome(p, Some(&checked.context));
     for (idx, s) in p.sinks.iter().enumerate() {
         let span = checked.meta.sink_spans.get(idx).copied();
+        let dest_span = checked
+            .meta
+            .sink_dest_spans
+            .get(idx)
+            .or_else(|| checked.meta.sink_spans.get(idx))
+            .copied();
+        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan);
         match &s.ty.0 {
             Destination::Stdout => continue,
             Destination::File(path, ..) => {
@@ -67,13 +74,37 @@ pub fn verify_destination_locks(
         }
 
         match &s.ty.0 {
-            Destination::DbUpsert(..) => {
+            Destination::DbUpsert(conn, table, _) => {
+                let tgt = Target::Db(conn.clone(), table.clone());
+                if let Some(dest_lock) = lock.and_then(|lk| lk.lookup_db(conn, table))
+                    && !dest_lock_visible_to_grants(&checked.context, &tgt, dest_lock)
+                {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        dest_span,
+                        format!(
+                            "missing or insufficient allow write grant for sink '{}'",
+                            s.name
+                        ),
+                    ));
+                }
                 check_db_upsert_lock(p, s, &outcome, lock, span)?;
             }
             Destination::File(path, _, _) => {
                 if let Some(lk) = lock
                     && let Some(dest_lock) = lk.lookup_file(path)
                 {
+                    let tgt = Target::File(path.clone());
+                    if !dest_lock_visible_to_grants(&checked.context, &tgt, dest_lock) {
+                        return Err(Diagnostic::new(
+                            "E0203",
+                            dest_span,
+                            format!(
+                                "missing or insufficient allow write grant for sink '{}'",
+                                s.name
+                            ),
+                        ));
+                    }
                     check_locked_file_sink(p, s, path, &outcome, dest_lock, span)?;
                 }
             }
@@ -81,6 +112,16 @@ pub fn verify_destination_locks(
         }
     }
     Ok(())
+}
+
+fn dest_lock_visible_to_grants(ctx: &Context, target: &Target, dest_lock: &EntryLock) -> bool {
+    ctx.grants.iter().any(|g| match g {
+        Grant::AllowWrite(t, tags) | Grant::AllowRead(t, tags) if t == target => {
+            let allowed: BTreeSet<String> = tags.iter().cloned().collect();
+            entry_tags_within_grant(dest_lock, &allowed)
+        }
+        _ => false,
+    })
 }
 
 pub(super) fn check_diagnostic(

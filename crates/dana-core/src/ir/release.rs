@@ -224,6 +224,16 @@ fn generalized<'a>(p: &'a Program, mut i: usize, mut n: &'a str) -> bool {
     false
 }
 
+pub(crate) fn release_point(op: &Op) -> Option<(usize, &str)> {
+    match op {
+        Op::Groups(j, ..) | Op::Cells(j, ..) => Some((*j, "suppression")),
+        Op::Shuffle(j) => Some((*j, "shuffle")),
+        Op::Pseudonymize(j, ..) => Some((*j, "pseudonymize")),
+        Op::Declassify(j, _, reason) => Some((*j, reason.as_str())),
+        _ => None,
+    }
+}
+
 fn clear(l: &mut Label, tags: &[String]) {
     l.tags.retain(|n| !tags.contains(n))
 }
@@ -233,12 +243,8 @@ pub fn transfer(
     op: &Op,
     ctx: Option<&Context>,
 ) -> std::result::Result<TableTy, CheckErr> {
-    let (j, reason) = match op {
-        Op::Groups(j, ..) | Op::Cells(j, ..) => (*j, "suppression"),
-        Op::Shuffle(j) => (*j, "shuffle"),
-        Op::Pseudonymize(j, ..) => (*j, "pseudonymize"),
-        Op::Declassify(j, _, reason) => (*j, reason.as_str()),
-        _ => return Err(Code::Invalid.into()),
+    let Some((j, reason)) = release_point(op) else {
+        return Err(Code::Invalid.into());
     };
     require(j < i)?;
     let mut t = p.plans[j].0.clone();
