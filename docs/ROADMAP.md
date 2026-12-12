@@ -6,7 +6,7 @@ The [guarantee ledger](GUARANTEE-LEDGER.md) describes the 0.9.0-alpha implementa
 
 | Milestone | Evidence to collect | Status |
 |---|---|---|
-| 1.5 · Confidence in existing workflows | Independent synthetic output checks, readable calculation changes, stateful workload baselines and an [unassisted quickstart](QUICKSTART.md). Have a second person identify planted calculation, population and destination changes. Record time and misses. | In progress. Human review study and phase approval pending. |
+| 1.5 · Confidence in existing workflows | Independent synthetic output checks, readable calculation changes and stateful workload baselines. Have a second person complete the [timed review](REVIEW-STUDY.md) and [unassisted quickstart](QUICKSTART.md). Record time, misses and false alarms. | In progress. Independent human trial, adversarial review and phase approval pending. |
 | 2 · 0.10 · Operate and recover a private job | Reference host deployment, reviewed input and policy versions, persistent classifications, private receipts, release budgets and recovery between destinations. An independent operator completes registrar sync and recovery drills. | Proposed |
 | 3 · 0.11 · Composition and parity | Cover combined suppression and shuffle, untrusted file control, observer equivalence and generated differential cases. Publish tested capacity limits. | Proposed |
 | 4 · 0.12 beta · Independent value | Held-out tasks across models, comparable restricted SQL and incumbent workflows, timed human review and independent partner use. | Proposed |
