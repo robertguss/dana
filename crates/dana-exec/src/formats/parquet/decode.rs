@@ -64,6 +64,26 @@ impl DictValues {
         self.len() == 0
     }
 
+    pub fn payload_byte_cost(&self, idx: usize) -> io::Result<usize> {
+        let base = std::mem::size_of::<Payload>();
+        match self {
+            Self::Text(v) => v
+                .get(idx)
+                .map(|s| base.saturating_add(s.len()))
+                .ok_or_else(|| dict_oob(idx)),
+            Self::Bytes(v) => v
+                .get(idx)
+                .map(|b| base.saturating_add(b.len()))
+                .ok_or_else(|| dict_oob(idx)),
+            Self::Int(v) | Self::Timestamp(v) | Self::Duration(v) => {
+                v.get(idx).map(|_| base).ok_or_else(|| dict_oob(idx))
+            }
+            Self::Decimal(v) => v.get(idx).map(|_| base).ok_or_else(|| dict_oob(idx)),
+            Self::Float(v) => v.get(idx).map(|_| base).ok_or_else(|| dict_oob(idx)),
+            Self::Date(v) => v.get(idx).map(|_| base).ok_or_else(|| dict_oob(idx)),
+        }
+    }
+
     pub fn get_payload(&self, idx: usize) -> io::Result<Payload> {
         match self {
             Self::Int(v) => v

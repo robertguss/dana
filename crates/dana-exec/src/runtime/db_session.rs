@@ -220,10 +220,27 @@ impl DbReadSessions {
             }
             admitted.insert(*source_idx);
         }
+        let can_cancel = !group.has_fallible && group.post_ops.is_empty();
+        let mut downstream_done = false;
+        let mut gated = |batch: ColumnBatch| -> Result<PushFlow, String> {
+            if downstream_done {
+                return Ok(PushFlow::Continue);
+            }
+            let flow = on_batch(batch)?;
+            if flow == PushFlow::Done {
+                if can_cancel {
+                    return Ok(PushFlow::Done);
+                }
+                downstream_done = true;
+            }
+            Ok(PushFlow::Continue)
+        };
         match session {
-            ReadSession::Sqlite { conn, .. } => query_sqlite_sql_group_in_tx(conn, group, on_batch),
+            ReadSession::Sqlite { conn, .. } => {
+                query_sqlite_sql_group_in_tx(conn, group, &mut gated)
+            }
             ReadSession::Postgres { client, .. } => {
-                query_postgres_sql_group_in_tx(client, group, on_batch)
+                query_postgres_sql_group_in_tx(client, group, &mut gated)
             }
         }
     }

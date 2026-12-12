@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 
+use super::cursor::{MAX_PAGE_UNCOMPRESSED_BYTES, MAX_PAGE_VALUES};
 use super::decode::{ColDecodeSpec, scale_be_decimal, scale_i128_decimal};
 use dana_core::ir::Payload;
 use std::io;
 
-const MAX_DELTA_VALUES: usize = 64 * 1024 * 1024;
 const MAX_DELTA_BLOCK_SIZE: usize = 1_048_576;
-const MAX_DELTA_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn decode_delta_binary_packed_i32(
     src: &[u8],
@@ -120,7 +119,21 @@ pub fn decode_delta_length_byte_array_values(
     }
     let (slices, _) = decode_delta_length_slices(bytes, count)?;
     let mut out = Vec::with_capacity(count.min(65_536));
+    let mut total_bytes = 0usize;
     for raw in slices {
+        let cost = std::mem::size_of::<Payload>().saturating_add(raw.len());
+        total_bytes = total_bytes.checked_add(cost).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DELTA_LENGTH_BYTE_ARRAY total size overflow",
+            )
+        })?;
+        if total_bytes > MAX_PAGE_UNCOMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DELTA_LENGTH_BYTE_ARRAY output exceeds safety cap",
+            ));
+        }
         out.push(decode_byte_slice_payload(spec, raw)?);
     }
     Ok(out)
@@ -183,7 +196,7 @@ pub fn decode_delta_byte_array_values(
                 "DELTA_BYTE_ARRAY total size overflow",
             )
         })?;
-        if total_bytes > MAX_DELTA_OUTPUT_BYTES {
+        if total_bytes > MAX_PAGE_UNCOMPRESSED_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "DELTA_BYTE_ARRAY output exceeds safety cap",
@@ -252,7 +265,7 @@ fn decode_delta_binary_packed_raw(
     max_bw: u8,
     wrap_32: bool,
 ) -> io::Result<(Vec<i64>, usize)> {
-    if expected_count > MAX_DELTA_VALUES {
+    if expected_count > MAX_PAGE_VALUES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "DELTA_BINARY_PACKED count exceeds safety cap",

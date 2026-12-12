@@ -121,10 +121,16 @@ impl Read for CountingReader {
 }
 
 #[test]
-fn sound_limit_cancels_upstream_after_first_batch_and_stops_csv_read_early()
--> Result<(), Box<dyn Error>> {
+fn sound_limit_cancels_db_upstream_but_scans_hostile_files_to_eof() -> Result<(), Box<dyn Error>> {
     let lock = parse_lock(
-        br#"file "big.csv" {
+        br#"database App postgres
+table "big" {
+  row []
+  order []
+  id: bigint []
+  y: bigint []
+}
+file "big.csv" {
   row []
   order []
   id: bigint []
@@ -132,29 +138,33 @@ fn sound_limit_cancels_upstream_after_first_batch_and_stops_csv_read_early()
 }
 "#,
     )?;
-    let policy = parse_policy(br#"allow read file "big.csv" []"#)?;
+    let policy = parse_policy(
+        br#"allow read db App "big" []
+allow read file "big.csv" []
+"#,
+    )?;
 
     for (prog_src, expected_len) in [
         (
             r#"schema Row { id: Int y: Int }
-source s = file("big.csv") as Row
-pipeline p = s.ok |> where(.id > 0) |> select(.id) |> limit(5)
+source s = db(App, "big") as Row
+pipeline p = s |> where(.id > 0) |> select(.id) |> limit(5)
 sink out = stdout from p
 "#,
             5usize,
         ),
         (
             r#"schema Row { id: Int y: Int }
-source s = file("big.csv") as Row
-pipeline p = s.ok |> limit(0)
+source s = db(App, "big") as Row
+pipeline p = s |> limit(0)
 sink out = stdout from p
 "#,
             0usize,
         ),
         (
             r#"schema Row { id: Int y: Int }
-source s = file("big.csv") as Row
-pipeline p = s.ok |> limit(5) |> derive(q: 100 / .y)
+source s = db(App, "big") as Row
+pipeline p = s |> limit(5) |> derive(q: 100 / .y)
 sink out = stdout from p
 "#,
             5usize,
@@ -175,9 +185,35 @@ sink out = stdout from p
         assert_eq!(
             host.batches_pushed.get(),
             1,
-            "sound limit must stop after first batch"
+            "sound DB limit must stop after first batch"
         );
     }
+
+    let file_unit = check_source(
+        br#"schema Row { id: Int y: Int }
+source s = file("big.csv") as Row
+pipeline p = s.ok |> limit(5)
+sink out = stdout from p
+"#,
+        &policy,
+        Some(&lock),
+    )
+    .map_err(|d| d.render(None))?;
+    let file_out = Rc::new(RefCell::new(Vec::new()));
+    let mut file_host = CountingBatchHost {
+        total_batches: 50,
+        rows_per_batch: 64,
+        batches_pushed: Cell::new(0),
+        out_rows: Rc::clone(&file_out),
+    };
+    execute_live_program(&file_unit.program, &mut file_host, 64)
+        .map_err(|e| format!("vm failed: {e:?}"))?;
+    assert_eq!(file_out.borrow().len(), 5);
+    assert_eq!(
+        file_host.batches_pushed.get(),
+        50,
+        "hostile file sources must scan to EOF even under limit"
+    );
 
     let mut csv_data = String::from("id,y\n");
     for i in 1..=25_000 {

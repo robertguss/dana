@@ -245,6 +245,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
             lock,
             tables: &tables,
             pushed_steps: &pushed_steps,
+            has_fallible: cand.has_fallible,
         }) {
             Ok(group) => {
                 group_roots.insert(i);
@@ -534,9 +535,8 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
                 );
             }
             check_expr_pushable(e, dialect)?;
-            let fallible = expr_can_fail(e, dialect);
             match (e.ty.base, dialect) {
-                (Base::Int, _) | (Base::Decimal, SqlDialect::Postgres) => Ok((true, fallible)),
+                (Base::Int, _) | (Base::Decimal, SqlDialect::Postgres) => Ok((true, true)),
                 (Base::Decimal, SqlDialect::Sqlite) => {
                     Err("rolling_mean(Decimal) stays in VM on SQLite".to_owned())
                 }

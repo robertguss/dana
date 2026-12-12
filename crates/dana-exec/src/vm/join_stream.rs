@@ -128,6 +128,7 @@ pub(crate) fn plan_streaming_joins(
     sql_plan: Option<&PlanAnalysis>,
     step_consumers: &[Vec<usize>],
     step_sinks: &[Vec<usize>],
+    suppressed_summaries: &BTreeSet<usize>,
 ) -> JoinPlan {
     let n = p.plans.len();
     let mut must_mat = base_must_mat(p, active, sql_plan, step_consumers);
@@ -141,6 +142,19 @@ pub(crate) fn plan_streaming_joins(
                 .collect()
         })
         .collect();
+
+    for &join_pi in active {
+        if sql_plan.is_some_and(|a| a.is_absorbed(join_pi) || a.group_for_root(join_pi).is_some()) {
+            continue;
+        }
+        if let Op::Join(_, a, b, _) = p.plans[join_pi].1
+            && (a == b
+                || !step_sinks[a].is_empty()
+                || active_non_sql_consumers[a].as_slice() != [join_pi])
+        {
+            must_mat[a] = true;
+        }
+    }
 
     let canonical = build_canonical_steps(p, active, sql_plan);
     let mut adj: BTreeMap<SchedNode, BTreeSet<SchedNode>> = BTreeMap::new();
@@ -176,15 +190,16 @@ pub(crate) fn plan_streaming_joins(
             && step_sinks[a].is_empty()
             && active_non_sql_consumers[a].as_slice() == [join_pi];
         let entry_opt = if eligible {
-            find_stream_entry(
+            let ctx = JoinPlanCtx {
                 p,
-                a,
                 sql_plan,
-                &must_mat,
-                &stream_left_joins,
-                &active_non_sql_consumers,
+                must_mat: &must_mat,
+                stream_left_joins: &stream_left_joins,
+                suppressed_summaries,
+                active_consumers: &active_non_sql_consumers,
                 step_sinks,
-            )
+            };
+            ctx.find_stream_entry(a)
         } else {
             None
         };
@@ -309,60 +324,84 @@ fn build_canonical_steps(
     canonical
 }
 
-fn is_dispatch_mat_op(
-    op: &Op,
-    step: usize,
-    sql_plan: Option<&PlanAnalysis>,
-    stream_left_joins: &BTreeSet<usize>,
-) -> bool {
-    if sql_plan.is_some_and(|a| a.group_for_root(step).is_some()) {
-        return false;
-    }
-    match op {
-        Op::Read(..) => false,
-        op if is_stream_unary(op) => false,
-        Op::Join(..) => !stream_left_joins.contains(&step),
-        _ => true,
-    }
+struct JoinPlanCtx<'a> {
+    p: &'a Program,
+    sql_plan: Option<&'a PlanAnalysis>,
+    must_mat: &'a [bool],
+    stream_left_joins: &'a BTreeSet<usize>,
+    suppressed_summaries: &'a BTreeSet<usize>,
+    active_consumers: &'a [Vec<usize>],
+    step_sinks: &'a [Vec<usize>],
 }
 
-fn find_stream_entry(
-    p: &Program,
-    start: usize,
-    sql_plan: Option<&PlanAnalysis>,
-    must_mat: &[bool],
-    stream_left_joins: &BTreeSet<usize>,
-    active_consumers: &[Vec<usize>],
-    step_sinks: &[Vec<usize>],
-) -> Option<usize> {
-    let mut cur = start;
-    let mut depth_hops = 0usize;
-    loop {
-        if depth_hops >= MAX_CONSUMER_DEPTH {
-            return None;
-        }
-        if sql_plan.is_some_and(|a| a.group_for_root(cur).is_some()) {
-            return Some(cur);
-        }
-        match &p.plans[cur].1 {
-            Op::Read(..) => return Some(cur),
-            Op::Join(_, la, _, _) if stream_left_joins.contains(&cur) => {
-                depth_hops += 1;
-                cur = *la;
+impl JoinPlanCtx<'_> {
+    fn is_dispatch_mat_step(&self, step: usize) -> bool {
+        let mut cur = step;
+        loop {
+            if self
+                .sql_plan
+                .is_some_and(|a| a.group_for_root(cur).is_some())
+            {
+                return false;
             }
-            op if is_stream_unary(op) => {
-                let parent = op.parents()[0];
-                if must_mat[parent]
-                    || is_dispatch_mat_op(&p.plans[parent].1, parent, sql_plan, stream_left_joins)
-                {
-                    return Some(cur);
+            match &self.p.plans[cur].1 {
+                Op::Read(..) => return false,
+                op if is_stream_unary(op) => return false,
+                Op::Join(..) => return !self.stream_left_joins.contains(&cur),
+                Op::Summarize(parent, ..) => {
+                    if self.suppressed_summaries.contains(&cur) || self.must_mat[*parent] {
+                        return true;
+                    }
+                    cur = *parent;
                 }
-                if !step_sinks[parent].is_empty() || active_consumers[parent].len() > 1 {
+                _ => return true,
+            }
+        }
+    }
+
+    fn find_stream_entry(&self, start: usize) -> Option<usize> {
+        let mut cur = start;
+        let mut depth_hops = 0usize;
+        loop {
+            if depth_hops >= MAX_CONSUMER_DEPTH {
+                return None;
+            }
+            if self
+                .sql_plan
+                .is_some_and(|a| a.group_for_root(cur).is_some())
+            {
+                return Some(cur);
+            }
+            match &self.p.plans[cur].1 {
+                Op::Read(..) => return Some(cur),
+                Op::Join(_, la, _, _) if self.stream_left_joins.contains(&cur) => {
                     depth_hops += 1;
+                    cur = *la;
                 }
-                cur = parent;
+                Op::Summarize(parent, ..) => {
+                    if self.suppressed_summaries.contains(&cur)
+                        || self.must_mat[*parent]
+                        || self.is_dispatch_mat_step(*parent)
+                    {
+                        return None;
+                    }
+                    depth_hops += 1;
+                    cur = *parent;
+                }
+                op if is_stream_unary(op) => {
+                    let parent = op.parents()[0];
+                    if self.must_mat[parent] || self.is_dispatch_mat_step(parent) {
+                        return Some(cur);
+                    }
+                    if !self.step_sinks[parent].is_empty()
+                        || self.active_consumers[parent].len() > 1
+                    {
+                        depth_hops += 1;
+                    }
+                    cur = parent;
+                }
+                _ => return None,
             }
-            _ => return None,
         }
     }
 }
@@ -513,7 +552,24 @@ mod tests {
             check_source(src.as_bytes(), &policy, Some(&lock)).map_err(|d| d.render(Some(src)))?;
         let active = sink_steps(&unit.program);
         let (consumers, sinks) = build_step_links(&unit.program, &active);
-        let plan = plan_streaming_joins(&unit.program, &active, None, &consumers, &sinks);
+        let suppressed: BTreeSet<usize> = unit
+            .program
+            .plans
+            .iter()
+            .enumerate()
+            .filter_map(|(pi, pl)| match pl.1 {
+                Op::Groups(j, ..) | Op::Cells(j, ..) if active.contains(&pi) => Some(j),
+                _ => None,
+            })
+            .collect();
+        let plan = plan_streaming_joins(
+            &unit.program,
+            &active,
+            None,
+            &consumers,
+            &sinks,
+            &suppressed,
+        );
         assert_eq!(plan.stream_left_joins.len(), expect_stream_joins);
 
         let typed_rows: Vec<Vec<Vec<Value>>> = data

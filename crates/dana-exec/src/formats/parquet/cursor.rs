@@ -15,7 +15,8 @@ use dana_core::ir::Payload;
 use std::io::{self, Read, Seek, SeekFrom};
 
 pub(super) const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PAGE_VALUES: usize = 2_097_152;
 
 pub(super) struct ColumnChunkCursor<'a> {
     spec: &'a LeafSpec,
@@ -25,6 +26,12 @@ pub(super) struct ColumnChunkCursor<'a> {
     dict: Option<DictValues>,
     page_buf: Vec<Payload>,
     page_pos: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageMode {
+    Decode,
+    ValidateFraming,
 }
 
 impl<'a> ColumnChunkCursor<'a> {
@@ -83,10 +90,17 @@ impl<'a> ColumnChunkCursor<'a> {
                     self.page_pos = 0;
                 }
             } else {
-                self.load_next_data_page(reader)?;
+                self.load_next_data_page(reader, PageMode::Decode)?;
             }
         }
         Ok(())
+    }
+
+    pub(super) fn validate_framing<R: Read + Seek>(&mut self, reader: &mut R) -> io::Result<()> {
+        while self.remaining_rows > 0 {
+            self.load_next_data_page(reader, PageMode::ValidateFraming)?;
+        }
+        self.finish_row_group()
     }
 
     pub(super) fn finish_row_group(&self) -> io::Result<()> {
@@ -99,7 +113,11 @@ impl<'a> ColumnChunkCursor<'a> {
         Ok(())
     }
 
-    fn load_next_data_page<R: Read + Seek>(&mut self, reader: &mut R) -> io::Result<()> {
+    fn load_next_data_page<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        mode: PageMode,
+    ) -> io::Result<()> {
         if self.remaining_rows == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -141,12 +159,20 @@ impl<'a> ColumnChunkCursor<'a> {
                     let dict_count = usize::try_from(dph.num_values).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "negative dictionary count")
                     })?;
+                    if dict_count > MAX_PAGE_VALUES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet dictionary count exceeds safety cap",
+                        ));
+                    }
                     let uncomp = decompress_page(&raw_comp, uncomp_sz, self.codec)?;
-                    self.dict = Some(decode_plain_dictionary(
-                        self.spec.decode,
-                        &uncomp,
-                        dict_count,
-                    )?);
+                    if mode == PageMode::Decode {
+                        self.dict = Some(decode_plain_dictionary(
+                            self.spec.decode,
+                            &uncomp,
+                            dict_count,
+                        )?);
+                    }
                 }
                 PageType::DataPage => {
                     let dph = ph.data_page_header.ok_or_else(|| {
@@ -155,6 +181,12 @@ impl<'a> ColumnChunkCursor<'a> {
                     let page_vals = usize::try_from(dph.num_values).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "negative page num_values")
                     })?;
+                    if page_vals > MAX_PAGE_VALUES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet DataPage num_values exceeds safety cap",
+                        ));
+                    }
                     if page_vals > self.remaining_rows {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -211,21 +243,23 @@ impl<'a> ColumnChunkCursor<'a> {
                     };
                     self.page_buf.clear();
                     self.page_pos = 0;
-                    decode_page_values(
-                        PageDecodeReq {
-                            spec: self.spec.decode,
-                            encoding: dph.encoding,
-                            is_v2: false,
-                            val_bytes: &uncomp[pos..],
-                            present_count,
-                            page_vals,
-                            present_mask: present_mask.as_deref(),
-                            dict: self.dict.as_ref(),
-                        },
-                        &mut self.page_buf,
-                    )?;
+                    if mode == PageMode::Decode {
+                        decode_page_values(
+                            PageDecodeReq {
+                                spec: self.spec.decode,
+                                encoding: dph.encoding,
+                                is_v2: false,
+                                val_bytes: &uncomp[pos..],
+                                present_count,
+                                page_vals,
+                                present_mask: present_mask.as_deref(),
+                                dict: self.dict.as_ref(),
+                            },
+                            &mut self.page_buf,
+                        )?;
+                    }
                     self.remaining_rows -= page_vals;
-                    if !self.page_buf.is_empty() {
+                    if mode == PageMode::ValidateFraming || !self.page_buf.is_empty() {
                         return Ok(());
                     }
                 }
@@ -242,6 +276,24 @@ impl<'a> ColumnChunkCursor<'a> {
                     let page_vals = usize::try_from(dph2.num_values).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "negative v2 num_values")
                     })?;
+                    if page_vals > MAX_PAGE_VALUES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet DataPageV2 num_values exceeds safety cap",
+                        ));
+                    }
+                    let page_rows = usize::try_from(dph2.num_rows).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative v2 num_rows")
+                    })?;
+                    let page_nulls = usize::try_from(dph2.num_nulls).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "negative v2 num_nulls")
+                    })?;
+                    if page_rows != page_vals {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "flat Parquet DataPageV2 num_rows must equal num_values",
+                        ));
+                    }
                     if page_vals > self.remaining_rows {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -275,6 +327,12 @@ impl<'a> ColumnChunkCursor<'a> {
                     } else {
                         (None, page_vals)
                     };
+                    if page_nulls != page_vals - present_count {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet DataPageV2 num_nulls mismatch",
+                        ));
+                    }
                     let is_comp = dph2.is_compressed.unwrap_or(true);
                     let val_comp = &raw_comp[def_len..];
                     let val_uncomp_sz = uncomp_sz - def_len;
@@ -293,21 +351,23 @@ impl<'a> ColumnChunkCursor<'a> {
                     };
                     self.page_buf.clear();
                     self.page_pos = 0;
-                    decode_page_values(
-                        PageDecodeReq {
-                            spec: self.spec.decode,
-                            encoding: dph2.encoding,
-                            is_v2: true,
-                            val_bytes: &val_bytes,
-                            present_count,
-                            page_vals,
-                            present_mask: present_mask.as_deref(),
-                            dict: self.dict.as_ref(),
-                        },
-                        &mut self.page_buf,
-                    )?;
+                    if mode == PageMode::Decode {
+                        decode_page_values(
+                            PageDecodeReq {
+                                spec: self.spec.decode,
+                                encoding: dph2.encoding,
+                                is_v2: true,
+                                val_bytes: &val_bytes,
+                                present_count,
+                                page_vals,
+                                present_mask: present_mask.as_deref(),
+                                dict: self.dict.as_ref(),
+                            },
+                            &mut self.page_buf,
+                        )?;
+                    }
                     self.remaining_rows -= page_vals;
-                    if !self.page_buf.is_empty() {
+                    if mode == PageMode::ValidateFraming || !self.page_buf.is_empty() {
                         return Ok(());
                     }
                 }
@@ -355,8 +415,23 @@ fn decode_page_values(req: PageDecodeReq<'_>, out: &mut Vec<Payload>) -> io::Res
                 }
                 let (indices, _) = decode_rle_hybrid(&req.val_bytes[1..], bw, req.present_count)?;
                 let mut vals = Vec::with_capacity(req.present_count.min(65_536));
+                let mut total_bytes = 0usize;
                 for idx in indices {
-                    vals.push(dict.get_payload(idx as usize)?);
+                    let idx_usize = idx as usize;
+                    let cost = dict.payload_byte_cost(idx_usize)?;
+                    total_bytes = total_bytes.checked_add(cost).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet dictionary page byte count overflow",
+                        )
+                    })?;
+                    if total_bytes > MAX_PAGE_UNCOMPRESSED_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Parquet dictionary page expansion exceeds safety cap",
+                        ));
+                    }
+                    vals.push(dict.get_payload(idx_usize)?);
                 }
                 vals
             }

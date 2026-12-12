@@ -17,13 +17,36 @@ use dana_core::frontend::literal::{parse_date, parse_timestamp};
 use dana_core::host::lock::{DbEngine, EntryLock};
 use dana_core::ir::{Base, Field, Payload, ScalarTy, Source, Value};
 use dana_core::oracle::scalar::{compare, eval_expr};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub(crate) fn map_sqlite_err(e: SqliteFfiError) -> String {
-    if e.code == SQLITE_AUTH {
-        "statement not permitted on read-only SQLite connection".to_owned()
-    } else {
-        e.to_string()
+    let primary = e.code & 0xFF;
+    match e.code {
+        SQLITE_AUTH => "statement not permitted on read-only SQLite connection".to_owned(),
+        -1 => "SQLite interface error (code -1)".to_owned(),
+        code => {
+            let category = match primary {
+                1 => "error",
+                4 => "abort",
+                5 => "busy",
+                6 => "locked",
+                7 => "nomem",
+                8 => "readonly",
+                9 => "interrupt",
+                10 => "ioerr",
+                11 => "corrupt",
+                13 => "full",
+                14 => "cantopen",
+                18 => "toobig",
+                19 => "constraint",
+                20 => "mismatch",
+                21 => "misuse",
+                26 => "notadb",
+                _ => "other",
+            };
+            format!("SQLite {category} (code {code})")
+        }
     }
 }
 
@@ -284,9 +307,7 @@ pub(crate) fn decode_sqlite_cell(
             SqliteValueType::Integer => match stmt.column_int64(col_idx) {
                 0 => Ok(Payload::Bool(false)),
                 1 => Ok(Payload::Bool(true)),
-                v => Err(format!(
-                    "SQLite column '{col_name}' expected 0/1 for Bool, got {v}"
-                )),
+                _ => Err(format!("SQLite column '{col_name}' expected 0/1 for Bool")),
             },
             other => Err(format!(
                 "SQLite column '{col_name}' expected INTEGER 0/1 for Bool, got {other:?}"
@@ -307,7 +328,7 @@ pub(crate) fn decode_sqlite_cell(
                 let f = i as f64;
                 if (f as i128) != i128::from(i) {
                     return Err(format!(
-                        "SQLite integer {i} in Float column '{col_name}' is not exact in binary64"
+                        "SQLite integer in Float column '{col_name}' is not exact in binary64"
                     ));
                 }
                 Ok(Payload::Float(if f == 0.0 { 0 } else { f.to_bits() }))
@@ -396,6 +417,40 @@ impl SqliteUpsertTx {
                 "db_upsert target '{table}' uses {engine:?} which is unsupported in Phase 3 (only sqlite is supported)"
             ));
         }
+        if fields.is_empty() {
+            return Err("cannot upsert table with zero columns".into());
+        }
+        if keys.is_empty() {
+            return Err("db_upsert requires at least one key column".into());
+        }
+        let mut seen_fields = BTreeSet::new();
+        for f in fields {
+            if !seen_fields.insert(&f.name) {
+                return Err(format!("duplicate column '{}' in db_upsert", f.name));
+            }
+            if lock.col(&f.name).is_none() {
+                return Err(format!(
+                    "db_upsert column '{}' is missing from schema.lock",
+                    f.name
+                ));
+            }
+        }
+        let mut seen_key_names = BTreeSet::new();
+        for k in keys {
+            if !seen_key_names.insert(k) {
+                return Err(format!("duplicate key column '{k}' in db_upsert"));
+            }
+        }
+        let key_indices: Vec<usize> = keys
+            .iter()
+            .map(|k| {
+                fields
+                    .iter()
+                    .position(|f| f.name == *k)
+                    .ok_or_else(|| format!("db_upsert key '{k}' missing from sink input"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
         let (resolved, _) = resolve_host_sqlite_path(db_path)?;
         let conn = SqliteConn::open_nofollow(&resolved, SqliteOpenMode::ReadWrite)
             .map_err(map_sqlite_err)?;
@@ -406,16 +461,6 @@ impl SqliteUpsertTx {
             let _ = conn.execute_batch("ROLLBACK;");
             return Err(e);
         }
-
-        let key_indices: Vec<usize> = keys
-            .iter()
-            .map(|k| {
-                fields
-                    .iter()
-                    .position(|f| f.name == *k)
-                    .ok_or_else(|| format!("db_upsert key '{k}' missing from sink input"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
 
         let quoted_table = quote_sql_ident(table)?;
         let quoted_cols: Vec<String> = fields

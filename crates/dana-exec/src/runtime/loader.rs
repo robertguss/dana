@@ -36,12 +36,15 @@ struct LoaderCtx<'a> {
 }
 
 pub fn load_entry_workspace(entry_path: &Path) -> Result<SourceBundle, String> {
-    let entry_bytes = fs::read(entry_path).map_err(|e| {
+    let entry_file = fs::File::open(entry_path).map_err(|e| {
         sanitize_display(&format!(
             "failed to read file {}: {e}",
             entry_path.display()
         ))
     })?;
+    let entry_id = file_handle_identity(&entry_file);
+    let entry_bytes = read_bounded(entry_file, MAX_WORKSPACE_FILE_BYTES, "entry .dana file")
+        .map_err(|e| sanitize_display(&format!("{}: {e}", entry_path.display())))?;
     let entry_name = entry_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -59,7 +62,6 @@ pub fn load_entry_workspace(entry_path: &Path) -> Result<SourceBundle, String> {
     };
     let workspace_fs = HostFs::new(parent)
         .map_err(|e| sanitize_display(&format!("failed to open workspace directory: {e}")))?;
-    let entry_id = entry_identity(entry_path);
     let empty_forbidden = BTreeSet::new();
     let ctx = LoaderCtx {
         workspace_fs: &workspace_fs,
@@ -194,6 +196,24 @@ fn load_transitive_imports(
                     )
                     .render_in(sources));
                 }
+                if let Some(canon) = states
+                    .contains_key(&raw_path)
+                    .then_some(raw_path.as_str())
+                    .or_else(|| aliases.get(&raw_path).map(String::as_str))
+                {
+                    match states.get(canon) {
+                        Some(VisitState::Visited) => continue,
+                        Some(VisitState::Visiting) => {
+                            return Err(Diagnostic::new(
+                                "E0101",
+                                Some(span),
+                                format!("import cycle involving '{raw_path}'"),
+                            )
+                            .render_in(sources));
+                        }
+                        None => {}
+                    }
+                }
                 let (file, _, id) = ctx.workspace_fs.open_read(&raw_path).map_err(|_| {
                     let msg = if ctx.redact_io_errors {
                         "imported workspace file missing, outside workspace, or forbidden symlink"
@@ -259,6 +279,14 @@ fn load_transitive_imports(
                         )
                         .render_in(sources)
                     })?;
+                if states.contains_key(&raw_path) {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(span),
+                        format!("import file '{raw_path}' changed inode during load"),
+                    )
+                    .render_in(sources));
+                }
                 inode_to_canon.insert(id, raw_path.clone());
                 states.insert(raw_path.clone(), VisitState::Visiting);
                 let child_imports =
@@ -279,25 +307,19 @@ fn load_transitive_imports(
 }
 
 #[cfg(unix)]
-fn entry_identity(path: &Path) -> Option<FileIdentity> {
+fn file_handle_identity(file: &fs::File) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
-    if let Some(id) = host_file_identity(path) {
-        return Some(id);
-    }
-    let meta = fs::metadata(path).ok()?;
-    if meta.is_file() {
-        Some(FileIdentity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    } else {
-        None
-    }
+    let meta = file.metadata().ok()?;
+    meta.is_file().then(|| FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
 }
 
 #[cfg(not(unix))]
-fn entry_identity(path: &Path) -> Option<FileIdentity> {
-    host_file_identity(path)
+fn file_handle_identity(file: &fs::File) -> Option<FileIdentity> {
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some(FileIdentity { dev: 0, ino: 0 })
 }
 
 fn read_bounded(file: fs::File, limit: usize, label: &str) -> Result<Vec<u8>, String> {

@@ -109,8 +109,8 @@ fn inspect_top_level_schema(
     }
     let root_children = usize::try_from(root.num_children.unwrap_or(-1))
         .map_err(|_| "invalid Parquet root schema children count".to_owned())?;
-    if root_children == 0 {
-        return Err("Parquet schema must contain at least one top-level column".into());
+    if root_children == 0 || root_children >= schema.len() {
+        return Err("invalid Parquet root schema children count".into());
     }
     let mut top_fields = Vec::with_capacity(root_children);
     let mut cursor = 1usize;
@@ -124,6 +124,9 @@ fn inspect_top_level_schema(
         if let Some(child_count) = el.num_children {
             let n = usize::try_from(child_count)
                 .map_err(|_| "invalid Parquet nested schema children count".to_owned())?;
+            if n > schema.len() - cursor {
+                return Err("truncated Parquet nested schema".into());
+            }
             let mut stack = vec![n];
             while let Some(rem) = stack.pop() {
                 if rem == 0 {
@@ -139,6 +142,9 @@ fn inspect_top_level_schema(
                 if let Some(sub_count) = sub.num_children {
                     let sn = usize::try_from(sub_count)
                         .map_err(|_| "invalid Parquet nested schema children count".to_owned())?;
+                    if sn > schema.len() - cursor {
+                        return Err("truncated Parquet nested schema".into());
+                    }
                     stack.push(sn);
                 } else {
                     leaf_idx += 1;
@@ -275,6 +281,18 @@ where
                     .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if quarantine_all_extra {
+            for (spec, cursor) in plan.specs.iter().zip(&mut cursors) {
+                cursor
+                    .validate_framing(reader)
+                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
+            }
+            for _ in 0..rg_rows {
+                rec_line += 1;
+                admit.push_shape_error(rec_line, sinks.on_bad)?;
+            }
+            continue;
+        }
 
         let mut remaining = rg_rows;
         while remaining > 0 {
@@ -284,24 +302,16 @@ where
                     .pull_into(reader, take, &mut col_batches[ci])
                     .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
             }
-            if quarantine_all_extra {
-                for _ in 0..take {
-                    rec_line += 1;
-                    admit.push_shape_error(rec_line, sinks.on_bad)?;
+            let mut col_iters: Vec<_> = col_batches.iter_mut().map(|col| col.drain(..)).collect();
+            for _ in 0..take {
+                rec_line += 1;
+                for (slot, col) in row_buf.iter_mut().zip(&mut col_iters) {
+                    *slot = col.next().unwrap_or(Payload::None);
                 }
-            } else {
-                let mut col_iters: Vec<_> =
-                    col_batches.iter_mut().map(|col| col.drain(..)).collect();
-                for _ in 0..take {
-                    rec_line += 1;
-                    for (slot, col) in row_buf.iter_mut().zip(&mut col_iters) {
-                        *slot = col.next().unwrap_or(Payload::None);
-                    }
-                    if admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?
-                        == RowOutcome::Done
-                    {
-                        return Ok(());
-                    }
+                if admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?
+                    == RowOutcome::Done
+                {
+                    return Ok(());
                 }
             }
             remaining -= take;

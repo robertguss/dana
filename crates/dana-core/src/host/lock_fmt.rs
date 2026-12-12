@@ -63,7 +63,7 @@ pub fn merge_entry_preserving_floors(
         if let Some(old_col) = prev.col(&col.name) {
             col.tags = union_sorted_tags(&old_col.tags, &col.tags);
             col.non_additive |= old_col.non_additive;
-            if old_col.person_id && !col.nullable && old_col.base == col.base {
+            if old_col.person_id && !col.nullable {
                 col.person_id = true;
             }
             col.trust_override = merge_trust_override(old_col, col);

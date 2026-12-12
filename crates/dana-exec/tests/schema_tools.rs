@@ -163,7 +163,7 @@ fn lock_fmt_merge_is_strictly_monotonic_across_trust_tags_and_type_changes()
 
     let c3 = merged.col("trusted_retyped_to_text").ok_or("missing c3")?;
     assert_eq!(c3.effective_trust(), Trust::Untrusted);
-    assert!(!c3.person_id);
+    assert!(c3.person_id);
 
     let c4 = merged.col("trusted_same_base").ok_or("missing c4")?;
     assert_eq!(c4.effective_trust(), Trust::Trusted);

@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 use crate::runtime::dry_run::DryRunUpsertDiff;
+use crate::vm::fixtures::format_bounded_payload;
 use dana_core::host::sanitize_display;
 use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Value};
 use dana_core::oracle::observer::render as observer_render;
-use dana_core::oracle::scalar::display;
 use std::fmt::Write as _;
 
 pub(super) const MAX_PREVIEW_ROWS: usize = 50;
@@ -75,6 +75,11 @@ pub(super) fn render_human_sink_preview(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
+    let has_secret_membership = sink.ty.1.membership.tags.iter().any(|t| t == "secret");
+    if has_secret_membership {
+        out.push_str("[WITHHELD]\n");
+        return out;
+    }
     let fields = &sink.ty.1.fields;
 
     if let Some(d) = diff {
@@ -132,13 +137,32 @@ pub(super) fn render_human_sink_preview(
         let dashes: Vec<&str> = fields.iter().map(|_| "---").collect();
         let _ = writeln!(out, "| {} |", headers.join(" | "));
         let _ = writeln!(out, "| {} |", dashes.join(" | "));
-        for row in rows.iter().take(MAX_PREVIEW_ROWS) {
-            let cells: Vec<String> = fields
+        let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
+        if order_secret {
+            let mut rendered_lines: Vec<String> = rows
                 .iter()
-                .zip(row.iter())
-                .map(|(f, v)| format_human_cell(f, &v.1))
+                .map(|row| {
+                    let cells: Vec<String> = fields
+                        .iter()
+                        .zip(row.iter())
+                        .map(|(f, v)| format_human_cell(f, &v.1))
+                        .collect();
+                    format!("| {} |", cells.join(" | "))
+                })
                 .collect();
-            let _ = writeln!(out, "| {} |", cells.join(" | "));
+            rendered_lines.sort();
+            for line in rendered_lines.iter().take(MAX_PREVIEW_ROWS) {
+                let _ = writeln!(out, "{line}");
+            }
+        } else {
+            for row in rows.iter().take(MAX_PREVIEW_ROWS) {
+                let cells: Vec<String> = fields
+                    .iter()
+                    .zip(row.iter())
+                    .map(|(f, v)| format_human_cell(f, &v.1))
+                    .collect();
+                let _ = writeln!(out, "| {} |", cells.join(" | "));
+            }
         }
         if display_total > MAX_PREVIEW_ROWS {
             let _ = writeln!(
@@ -155,10 +179,5 @@ fn format_human_cell(field: &Field, payload: &Payload) -> String {
     if field.label.tags.iter().any(|t| t == "secret") {
         return "[REDACTED:secret]".to_owned();
     }
-    let clean = sanitize_display(&display(payload));
-    if matches!(payload, Payload::Text(_)) {
-        format!("\"{}\"", clean.replace('"', "\\\""))
-    } else {
-        clean
-    }
+    format_bounded_payload(payload)
 }

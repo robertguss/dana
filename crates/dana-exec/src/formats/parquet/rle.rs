@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use super::cursor::MAX_PAGE_VALUES;
 use std::io;
 
 #[must_use]
@@ -120,8 +121,6 @@ fn pack_8_values(vals: &[u32; 8], bit_width: u8, out: &mut Vec<u8>) {
     }
 }
 
-const MAX_RLE_VALUES: usize = 64 * 1024 * 1024;
-
 pub fn decode_rle_hybrid(
     src: &[u8],
     bit_width: u8,
@@ -133,7 +132,7 @@ pub fn decode_rle_hybrid(
             format!("invalid RLE bit_width {bit_width}"),
         ));
     }
-    if num_values > MAX_RLE_VALUES {
+    if num_values > MAX_PAGE_VALUES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "RLE num_values exceeds safety cap",
@@ -297,7 +296,7 @@ fn read_uvarint(src: &[u8], pos: &mut usize) -> io::Result<u64> {
             .get(*pos)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated RLE varint"))?;
         *pos += 1;
-        if shift >= 64 {
+        if shift == 63 && (b & 0xFE) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "RLE varint overflow",

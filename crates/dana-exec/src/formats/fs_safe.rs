@@ -11,6 +11,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
 #[cfg(all(
     target_os = "linux",
     any(
@@ -31,8 +33,24 @@ const O_NOFOLLOW: i32 = 0o400000;
     )
 ))]
 const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const O_NOFOLLOW: i32 = 0;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const O_NONBLOCK: i32 = 0;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -77,9 +95,17 @@ fn open_readonly_nofollow(path: &Path) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW);
-    opts.open(path)
-        .map_err(|e| format!("failed to open '{}': {e}", path.display()))
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("path '{}' is not a regular file", path.display()));
+    }
+    Ok(file)
 }
 
 pub struct HostFs {
@@ -440,4 +466,36 @@ fn validate_rel_segments(rel: &str) -> Result<Vec<&str>, String> {
         return Err(format!("empty relative file path '{rel}'"));
     }
     Ok(segs)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn open_readonly_nofollow_rejects_fifo_without_blocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("dana_fs_safe_fifo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let fifo = dir.join("trap.fifo");
+        let st = Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(st.success(), "mkfifo failed");
+
+        let direct_err = open_readonly_nofollow(&fifo)
+            .err()
+            .ok_or("FIFO open_readonly_nofollow must return Err immediately")?;
+        assert!(direct_err.contains("not a regular file"), "{direct_err}");
+
+        let host = HostFs::new(&dir)?;
+        let host_err = host
+            .open_read("trap.fifo")
+            .err()
+            .ok_or("HostFs::open_read on FIFO must fail immediately")?;
+        assert!(host_err.contains("not a regular file"), "{host_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
