@@ -44,6 +44,22 @@ When the chat endpoint reports `finish_reason: length` and returns no usable tex
 
 Pass one combined report or several report paths to the [baseline checker](../eval/agent_baseline.py). It verifies three distinct model IDs, task and repeat coverage, a common guide digest and budgets, turn and draft consistency, and recomputed summaries. It exits nonzero for incomplete evidence, including unavailable infrastructure. Check family independence and provider configuration separately. Preserve failed requests when a provider outage requires a fresh run.
 
+## Compare two ways to recover from a stall
+
+The [recovery runner](../eval/agent_recovery.py) uses the same adapter and public tasks. Each start can spend up to 20 turns on each of two paths. Include both in the provider budget. Use a stateless adapter and a fresh output path.
+
+```sh
+python3 -B eval/agent_recovery.py --adapter eval/chat_adapter.py --model "$MODEL" \
+  --task T01 --task T02 --task T03 --task T04 --repeats 6 \
+  --out-json build/agent-recovery.json
+```
+
+When an allowed tool repeats a Dana diagnostic code on a later turn without a source change, the runner pauses once if a turn remains. It recreates two isolated workspaces with the same draft, policy, lock and remaining budgets. The full continuation keeps the conversation. The fresh continuation keeps the system instructions and supplies the original task, guide, tools, policy, lock, current source, last tool names and filtered feedback in one user message. The runner alternates which goes first by task and repeat. No reminder is enabled.
+
+The `agent-recovery-v1` report stores the shared turns once under `initial`. Starts without a trigger end there. Each paired start also has `full` and `fresh` records containing only subsequent turns, edits, time and costs. Turn and revision numbers continue from the shared history. Add the initial and continuation turn counts to recover the total for either path. A submission without an edit inherits the grade of the shared draft. Grading and diagnostic replay run separately from model calls and their results stay hidden.
+
+Divide `next_edits`, `cleared` and `verified` by `pairs`. For an immediate edit, the host replays the triggering calls on that revision in a separate workspace. `cleared` requires all replays to succeed. A different error on any replay counts under `changed_error`. A missing `probe` means there was no immediate edit. A null probe means replay failed. Inspect `unavailable` and confirm the planned task and repeat coverage before interpreting results. The CLI stops on unavailable infrastructure. The [first recovery study](AGENT-RECOVERY.md) includes the recorded traces and limitations.
+
 ## Read a report
 
 The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each session. Check the protocol, simulation flag, guide digest, budgets, task IDs, repetition numbers and expected denominators before comparing reports. A missing run is incomplete evidence. Keep infrastructure failures visible and repeat affected conditions before drawing conclusions.

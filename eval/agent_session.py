@@ -125,9 +125,13 @@ def repeated_calls(event, seen):
     return repeated
 
 
+def repeated_diagnostics(event, seen):
+    return {(tool, code) for tool, code in repeated_calls(event, seen)
+            if tool in TOOLS and re.fullmatch(r"E[0-9]{4}", code)}
+
+
 def repair_hint(repeated):
-    diagnostics = [f"{tool} {code}" for tool, code in sorted(repeated)
-                   if tool in TOOLS and re.fullmatch(r"E[0-9]{4}", code)]
+    diagnostics = [f"{tool} {code}" for tool, code in sorted(repeated)]
     if diagnostics:
         return (
             f"job.dana is unchanged. The same source produced {', '.join(diagnostics)} again. "
@@ -137,13 +141,28 @@ def repair_hint(repeated):
         )
 
 
-def converse(binary, task, guide, agent, budget, root, trace, drafts, repeat_feedback):
-    start = time.monotonic()
-    deadline = start + budget.seconds
+@dataclass
+class Stall:
+    messages: list
+    feedback: list
+    calls: list
+    repeated: set
+    tools_left: int
+    seconds_left: float
+
+
+def prepare(root, task):
     (root / "workspace").mkdir()
     job = root / "workspace/job.dana"
     (root / "dana.policy").write_text(task.policy)
     (root / "schema.lock").write_text(task.lock)
+    return job
+
+
+def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_feedback=False,
+             pause=False, resume=None, fresh=False):
+    deadline = time.monotonic() + (resume.seconds_left if resume else budget.seconds)
+    job = prepare(root, task)
     tools = mcp(binary, root, deadline)
     if sorted(t["name"] for t in tools) != sorted(TOOLS):
         raise Stop("tool_unavailable")
@@ -151,8 +170,17 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, repeat_fee
                    lock=task.lock, tools=tools, guide=guide)
     messages = [message("system", INSTRUCTIONS)]
     tools_left = budget.tools
+    if resume:
+        job.write_text(drafts[-1][1])
+        tools_left = resume.tools_left
+        if fresh:
+            context.update(current_source=drafts[-1][1], feedback=resume.feedback,
+                           last_tools=[c["name"] for c in trace[-1]["calls"]])
+        else:
+            messages = resume.messages.copy()
+            context = dict(feedback=resume.feedback)
     seen = set()
-    for turn in range(1, budget.turns + 1):
+    for turn in range(len(trace) + 1, budget.turns + 1):
         context.update(turn=turn, max_turns=budget.turns, tools_left=tools_left)
         messages.append(message("user", json.dumps(context)))
         if len(json.dumps(messages)) > MAX_CONTEXT:
@@ -209,10 +237,12 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, repeat_fee
             feedback.append(result)
             remaining(deadline)
         context = dict(feedback=feedback)
-        if repeat_feedback and drafts and tools_left and turn < budget.turns:
-            hint = repair_hint(repeated_calls(event, seen))
-            if hint:
-                context["repair_hint"] = hint
+        if (pause or repeat_feedback) and drafts and turn < budget.turns:
+            repeated = repeated_diagnostics(event, seen)
+            if pause and repeated:
+                return Stall(messages, feedback, calls, repeated, tools_left, remaining(deadline))
+            if repeat_feedback and tools_left and repeated:
+                context["repair_hint"] = repair_hint(repeated)
                 event["repair_hint"] = True
     return "turn_limit"
 
@@ -237,20 +267,29 @@ def classify(grade):
     return "output_mismatch"
 
 
-def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False):
-    binary = Path(binary).resolve()
+def run_session(binary, task, guide, agent, budget, trace, drafts, **options):
     start = time.monotonic()
-    trace, drafts = [], []
     try:
         with tempfile.TemporaryDirectory() as workspace:
-            status = converse(binary, task, guide, agent, budget, Path(workspace), trace, drafts, repeat_feedback)
+            status = converse(binary, task, guide, agent, budget, Path(workspace), trace, drafts, **options)
     except Stop as exc:
         status = str(exc)
     except subprocess.TimeoutExpired:
         status = "time_limit"
     except (OSError, subprocess.CalledProcessError, ValueError):
         status = "tool_unavailable"
-    author_ms = elapsed(start)
+    return status, elapsed(start)
+
+
+def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False):
+    binary = Path(binary).resolve()
+    trace, drafts = [], []
+    status, author_ms = run_session(binary, task, guide, agent, budget, trace, drafts,
+                                    repeat_feedback=repeat_feedback)
+    return score(binary, task, status, author_ms, trace, drafts)
+
+
+def score(binary, task, status, author_ms, trace, drafts):
     grades = {}
     revisions = []
     for turn, source in drafts:

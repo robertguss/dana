@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from agent_baseline import inspect_reports, unchanged_errors
 from agent_eval import PROTOCOL, TASKS, Budget, capture_guide, evaluate, simulate, summary
+from agent_recovery import compare, summarize
 from agent_session import TOOLS
 from chat_adapter import complete
 from phase5_mutations import wrong_answers
@@ -76,6 +77,120 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(run["status"], "verified")
         self.assertNotIn("repair_hint", self.contexts[-1])
         self.assertEqual(unchanged_errors(run), {"E0002": 1})
+
+    def test_context_recovery_shares_one_prefix_and_isolates_revisions(self):
+        for fresh_first in (False, True):
+            contexts = []
+
+            def agent(messages, timeout):
+                ctx = json.loads(messages[-1]["content"])
+                contexts.append((len(messages), ctx, timeout))
+                if ctx["turn"] == 1:
+                    action = dict(source="bad_draft", tools=[CHECK, TEST])
+                elif ctx["turn"] == 2:
+                    action = dict(tools=[CHECK, TEST])
+                elif "current_source" in ctx:
+                    action = dict(source=SOURCE, submit=True)
+                else:
+                    self.assertEqual(json.loads(messages[2]["content"])["source"], "bad_draft")
+                    self.assertNotIn(SOURCE, json.dumps(messages))
+                    action = dict(submit=True)
+                return dict(text=json.dumps(action), cost_microusd=17)
+
+            run = compare(BINARY, TASK, self.guide, agent, Budget(turns=3, tools=4), fresh_first)
+            self.assertEqual(len(contexts), 4)
+            fresh, full = contexts[2:] if fresh_first else reversed(contexts[2:])
+            self.assertEqual((fresh[0], full[0]), (2, 6))
+            self.assertEqual(run["tools_left"], 0)
+            for _, ctx, timeout in (fresh, full):
+                self.assertEqual((ctx["turn"], ctx["max_turns"], ctx["tools_left"]), (3, 3, 0))
+                self.assertLessEqual(timeout, run["seconds_left"])
+                self.assertEqual(ctx["feedback"], contexts[1][1]["feedback"])
+            for key in ("task", "request", "guide", "tools", "policy", "lock"):
+                self.assertEqual(fresh[1][key], contexts[0][1][key])
+            self.assertEqual(fresh[1]["current_source"], "bad_draft")
+            self.assertEqual(fresh[1]["last_tools"], ["check", "test"])
+            self.assertEqual(run["fresh"]["status"], "verified")
+            self.assertEqual(run["full"]["status"], "check")
+            self.assertEqual(run["full"]["revisions"], [])
+            self.assertEqual(run["fresh"]["first_verified_turn"], 3)
+            self.assertEqual(len(run["fresh"]["probe"]), 2)
+            self.assertNotIn("bad_draft", json.dumps(run))
+            totals = summarize([run])
+            self.assertEqual(totals["cost_microusd"], 68)
+            self.assertEqual(totals["fresh"]["cleared"], 1)
+            self.assertEqual(totals["full"]["next_edits"], 0)
+
+    def test_context_recovery_never_resets_budgets_or_forks_twice(self):
+        def agent(messages, timeout):
+            return dict(text=json.dumps(dict(source="invalid", tools=[CHECK])))
+
+        def run(turns, tools):
+            return compare(BINARY, TASK, self.guide, agent, Budget(turns, tools), True)
+
+        for sample, expected in [(run(4, 4), "turn_limit"), (run(4, 2), "tool_limit")]:
+            self.assertEqual(sample["initial"]["turns"], 2)
+            for key in ("full", "fresh"):
+                self.assertEqual(sample[key]["status"], expected)
+                self.assertNotIn("probe", sample[key])
+                self.assertEqual(sample[key]["turns"], 2 if expected == "turn_limit" else 1)
+        short = run(2, 4)
+        self.assertEqual(short["initial"]["status"], "turn_limit")
+        self.assertEqual(summarize([short])["pairs"], 0)
+        self.assertNotIn("fresh", short)
+
+    def test_context_recovery_without_stall_or_with_unavailable_probe(self):
+        completed = compare(BINARY, TASK, self.guide, simulate(TASK), Budget(), False)
+        self.assertEqual(completed["initial"]["status"], "verified")
+        self.assertNotIn("full", completed)
+        actions = iter([dict(source="bad", tools=[CHECK]), dict(tools=[CHECK]),
+                        dict(source="different", submit=True), dict(submit=True)])
+        with patch("agent_recovery.mcp", side_effect=OSError):
+            sample = compare(BINARY, TASK, self.guide, lambda *_: dict(text=json.dumps(next(actions))),
+                             Budget(), False)
+        totals = summarize([completed, sample])
+        self.assertEqual((totals["starts"], totals["pairs"], totals["unavailable"]), (2, 1, 1))
+        self.assertEqual(totals["full"]["next_edits"], 1)
+        self.assertEqual(totals["full"]["cleared"], 0)
+
+    def test_recovery_distinguishes_a_different_error_from_success(self):
+        actions = iter([dict(source="bad", tools=[CHECK]), dict(tools=[CHECK]),
+                        dict(source=SOURCE.replace("receipts.ok", "missing.ok"), submit=True),
+                        dict(source="still_bad", submit=True)])
+        sample = compare(BINARY, TASK, self.guide, lambda *_: dict(text=json.dumps(next(actions))),
+                         Budget(), False)
+        totals = summarize([sample])
+        self.assertEqual(totals["full"]["changed_error"], 1)
+        self.assertEqual(totals["fresh"]["changed_error"], 0)
+        for key in ("full", "fresh"):
+            self.assertEqual(totals[key]["next_edits"], 1)
+            self.assertEqual(totals[key]["cleared"], 0)
+            self.assertEqual(totals[key]["verified"], 0)
+
+    def test_recovery_cli_alternates_order_and_preserves_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = Path(tmp) / "agent.py"
+            report = Path(tmp) / "results.json"
+            adapter.write_text(
+                "import json, sys\n"
+                "request = json.load(sys.stdin)\n"
+                "assert request['max_tokens'] == 4096\n"
+                "ctx = json.loads(request['messages'][-1]['content'])\n"
+                f"action = dict(source='invalid', tools=[{CHECK!r}])\n"
+                f"if ctx['turn'] == 3: action = dict(source={SOURCE!r}, submit=True)\n"
+                "json.dump(dict(text=json.dumps(action)), sys.stdout)\n"
+            )
+            cmd = [sys.executable, "-B", "eval/agent_recovery.py", "--adapter", adapter,
+                   "--model", "test", "--repeats", "2", "--task", "T01", "--out-json", report]
+            subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
+            data = json.loads(report.read_text())
+            self.assertEqual([s["fresh_first"] for s in data["starts"]], [True, False])
+            self.assertEqual(data["summary"], summarize(data["starts"]))
+            self.assertEqual(data["summary"]["fresh"]["verified_by_turn"]["5"], 2)
+            self.assertEqual(data["summary"]["full"]["cleared"], 2)
+            self.assertNotIn(SOURCE, report.read_text())
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(json.loads(report.read_text()), data)
 
     def test_repair_and_aggregation(self):
         repaired = self.trial(
