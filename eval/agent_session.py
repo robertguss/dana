@@ -1,0 +1,236 @@
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+from phase5_guide_eval import grade_source
+
+TOOLS = ("check", "explain", "test", "lock_catalog", "column_lineage", "quarantine_stub", "guide")
+MAX_SOURCE = 128 * 1024
+MAX_REPLY = 256 * 1024
+MAX_CONTEXT = 2 * 1024 * 1024
+INSTRUCTIONS = """Write a single complete Dana program with offline tests in job.dana.
+Return one JSON object per turn. No Markdown. Example actions:
+{"tools":[{"name":"lock_catalog","arguments":{}}]}
+{"source":"entire replacement program","tools":[{"name":"check","arguments":{"file":"job.dana"}},{"name":"test","arguments":{"file":"job.dana"}}]}
+{"submit":true}
+Supply source when changing the file. Tools act on the updated file. You can call several
+in one turn. Submit with the current or a new source and no tools when finished.
+Only these tools are available. There is no live data. Submit within the stated budget."""
+
+
+@dataclass(frozen=True)
+class Budget:
+    turns: int = 20
+    tools: int = 40
+    seconds: int = 600
+
+
+class Stop(Exception):
+    pass
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise Stop("time_limit")
+    return seconds
+
+
+def adapter_turn(executable, model, messages, timeout):
+    request = json.dumps(dict(model=model, messages=messages))
+    command = [sys.executable, "-I", executable] if executable.suffix == ".py" else [executable]
+    allowed_env = ("PATH", "DANA_EVAL_API_KEY", "DANA_EVAL_CHAT_URL")
+    with tempfile.TemporaryDirectory() as work:
+        result = subprocess.run(
+            command, input=request, cwd=work, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout, check=True,
+            env={k: os.environ[k] for k in allowed_env if k in os.environ},
+        )
+    return json.loads(result.stdout)
+
+
+def mcp(binary, root, deadline, call=None):
+    request = dict(jsonrpc="2.0", id=1, method="tools/list" if call is None else "tools/call")
+    if call is not None:
+        request["params"] = call
+    result = subprocess.run(
+        [binary, "mcp", "--workspace", root / "workspace", "--policy", root / "dana.policy",
+         "--lock", root / "schema.lock"],
+        input=json.dumps(request, ensure_ascii=False) + "\n", cwd=root, env={}, text=True,
+        capture_output=True, check=True, timeout=remaining(deadline),
+    )
+    response = json.loads(result.stdout)
+    if "error" in response:
+        if response["error"]["code"] == -32602:
+            return dict(error="invalid_arguments", text="Check the tool schema and use job.dana.")
+        raise Stop("tool_unavailable")
+    body = response["result"]
+    if call is None:
+        return [tool for tool in body["tools"] if tool["name"] in TOOLS]
+    text = body["content"][0]["text"]
+    error = None
+    if body["isError"]:
+        match = re.match(r"error\[(E\d+)\]", text)
+        error = match[1] if match else "tool_error"
+    return dict(error=error, text=text)
+
+
+def parse_action(text, has_source):
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict) or data.keys() - {"source", "tools", "submit"}:
+            return None
+        source = data.get("source")
+        if "source" in data and (not isinstance(source, str) or not source.strip()
+                                 or len(source.encode()) > MAX_SOURCE):
+            return None
+        calls, submit = data.get("tools", []), data.get("submit", False)
+        if not isinstance(calls, list) or type(submit) is not bool or bool(calls) == submit:
+            return None
+        if submit and not (source or has_source):
+            return None
+        for call in calls:
+            if (not isinstance(call, dict) or set(call) != {"name", "arguments"}
+                    or not isinstance(call["name"], str) or not isinstance(call["arguments"], dict)):
+                return None
+        json.dumps(calls, ensure_ascii=False, allow_nan=False).encode()
+        return source, calls, submit
+    except (ValueError, RecursionError):
+        return None
+
+
+def message(role, content):
+    return dict(role=role, content=content)
+
+
+def elapsed(start):
+    return round((time.monotonic() - start) * 1000)
+
+
+def converse(binary, task, guide, agent, budget, root, trace, drafts):
+    start = time.monotonic()
+    deadline = start + budget.seconds
+    (root / "workspace").mkdir()
+    job = root / "workspace/job.dana"
+    (root / "dana.policy").write_text(task.policy)
+    (root / "schema.lock").write_text(task.lock)
+    tools = mcp(binary, root, deadline)
+    if sorted(t["name"] for t in tools) != sorted(TOOLS):
+        raise Stop("tool_unavailable")
+    context = dict(task=task.task_id, request=task.prompt, policy=task.policy,
+                   lock=task.lock, tools=tools, guide=guide)
+    messages = [message("system", INSTRUCTIONS)]
+    tools_left = budget.tools
+    for turn in range(1, budget.turns + 1):
+        context.update(turn=turn, max_turns=budget.turns, tools_left=tools_left)
+        messages.append(message("user", json.dumps(context)))
+        if len(json.dumps(messages)) > MAX_CONTEXT:
+            return "context_limit"
+        event = dict(turn=turn, calls=[], revision=len(drafts), changed=False)
+        try:
+            before = time.monotonic()
+            reply = agent(messages, remaining(deadline))
+            remaining(deadline)
+            event["model_ms"] = elapsed(before)
+            if not isinstance(reply, dict) or not isinstance(reply.get("text"), str):
+                raise Stop("adapter_unavailable")
+            for key in ("input_tokens", "output_tokens", "cost_microusd"):
+                value = reply.get(key)
+                if value is not None and (type(value) is not int or value < 0):
+                    raise Stop("adapter_unavailable")
+                event[key] = value
+            text = reply["text"]
+            trace.append(event)
+            if len(text.encode()) > MAX_REPLY:
+                return "reply_limit"
+            action = parse_action(text, bool(drafts))
+        except (OSError, ValueError, subprocess.CalledProcessError, RecursionError):
+            raise Stop("adapter_unavailable") from None
+        messages.append(message("assistant", text))
+        if action is None:
+            event["error"] = "invalid_action"
+            context = dict(error="Invalid action. Send one JSON object with tools or submit.")
+            continue
+        source, calls, submit = action
+        if len(calls) > tools_left:
+            return "tool_limit"
+        if source is not None and (not drafts or source != drafts[-1][1]):
+            job.write_text(source)
+            drafts.append((turn, source))
+            event.update(revision=len(drafts), changed=True)
+        if submit:
+            return "submitted"
+        feedback = []
+        for call in calls:
+            name = call["name"]
+            before = time.monotonic()
+            record = dict(name=name if name in TOOLS else "unauthorized", error="interrupted")
+            event["calls"].append(record)
+            if name not in TOOLS:
+                result = dict(error="unauthorized", text="Use only the listed tools.")
+            else:
+                result = mcp(binary, root, deadline, call)
+            record.update(error=result["error"], ms=elapsed(before))
+            tools_left -= 1
+            feedback.append(result)
+            remaining(deadline)
+        context = dict(feedback=feedback)
+    return "turn_limit"
+
+
+def classify(grade):
+    if grade.passed and grade.outputs_ok is True:
+        return "verified"
+    if grade.note.startswith(("check: timeout", "format timeout", "test: timeout", "explain: timeout")):
+        return "grader_unavailable"
+    if not grade.check_ok:
+        return "check"
+    if not grade.format_idempotent:
+        return "format"
+    if not grade.test_ok:
+        return "test"
+    if not grade.ir_ok:
+        return "plan"
+    if grade.outputs_ok is None:
+        return "grader_unavailable"
+    if grade.note == "outputs: execution failed":
+        return "execution"
+    return "output_mismatch"
+
+
+def evaluate(binary, task, guide, agent, budget):
+    binary = Path(binary).resolve()
+    start = time.monotonic()
+    trace, drafts = [], []
+    try:
+        with tempfile.TemporaryDirectory() as workspace:
+            status = converse(binary, task, guide, agent, budget, Path(workspace), trace, drafts)
+    except Stop as exc:
+        status = str(exc)
+    except subprocess.TimeoutExpired:
+        status = "time_limit"
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        status = "tool_unavailable"
+    author_ms = elapsed(start)
+    grades = {}
+    revisions = []
+    for turn, source in drafts:
+        if source not in grades:
+            try:
+                grade = grade_source(binary, task, source)
+                diagnostic = re.match(r"(?:check|test): error\[(E\d+)\]", grade.note)
+                grades[source] = dict(result=classify(grade), diagnostic=diagnostic[1] if diagnostic else None)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                grades[source] = dict(result="grader_unavailable", diagnostic=None)
+        revisions.append(dict(turn=turn, **grades[source]))
+    verified = [r["turn"] for r in revisions if r["result"] == "verified"]
+    if status == "submitted":
+        status = revisions[-1]["result"]
+    return dict(task=task.task_id, status=status, turns=len(trace), author_ms=author_ms,
+                first_verified_turn=min(verified, default=None), revisions=revisions, trace=trace)

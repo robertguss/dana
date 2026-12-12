@@ -1,0 +1,161 @@
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent_eval import TASKS, Budget, capture_guide, evaluate, simulate, summary
+from agent_session import TOOLS
+from chat_adapter import complete
+from phase5_mutations import wrong_answers
+
+BINARY = Path("target/debug/dana")
+TASK = TASKS[0]
+SOURCE = TASK.reference_solution
+CHECK = dict(name="check", arguments=dict(file="job.dana"))
+TEST = dict(name="test", arguments=dict(file="job.dana"))
+
+
+class AgentTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.guide, _ = capture_guide(BINARY)
+
+    def trial(self, *actions, budget=Budget()):
+        stream = iter(actions)
+        self.contexts = []
+
+        def agent(messages, timeout):
+            self.assertGreater(timeout, 0)
+            self.contexts.append(json.loads(messages[-1]["content"]))
+            action = next(stream)
+            return dict(text=action if isinstance(action, str) else json.dumps(action),
+                        input_tokens=50, output_tokens=10, cost_microusd=15)
+
+        return evaluate(BINARY, TASK, self.guide, agent, budget)
+
+    def test_repair_and_aggregation(self):
+        repaired = self.trial(
+            dict(source="invalid", tools=[CHECK, TEST]),
+            dict(source="invalid", tools=[CHECK]),
+            dict(source="still_invalid", tools=[CHECK]),
+            dict(source=SOURCE, tools=[CHECK, TEST]),
+            dict(submit=True),
+        )
+        self.assertEqual(repaired["status"], "verified")
+        self.assertEqual(repaired["first_verified_turn"], 4)
+        self.assertEqual(repaired["turns"], 5)
+        self.assertEqual(len(repaired["revisions"]), 3)
+        self.assertEqual(repaired["revisions"][0]["diagnostic"], "E0002")
+        self.assertEqual(self.contexts[1]["feedback"][0]["error"], "E0002")
+        self.assertEqual({tool["name"] for tool in self.contexts[0]["tools"]}, set(TOOLS))
+        self.assertNotIn(SOURCE, json.dumps(self.contexts[0]))
+        self.assertNotIn("still_invalid", json.dumps(repaired))
+        first = self.trial(dict(source=SOURCE, submit=True))
+        unfinished = self.trial(dict(source=SOURCE, tools=[TEST]), budget=Budget(turns=1))
+        totals = summary([first, repaired, unfinished], 5)
+        self.assertEqual(totals["sessions"], 3)
+        self.assertEqual(totals["verified_by_turn"], {"1": 1, "3": 1, "5": 2})
+        self.assertEqual(totals["first_verified_draft_by_turn"], {"1": 2, "3": 2, "5": 3})
+        self.assertEqual(totals["median_turns_completed"], 3)
+        self.assertEqual(totals["median_edits_completed"], 1)
+        self.assertEqual(totals["median_turns_to_working_draft_completed"], 2.5)
+        self.assertEqual(totals["repeated_errors"], {"E0002": 1})
+        self.assertEqual(totals["tool_calls"], {"check": 4, "test": 3})
+        self.assertEqual(totals["cost_microusd"], 105)
+        self.assertEqual(totals["input_tokens"], 350)
+        self.assertEqual(totals["first_draft_verified"], 2)
+
+    def test_regression_and_private_grade(self):
+        _, wrong = next(wrong_answers(TASKS))
+        run = self.trial(dict(source=SOURCE, tools=[CHECK]),
+                         dict(source=wrong, tools=[TEST]), dict(submit=True))
+        self.assertEqual(run["first_verified_turn"], 1)
+        self.assertEqual(run["status"], "output_mismatch")
+        self.assertEqual(self.contexts[2]["feedback"], [dict(error=None, text="ok (1 passed)")])
+        self.assertNotIn("output_mismatch", json.dumps(self.contexts[1:]))
+        self.assertEqual(summary([run], 20)["verified"], 0)
+
+    def test_distinguishes_author_test_and_plan_errors(self):
+        failing_test = SOURCE.replace('| "Travel" | 2.00 |', '| "Travel" | 3.00 |')
+        missing_sink = SOURCE.replace(
+            "sink out_bad = stdout from receipts.bad |> select(.line, .column, .error_kind)\n", ""
+        )
+        run = self.trial(dict(source=failing_test, tools=[TEST]),
+                         dict(source=missing_sink, tools=[CHECK]),
+                         dict(source=SOURCE, submit=True))
+        self.assertEqual([r["result"] for r in run["revisions"]], ["test", "plan", "verified"])
+        self.assertEqual(run["trace"][0]["calls"][0]["error"], "E0301")
+
+    def test_denials_and_limits(self):
+        attempt = dict(name="run", arguments={"file": "job.dana"})
+        override = dict(name="check", arguments={"file": "job.dana", "policy": "alternate"})
+        run = self.trial("not json", dict(submit=True), dict(tools=[attempt, override]),
+                         dict(tools=[CHECK]), budget=Budget(tools=2))
+        self.assertEqual(run["status"], "tool_limit")
+        self.assertEqual(summary([run], 20)["invalid_actions"], 2)
+        self.assertEqual([f["error"] for f in self.contexts[-1]["feedback"]],
+                         ["unauthorized", "invalid_arguments"])
+        self.assertEqual(run["revisions"], [])
+        self.assertEqual(self.trial("bad", budget=Budget(turns=1))["status"], "turn_limit")
+        with patch("agent_session.mcp", side_effect=subprocess.TimeoutExpired("test", 1)):
+            self.assertEqual(self.trial()["status"], "time_limit")
+
+    def test_unavailable_and_malformed_adapter(self):
+        with patch("agent_session.grade_source", side_effect=OSError):
+            run = self.trial(dict(source=SOURCE, submit=True))
+        self.assertEqual(run["status"], "grader_unavailable")
+        result = evaluate(BINARY, TASK, self.guide, lambda *_: {}, Budget())
+        self.assertEqual(result["status"], "adapter_unavailable")
+        self.assertIsNone(summary([result], 20)["median_turns_completed"])
+
+    def test_all_workflows(self):
+        for task in TASKS:
+            with self.subTest(task=task.task_id):
+                run = evaluate(BINARY, task, self.guide, simulate(task), Budget())
+                self.assertEqual(run["status"], "verified")
+                self.assertEqual(run["first_verified_turn"], 3)
+                self.assertEqual(run["turns"], 4)
+                self.assertIsNone(summary([run], 20)["input_tokens"])
+
+    def test_adapter_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = Path(tmp) / "agent.py"
+            report = Path(tmp) / "results.json"
+            adapter.write_text(
+                "import json, sys\n"
+                "request = json.load(sys.stdin)\n"
+                "assert len(request['messages']) == 2\n"
+                f"source = {SOURCE!r} if request['model'] == 'a' else 'invalid'\n"
+                "json.dump(dict(text=json.dumps(dict(source=source, submit=True))), sys.stdout)\n"
+            )
+            cmd = [sys.executable, "-B", "eval/agent_eval.py", "--adapter", adapter,
+                   "--model", "a", "--model", "b", "--repeats", "2", "--task", "T01",
+                   "--out-json", report]
+            subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
+            data = json.loads(report.read_text())
+            self.assertFalse(data["simulated"])
+            self.assertEqual(data["models"]["a"]["summary"]["verified"], 2)
+            self.assertEqual(data["models"]["b"]["summary"]["terminal_statuses"], {"check": 2})
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(json.loads(report.read_text()), data)
+
+    def test_chat_mapping(self):
+        sample = b'{"choices":[{"message":{"content":"answer"}}],"usage":{"prompt_tokens":32}}'
+        with patch.dict("os.environ", DANA_EVAL_CHAT_URL="https://example.org/chat"), \
+                patch("chat_adapter.HTTPSConnection") as client:
+            conn = client.return_value
+            response = io.BytesIO(sample)
+            response.status = 200
+            conn.getresponse.return_value = response
+            request = dict(model="mock", messages=[])
+            self.assertEqual(complete(request), dict(text="answer", input_tokens=32, output_tokens=None))
+            self.assertEqual(json.loads(conn.request.call_args.kwargs["body"]), request)
+            conn.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

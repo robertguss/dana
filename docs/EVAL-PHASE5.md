@@ -1,5 +1,7 @@
 # Dana authoring evaluation
 
+Use the [multi-turn evaluation](EVAL-AGENTS.md) to measure autonomous authoring and repair. It reuses the independent grader below. The single-submission protocol remains available for comparison.
+
 ## Current protocol · synthetic-outputs-v1
 
 The grader checks programs against [host-owned synthetic examples](../eval/phase5_fixtures.py) after the four original gates. The agent receives the guide, prompt, policy and lock. Only the grader has the separate inputs and expected outputs during an isolated trial. The regression fixtures are public in the repository. Use fresh held-out tasks for independent model comparisons.

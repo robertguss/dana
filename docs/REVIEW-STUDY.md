@@ -2,7 +2,7 @@
 
 ## Facilitator protocol · Phase 1.5
 
-Use a reviewer who understands tabular data and has never seen these cases, the answer key or the example solutions. Record prior Dana experience. Run this exercise **before** the [quickstart](QUICKSTART.md), which teaches some of the same examples. Ask for consent to record decisions, explanations and elapsed time. Use an anonymous session ID and keep all responses private.
+Use a reviewer who understands tabular data and has never seen these cases, the answer key or the example solutions. Record prior Dana experience. Run this exercise before any optional [quickstart](QUICKSTART.md) practice, which teaches some of the same examples. Ask for consent to record decisions, explanations and elapsed time. Use an anonymous session ID and keep all responses private.
 
 ### Prepare one packet per person
 
@@ -39,8 +39,7 @@ Record the following for each first attempt.
 - Commit, session ID, prior experience, interruptions, assistance and completion status.
 - Verified detections out of three, with decision time in milliseconds for each change. Record which calculation, population or destination mistakes were accepted as matching, assigned another category or marked unsure.
 - False alarms among the three matching proposals, uncertainty on controls, median decision time across all six and any correct labels without supporting evidence.
-- Time to complete the quickstart from a clean setup, commands that failed, workarounds and any author help. Record this separately from review time.
 
-The milestone calls for an independent reviewer to identify all three changes and complete the quickstart unassisted. Report every miss and investigate the confusing step before trying fresh cases. There is no agreed speed threshold. This small exercise cannot establish comparative speed against SQL or estimate the error rate on unseen workloads. It does not grant export authority or replace adversarial review and human phase approval.
+Reviewers assess effects without writing or repairing programs. Record whether a reviewer independently identified all three changes. Report every miss and investigate the confusing step before trying fresh cases. There is no agreed speed threshold. This small exercise cannot establish comparative speed against SQL or estimate the error rate on unseen workloads. It does not grant export authority or replace adversarial review and human phase approval. Measure [AI authoring](EVAL-AGENTS.md) separately.
 
 Run `python3 -B eval/review_study.py self-test` after building Dana to rehearse the packet and scoring paths with simulated answers. This is also part of `make check-phase5`. Simulations provide no human trial evidence.

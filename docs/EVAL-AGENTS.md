@@ -1,0 +1,54 @@
+# How many turns does an agent need to write a working Dana job?
+
+The primary measure is **verified submissions by turn budget, out of all sessions**. A short run that ends with the wrong result is a failure. Compare time, edits and cost alongside completion. First-draft correctness is useful for diagnosing onboarding friction and has no pass threshold.
+
+## Run the offline rehearsal
+
+Use the [synthetic grader prerequisites](EVAL-PHASE5.md), including PostgreSQL and PyArrow. From the repository root, choose a fresh output path.
+
+```sh
+cargo build --locked -p dana-exec --bin dana
+python3 -B eval/agent_eval.py --simulate --out-json build/agent-rehearsal.json
+python3 -B eval/test_agent_eval.py
+```
+
+The scripted agent inspects the catalog, writes an invalid program, receives E0002, substitutes the reference solution, checks and tests it, then submits. Each task should have a verified draft at turn three and a verified submission at turn four. These are test expectations. Never use scripted runs to estimate model performance. CI exercises all 12 tasks without a model service.
+
+## Run a model
+
+Use only these public synthetic tasks. A live run transmits the guide, task, synthetic policy and lock, agent drafts and MCP feedback to your selected provider and may incur charges. The supplied [chat adapter](../eval/chat_adapter.py) expects a full HTTPS chat completions endpoint in `DANA_EVAL_CHAT_URL` and optionally a bearer token in `DANA_EVAL_API_KEY`. Configure those outside the repository. Use an endpoint that accepts `model` and `messages` and returns assistant text in `choices[0].message.content`. Supply the exact model ID in `MODEL`.
+
+```sh
+python3 -B eval/agent_eval.py --adapter eval/chat_adapter.py --model "$MODEL" \
+  --task T01 --max-turns 20 --max-tools 40 --seconds 600 --out-json build/agent-pilot.json
+```
+
+Start with one task to verify the provider, response format and context size. For a baseline on a shared endpoint set `MODEL_A`, `MODEL_B` and `MODEL_C` to three distinct model IDs.
+
+```sh
+python3 -B eval/agent_eval.py --adapter eval/chat_adapter.py \
+  --model "$MODEL_A" --model "$MODEL_B" --model "$MODEL_C" \
+  --repeats 3 --out-json build/agent-baseline.json
+```
+
+For separate providers, run the same command once per model with its own configuration and output file. Preselect the models, versions, provider settings, budget and task set. Record the checkout commit and build with the report. A complete baseline contains 108 sessions, 36 per model. Each starts with a fresh conversation and workspace. The public regression tasks can be familiar to models and are unsuitable for held-out claims.
+
+## Read a report
+
+The [runner](../eval/agent_eval.py) writes `agent-iterations-v1` JSON after each session. Check the protocol, simulation flag, guide digest, budgets, task IDs, repetition numbers and expected denominators before comparing reports. A missing run is incomplete evidence. Keep infrastructure failures visible and repeat affected conditions before drawing conclusions.
+
+- A **turn** is one returned model response, including malformed actions and submission. A turn may request several **tool calls**. A **draft** is the first source or a byte change to the current source. An **edit** is a draft after the first. Tool-only turns and identical rewrites do not count as edits. Reverting counts as an edit.
+- `verified_by_turn` counts correct final submissions by turns 1, 3, 5, 10, 20 and the configured limit, up to that limit. Divide by `sessions`. Inspect `terminal_statuses` for failures, especially `output_mismatch` when the author's checks passed. Exhausting a budget without submission counts as unfinished even if an earlier draft worked.
+- `first_verified_draft_by_turn` counts sessions that produced a working draft by each cutoff. A gap between this and submission can reflect useful verification, a later regression or unnecessary work. Inspect the turn trace before changing a tool. `first_draft_verified` is out of `sessions_with_drafts`.
+- Medians ending in `_completed` cover successful submissions only. `author_ms` includes agent and tool time and excludes independent grading. Each trace records draft changes, tool names, errors, timing and available usage. A repeated error means the same code appeared on consecutive drafts, counted once per pair. It can have different causes.
+- The report omits source, raw provider replies, arguments, diagnostic text, credentials and grader data. Token and cost totals are null when unavailable. A failed adapter or unavailable grader calls for investigation. The CLI exits nonzero on infrastructure failures and failed rehearsals. Model mistakes are measured outcomes.
+
+For example, if several agents encounter the same diagnostic across consecutive revisions, check the guide and reproduce the issue on a synthetic task. Change one thing, repeat the trials with fixed budgets and compare verified completion, wrong submissions and costs. Confirm any improvement on fresh tasks before treating it as a general result.
+
+## Authoring and grading boundaries
+
+The [session loop](../eval/agent_session.py) supplies the guide and the seven real tool schemas from `dana mcp`. The agent can replace one file, `job.dana`, request read-only or synthetic tools and submit. Policy and lock files live outside the workspace. No agent action runs a live job. Tool replies pass through the existing [MCP firewall](PRIVACY.md). The host counts denied requests against the tool budget. The defaults are 20 turns, 40 tool calls and 600 seconds per session. A batch exceeding the remaining budget ends the session before any action in that batch. Source is limited to 128 KiB, reply text to 256 KiB and serialized message history to 2 MiB.
+
+Only after the conversation ends does the [independent grader](EVAL-PHASE5.md) check each distinct draft. Its findings never go back to the agent. The final submitted source must pass checking, formatting, offline tests, plan requirements and synthetic output comparison. Results are limited to the fixtures and plan constraints. They cannot establish general semantic equivalence.
+
+A custom adapter is trusted host code. Pass its executable path with `--adapter`. Python files run under the current interpreter with `-I`. The adapter gets one JSON object on stdin with `model` and the full `messages` array. Return one JSON object with a `text` string and optional nonnegative integers `input_tokens`, `output_tokens` and `cost_microusd` (millionths of a US dollar). Make exactly one model request per invocation. Disable independent tool use, retries and persistent memory. The driver owns the interaction loop. Each invocation starts in a temporary directory with only PATH and the two optional evaluation variables forwarded. This is not an OS sandbox. Never give the model shell access, real metadata, private data or access to the repository.

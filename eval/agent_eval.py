@@ -1,0 +1,147 @@
+import argparse
+from collections import Counter
+from dataclasses import asdict
+from functools import partial
+import json
+from pathlib import Path
+import statistics
+
+from agent_session import Budget, adapter_turn, evaluate
+from phase5_guide_eval import TASKS, capture_guide
+
+PROTOCOL = "agent-iterations-v1"
+
+
+def summary(runs, limit):
+    completed = [r for r in runs if r["status"] == "verified"]
+    events = [event for r in runs for event in r["trace"]]
+    calls = [call for event in events for call in event["calls"]]
+    cutoffs = sorted({k for k in (1, 3, 5, 10, 20, limit) if k <= limit})
+    repeats = Counter()
+    for run in runs:
+        errors = [set() for _ in run["revisions"]]
+        for event in run["trace"]:
+            if event["revision"]:
+                errors[event["revision"] - 1].update(
+                    c["error"] for c in event["calls"] if c["error"]
+                )
+        for before, after in zip(errors, errors[1:]):
+            repeats.update(before & after)
+
+    def total(key):
+        if any(r["status"] in ("adapter_unavailable", "time_limit") for r in runs):
+            return None
+        if events and all(e.get(key) is not None for e in events):
+            return sum(e[key] for e in events)
+        return None
+
+    def median(items):
+        return statistics.median(items) if items else None
+
+    return dict(
+        sessions=len(runs), verified=len(completed),
+        terminal_statuses=Counter(r["status"] for r in runs),
+        verified_by_turn={str(k): sum(r["turns"] <= k for r in completed) for k in cutoffs},
+        first_verified_draft_by_turn={
+            str(k): sum(r["first_verified_turn"] is not None and r["first_verified_turn"] <= k
+                        for r in runs) for k in cutoffs
+        },
+        first_draft_verified=sum(bool(r["revisions"]) and r["revisions"][0]["result"] == "verified"
+                                 for r in runs),
+        sessions_with_drafts=sum(bool(r["revisions"]) for r in runs),
+        median_turns_completed=median([r["turns"] for r in completed]),
+        median_turns_to_working_draft_completed=median([r["first_verified_turn"] for r in completed]),
+        median_edits_completed=median([len(r["revisions"]) - 1 for r in completed]),
+        median_author_ms=median([r["author_ms"] for r in runs]),
+        draft_results=Counter(d["result"] for r in runs for d in r["revisions"]),
+        tool_calls=Counter(call["name"] for call in calls),
+        tool_errors=Counter(call["error"] for call in calls if call["error"]),
+        repeated_errors=repeats,
+        invalid_actions=sum(event.get("error") == "invalid_action" for event in events),
+        input_tokens=total("input_tokens"), output_tokens=total("output_tokens"),
+        cost_microusd=total("cost_microusd"),
+    )
+
+
+def positive(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return value
+
+
+def simulate(task):
+    def turn(messages, timeout):
+        context = json.loads(messages[-1]["content"])
+        index = context["turn"]
+        if index == 1:
+            action = dict(tools=[dict(name="lock_catalog", arguments={})])
+        elif index == 2:
+            action = dict(source="invalid", tools=[dict(name="check", arguments=dict(file="job.dana"))])
+        elif index == 3:
+            if context["feedback"][0]["error"] != "E0002":
+                raise AssertionError("missing repair diagnostic")
+            action = dict(source=task.reference_solution,
+                          tools=[dict(name=t, arguments=dict(file="job.dana")) for t in ("check", "test")])
+        else:
+            if any(result["error"] for result in context["feedback"]):
+                raise AssertionError("reference failed the author tools")
+            action = dict(submit=True)
+        return dict(text=json.dumps(action))
+    return turn
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--adapter", type=Path)
+    mode.add_argument("--simulate", action="store_true")
+    parser.add_argument("--model", action="append")
+    parser.add_argument("--task", action="append", choices=[t.task_id for t in TASKS])
+    parser.add_argument("--repeats", type=positive, default=1)
+    parser.add_argument("--max-turns", type=positive, default=Budget.turns)
+    parser.add_argument("--max-tools", type=positive, default=Budget.tools)
+    parser.add_argument("--seconds", type=positive, default=Budget.seconds)
+    parser.add_argument("--dana-bin", type=Path, default=Path("target/debug/dana"))
+    parser.add_argument("--out-json", type=Path, required=True)
+    args = parser.parse_args()
+    if bool(args.model) != bool(args.adapter):
+        parser.error("supply --model only with --adapter and at least once for live runs")
+    models = args.model or ["scripted-repair"]
+    if len(set(models)) != len(models):
+        parser.error("duplicate model, use --repeats")
+    if args.adapter and not args.adapter.is_file():
+        parser.error("adapter does not exist")
+    budget = Budget(args.max_turns, args.max_tools, args.seconds)
+    guide, digest = capture_guide(args.dana_bin)
+    tasks = [t for t in TASKS if not args.task or t.task_id in args.task]
+    report = dict(protocol=PROTOCOL, simulated=args.simulate, guide_sha256=digest,
+                  budget=asdict(budget), repeats=args.repeats, models={})
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    if args.out_json.exists():
+        parser.error("choose a new --out-json path")
+    with args.out_json.open("x") as output:
+        for model in models:
+            runs = []
+            for repeat in range(1, args.repeats + 1):
+                for task in tasks:
+                    agent = simulate(task) if args.simulate else partial(adapter_turn, args.adapter.resolve(), model)
+                    result = evaluate(args.dana_bin, task, guide, agent, budget)
+                    runs.append(dict(repeat=repeat, **result))
+                    totals = summary(runs, budget.turns)
+                    report["models"][model] = dict(summary=totals, sessions=runs)
+                    output.seek(0)
+                    json.dump(report, output, indent=2)
+                    output.write("\n")
+                    output.truncate()
+                    output.flush()
+                    print(model, repeat, task.task_id, result["status"], flush=True)
+            print(json.dumps(totals, indent=2))
+    return int(any(r["status"].endswith("_unavailable")
+                   or any(d["result"] == "grader_unavailable" for d in r["revisions"])
+                   or (args.simulate and r["status"] != "verified")
+                   for m in report["models"].values() for r in m["sessions"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

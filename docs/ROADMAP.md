@@ -6,11 +6,20 @@ The [guarantee ledger](GUARANTEE-LEDGER.md) describes the 0.9.0-alpha implementa
 
 | Milestone | Evidence to collect | Status |
 |---|---|---|
-| 1.5 · Confidence in existing workflows | Independent synthetic output checks, readable calculation changes and stateful workload baselines. Have a second person complete the [timed review](REVIEW-STUDY.md) and [unassisted quickstart](QUICKSTART.md). Record time, misses and false alarms. | In progress. Independent human trial, adversarial review and phase approval pending. |
+| 1.5 · AI authoring effectiveness | Measure [turns to verified completion](EVAL-AGENTS.md), edits, repeated errors and silent wrong answers across models. Improve the guide, tools and diagnostics. Evaluate human oversight separately. | In progress. Live baseline, held-out evaluation, adversarial review and approval pending. |
 | 2 · 0.10 · Operate and recover a private job | Reference host deployment, reviewed input and policy versions, persistent classifications, private receipts, release budgets and recovery between destinations. An independent operator completes registrar sync and recovery drills. | Proposed |
 | 3 · 0.11 · Composition and parity | Cover combined suppression and shuffle, untrusted file control, observer equivalence and generated differential cases. Publish tested capacity limits. | Proposed |
 | 4 · 0.12 beta · Independent value | Held-out tasks across models, comparable restricted SQL and incumbent workflows, timed human review and independent partner use. | Proposed |
 | 1.0 decision | External teams repeat, upgrade and recover workflows without maintainer intervention. | Proposed |
+
+### Phase 1.5 work
+
+1. **A · Instrument authoring.** Separate turns, tool calls and edits. Grade drafts independently. Test the loop with scripted agents in CI.
+2. **B · Establish the baseline.** Run three model families on the 12 synthetic tasks, three fresh sessions per task. Report verified completion by turn budget and investigate failures. First-draft correctness is descriptive.
+3. **C · Reduce wasted turns.** Choose a recurring obstacle from the traces. Change one guide section, diagnostic or tool at a time. Repeat the same trials and check for regressions in correctness, privacy and cost.
+4. **D · Check generalization.** Freeze the protocol and repeat on fresh, held-out assignments. Report limitations and unresolved wrong results before phase review.
+
+Humans control permissions and assess effects. The [timed review](REVIEW-STUDY.md) tests whether a reviewer can identify a changed calculation, population or destination. The [quickstart](QUICKSTART.md) is optional practice. Human programming proficiency is not an authoring criterion.
 
 See the [alpha assessment](plans/2026-12-12-dana-alpha-assessment.md) for the experiments behind this sequence.
 
