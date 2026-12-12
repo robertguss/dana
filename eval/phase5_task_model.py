@@ -23,3 +23,4 @@ class GradeResult:
     ir_ok: bool
     passed: bool
     note: str
+    outputs_ok: bool | None = None

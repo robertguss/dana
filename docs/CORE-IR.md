@@ -170,8 +170,9 @@ expressions over filters (or non-root fallible steps), emits PostgreSQL
 `CAST(... AS BIGINT)` only on integer arithmetic/sum expressions rather than base
 reads, and uses B-tree-indexable `=`/`IS NULL`/`AND`/`OR` predicates when safe.
 In the VM, exact `Float` `sum`, `mean`, and `rolling_mean` use a fixed-size
-288-byte stack Kulisch superaccumulator (`[u64; 36]`, zero heap allocation) with
-single nearest-even rounding matching `Numbers.lean`; eligible single-consumer
+288-byte Kulisch superaccumulator (`[u64; 36]`) with single nearest-even rounding
+matching `Numbers.lean`. Aggregate and window state store the accumulator in
+a `Box`. Eligible single-consumer
 joins build the right index first and stream the left input in `O(right)` memory;
 and `Limit` cancels upstream streaming early (`PushFlow::Done`) only when provably
 sound (no fallible expression upstream of `Limit`, no `.bad` consumer on that

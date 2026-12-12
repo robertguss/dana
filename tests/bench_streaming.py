@@ -81,6 +81,56 @@ def count_csv_data_rows(path: Path) -> int:
     return total - 1
 
 
+def measure_stateful_jobs(dana_bin: Path, work: Path) -> None:
+    policy = work / "groups.policy"
+    lock = work / "groups.lock"
+    job = work / "groups.dana"
+    policy.write_text('allow read file "rows.csv" []\nallow write file "result.csv" []\n')
+    lock.write_text(
+        'file "rows.csv" {\n row []\n order []\n id: bigint []\n grp: bigint []\n amount: bigint []\n}\n'
+    )
+    cases = [
+        ("projection", "select(.id, .amount)", "id,amount"),
+        ("20 groups", "group_by(.grp) |> summarize(total: sum(.amount))", "grp,total"),
+        ("unique groups", "group_by(.id) |> summarize(total: sum(.amount))", "id,total"),
+        ("window", "window(partition_by: [.grp], order_by: [desc(.id)], rn: row_number())", "id,grp,amount,rn"),
+    ]
+    print("Stateful workloads (peak RSS observation, exact output required):")
+    for n in (50_000, 250_000):
+        with (work / "rows.csv").open("w") as rows:
+            rows.write("id,grp,amount\n")
+            for i in range(n):
+                rows.write(f"{i},{i % 20},{i % 100}\n")
+        for name, operation, header in cases:
+            job.write_text(
+                'schema Row { id: Int grp: Int amount: Int }\n'
+                'source s = file("rows.csv") as Row\n'
+                f'pipeline p = s.ok |> {operation}\n'
+                'sink out = file("result.csv") from p\n'
+            )
+            elapsed, rss = run_measured(
+                [str(dana_bin), "run", str(job), "--root", str(work), "--policy", str(policy), "--lock", str(lock)],
+                work,
+            )
+            result = work / "result.csv"
+            with result.open() as rows:
+                if rows.readline() != header + "\n":
+                    raise AssertionError(f"{name}: wrong header")
+                for i in range(20 if name == "20 groups" else n):
+                    if name == "20 groups":
+                        expected = f"{i},{(40 + i) * (n // 20)}"
+                    elif name == "window":
+                        expected = f"{i},{i % 20},{i % 100},{n // 20 - i // 20}"
+                    else:
+                        expected = f"{i},{i % 100}"
+                    if rows.readline() != expected + "\n":
+                        raise AssertionError(f"{name}: wrong output at row {i + 1}")
+                if rows.readline():
+                    raise AssertionError(f"{name}: extra output")
+            result.unlink()
+            print(f"{name:>14} {n:>8} rows {elapsed:>7.3f} s {rss:>7.2f} MiB")
+
+
 def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     subprocess.run(
@@ -297,6 +347,7 @@ def main() -> int:
                 raise AssertionError(
                     f"{label} memory grew super-linearly: min={min_r:.2f} MiB, max={max_r:.2f} MiB"
                 )
+        measure_stateful_jobs(dana_bin, work)
     return 0
 
 

@@ -720,3 +720,56 @@ sink preview = stdout from monthly
 
     Ok(())
 }
+
+#[test]
+fn explain_distinguishes_formulas_without_literal_payloads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let policy = parse_policy(include_bytes!("../../../examples/dana.policy"))?;
+    let lock = parse_lock(include_bytes!("../../../examples/schema.lock"))?;
+    let example = include_str!("../../../examples/enrollment_report.dana");
+    let changed = example.replace("sum(.credits)", "sum(.credits + 987654321)");
+    for (src, expected) in [
+        (example, "credits = sum(.credits)"),
+        (&changed[..], "credits = sum((.credits + <Int>))"),
+    ] {
+        let plain = explain_source(src.as_bytes(), &policy, Some(&lock))?;
+        let json =
+            dana_exec::runtime::explain::explain_source_json(src.as_bytes(), &policy, Some(&lock))?;
+        for report in [plain, json] {
+            assert!(report.contains(expected));
+            assert!(report.contains("headcount = count_distinct(.student_id)"));
+            assert!(report.contains("order by desc(.credits) | rank = rank()"));
+            assert!(report.contains("asc(.rank), asc(.program)"));
+            assert!(!report.contains("987654321"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explain_expands_helpers_without_echoing_constraints_or_interpolation_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let policy = parse_policy(include_bytes!("../../../examples/dana.policy"))?;
+    let lock = parse_lock(include_bytes!("../../../examples/schema.lock"))?;
+    let src = br#"param cutoff: Decimal = 987654.33
+schema Expense {
+  category: Text from "Category" where .category != "HIDDEN_CATEGORY"
+  amount: Decimal from "Amount"
+}
+fn include_row(x: Decimal) -> Bool { x >= cutoff }
+source receipts = file("expenses.csv") as Expense
+pipeline kept = receipts.ok |> where(include_row(.amount))
+  |> derive(label: "HIDDEN_PREFIX${.category}HIDDEN_SUFFIX")
+sink out = stdout from kept
+"#;
+    let plain = explain_source(src, &policy, Some(&lock))?;
+    let json = dana_exec::runtime::explain::explain_source_json(src, &policy, Some(&lock))?;
+    for report in [plain, json] {
+        assert!(report.contains("category: (.category != <Text>)"));
+        assert!(report.contains("(.amount >= <Decimal>)"));
+        assert!(report.contains("label = interpolate(.category)"));
+        assert!(!report.contains("987654"));
+        assert!(!report.contains("HIDDEN_"));
+    }
+    Ok(())
+}

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod logic;
+
 use crate::plan::{PlanAnalysis, StepDecision, analyze_program};
 use crate::runtime::args::parse_explain_args;
 use crate::runtime::loader::load_entry_workspace;
@@ -182,6 +184,9 @@ fn render_explain(
                 fmt_label(&src.ty.1.outcome),
                 fmt_fields(&src.ty.1.fields),
             );
+            for constraint in logic::constraints(src) {
+                let _ = writeln!(out, "    constraint: {constraint}");
+            }
         }
     }
 
@@ -219,6 +224,9 @@ fn render_explain(
                 fmt_label(&plan.0.outcome),
                 fmt_fields(&plan.0.fields),
             );
+            if let Some(logic) = logic::describe(&plan.1) {
+                let _ = writeln!(out, "    logic: {logic}");
+            }
         }
     }
 
@@ -487,6 +495,7 @@ fn build_explain_json(
             obj.push(("outcome".into(), label_json(&src.ty.1.outcome)));
             obj.push(("keys".into(), keys_json(&src.keys)));
             obj.push(("fields".into(), fields_json(&src.ty.1.fields)));
+            obj.push(("constraints".into(), string_array(&logic::constraints(src))));
             Json::Object(obj)
         })
         .collect();
@@ -516,6 +525,10 @@ fn build_explain_json(
             Json::Object(vec![
                 ("step".into(), Json::Number(pi.to_string())),
                 ("op".into(), Json::String(fmt_op_static(&plan.1))),
+                (
+                    "logic".into(),
+                    logic::describe(&plan.1).map_or(Json::Null, Json::String),
+                ),
                 ("row".into(), label_json(&plan.0.membership)),
                 ("order".into(), label_json(&plan.0.order)),
                 ("outcome".into(), label_json(&plan.0.outcome)),

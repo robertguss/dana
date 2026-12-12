@@ -1,4 +1,26 @@
-# Dana v2 — Phase 5 Guide-Only AI Evaluation (Pre-Registration & Results)
+# Dana authoring evaluation
+
+## Current protocol · synthetic-outputs-v1
+
+The grader checks programs against [host-owned synthetic examples](../eval/phase5_fixtures.py) after the four original gates. The agent receives the guide, prompt, policy and lock. Only the grader has the separate inputs and expected outputs during an isolated trial. The regression fixtures are public in the repository. Use fresh held-out tasks for independent model comparisons.
+
+Run from the repository root as an unprivileged user with Python 3.10+, PyArrow, PostgreSQL server and client tools (`initdb`, `pg_ctl`, `psql`) and the normal Dana build prerequisites. Put the PostgreSQL binaries on PATH or use the standard Ubuntu PostgreSQL layout. The existing Linux CI environment provides these tools.
+
+```sh
+cargo build --locked -p dana-exec --bin dana
+python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test
+```
+
+The [output check](../eval/phase5_outputs.py) runs the submitted program in a fresh temporary directory under the task's policy and lock. It passes only synthetic bindings to the run and enables export only on the private report tasks. Database tasks create disposable loopback PostgreSQL clusters with fresh passwords. The pseudonym test uses a fresh synthetic key. The self-test needs no model or production resources.
+
+- For stdout, compare complete headers, values, order and multiplicity. Ignore sink identifiers and allow the two expenses tables in either declaration order. Check sink counts separately.
+- For private files, check permissions and compare ordered Parquet rows with PyArrow, JSONL records by content, and sanitized CSV bytes with independently calculated HMAC pseudonyms.
+- For roster sync, compare both quarantine records and the entire destination table. A trigger records actual insert and update events so an unnecessary write also counts as a mismatch.
+- Require all 12 references and the five original negative controls to behave as expected. The [14 known wrong answers](../eval/phase5_mutations.py) must clear the original gates and fail specifically on output comparison. A separate missing insert must fail the database check. Tool errors and timeouts cannot satisfy a wrong-answer control.
+
+The live report records `outputs_ok` per task. A null value means comparison was skipped or unavailable. The historical score below used a different protocol. The self-test measures regression coverage and says nothing about a model's current pass rate, human review time or deployment isolation.
+
+## Historical Phase 5 guide-only evaluation
 
 This is a historical evaluation of the pre-Phase-0 CLI and guide. The result measures authored-program acceptance and tests for the 12 locked tasks. It did not measure live execution, runtime privacy, or the staged-file replacement for HTTPS tasks T05–T07. The current CI self-test exercises the harness with known programs and does not rerun model trials.
 
