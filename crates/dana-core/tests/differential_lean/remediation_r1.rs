@@ -4,7 +4,7 @@ use dana_core::ir::{check::bottom, *};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
-fn fld(f: &Field) -> Expr {
+pub(super) fn fld(f: &Field) -> Expr {
     Expr {
         ty: f.ty,
         label: f.label.clone(),
@@ -14,12 +14,12 @@ fn fld(f: &Field) -> Expr {
     }
 }
 
-fn ann(mut e: Expr, fs: &[Field]) -> Expr {
+pub(super) fn ann(mut e: Expr, fs: &[Field]) -> Expr {
     assert_eq!(expr::annotate(&mut e, fs), Ok(()));
     e
 }
 
-fn append_plan(
+pub(super) fn append_plan(
     p: &mut Program,
     ctx: Option<&Context>,
     op: Op,
@@ -30,7 +30,7 @@ fn append_plan(
     Ok(i)
 }
 
-fn db_source(
+pub(super) fn db_source(
     name: &str,
     table: &str,
     plan_idx: usize,

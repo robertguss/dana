@@ -51,11 +51,11 @@ theorem lookup_name {t : TableTy} {n f} (h : t.lookup n = .ok f) : f.name = n :=
   cases h
   simpa using List.find?_some eq
 
-theorem assigned_value (t i xs n f row updates)
+theorem assigned_value (t reads i xs n f row updates)
     (typed : rowConforms t row)
     (valid : ∀ x ∈ xs, validExpr t.fields x.2 = true)
     (run : xs.mapM (updateValue (t.names.zip row)) = .ok updates)
-    (field : assignedField t i xs n = .ok f) :
+    (field : assignedField t reads i xs n = .ok f) :
     ∃ v, (updates ++ t.names.zip row).lookup f.name = some v ∧ valueAt f.ty v := by
   have value := assignment_lookup _ _ _ _ (aligned_bindings typed) valid run n
   unfold assignedField at field
@@ -102,6 +102,6 @@ theorem derive_preserves (j assignments) : preservesSchema (.derive j assignment
   apply named_values fs
   intro f hf
   obtain ⟨n,_,field⟩ := mapped_ok fields f hf
-  exact assigned_value _ _ _ _ _ _ _ (typed x hmem) (fun z hz => valid.2.2 z.1 z.2 hz) values field
+  exact assigned_value _ _ _ _ _ _ _ _ (typed x hmem) (fun z hz => valid.2.2 z.1 z.2 hz) values field
 
 end DanaCore

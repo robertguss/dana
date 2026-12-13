@@ -54,6 +54,59 @@ pub fn disjoint_plans(a: &[Origin], b: &[Origin]) -> bool {
     !a.iter().any(|o| b.iter().any(|p| o.plan == p.plan))
 }
 
+pub fn read_ancestors(p: &Program, limit: usize, start: usize) -> Vec<usize> {
+    let prefix = &p.plans[..limit.min(p.plans.len())];
+    let mut needed = if start < prefix.len() {
+        vec![start]
+    } else {
+        vec![]
+    };
+    let mut reads = vec![];
+    for (idx, q) in prefix.iter().enumerate().rev() {
+        if needed.contains(&idx) {
+            if matches!(q.1, Op::Read(..)) {
+                reads.push(idx);
+            } else {
+                needed.extend(q.1.parents());
+            }
+        }
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    reads
+}
+
+pub fn table_origins(t: &TableTy, reads: &[usize], fresh_plan: usize) -> Vec<Origin> {
+    let mut origins = vec![Origin {
+        plan: fresh_plan,
+        stream: 0,
+        determinant: vec![],
+    }];
+    let mut seen_plans = vec![];
+    for f in &t.fields {
+        for o in &f.grain.origins {
+            seen_plans.push(o.plan);
+            origins.push(Origin {
+                plan: o.plan,
+                stream: o.stream,
+                determinant: vec![],
+            });
+        }
+    }
+    for &r in reads {
+        if !seen_plans.contains(&r) {
+            origins.push(Origin {
+                plan: r,
+                stream: 0,
+                determinant: vec![],
+            });
+        }
+    }
+    origins.sort_by_cached_key(Wire::render);
+    origins.dedup();
+    origins
+}
+
 pub fn next_stream(t: &TableTy) -> usize {
     t.fields
         .iter()

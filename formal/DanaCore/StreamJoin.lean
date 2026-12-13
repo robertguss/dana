@@ -161,9 +161,9 @@ theorem join_stream (kind a b ns) : preservesStream (.join kind a b ns) := by
           have osmem : o1.stream ∈ streams := distinctStreams_mem hrf o1in
           exact ⟨{o1 with stream := streams.idxOf o1.stream},mem_canonicalizeField_origins.mpr ⟨o1,o1in,rfl⟩,
             ep,o1.stream,osmem,rfl,pair,hidx,.inr ⟨Nat.le_add_left shift oy.stream,y,hp2,by simpa [o1] using hs⟩⟩
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ ⟨s1,hs1m,e1,pair1,hp1,hpre1⟩ ⟨s2,hs2m,e2,pair2,hp2,hpre2⟩
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 ⟨s1,hs1m,e1,pair1,hp1,hpre1⟩ ⟨s2,hs2m,e2,pair2,hp2,hpre2⟩
     obtain ⟨rf,hrf,rfl⟩ := List.mem_map.mp hf
-    dsimp only [canonicalizeField] at cur
+    dsimp only [canonicalizeField] at cur hu1
     have cohrf : coherentOrigins rf.grain.origins = true := by
       rwa [coherentOrigins_canonicalize (fun o' ho' => distinctStreams_mem hrf ho')] at coh
     obtain ⟨o1,ho1,rfl⟩ := mem_canonicalizeField_origins.mp ho
@@ -171,14 +171,18 @@ theorem join_stream (kind a b ns) : preservesStream (.join kind a b ns) := by
     have s2eq : s2 = o1.stream := idxOf_inj hs2m (distinctStreams_mem hrf ho1) e2
     subst s1eq s2eq
     have hrf' : rf ∈ joinFields kind (prior a).ty (prior b).ty ns dlab := hrf
+    have hp1' : (matchRows kind (prior a).ty (prior b).ty ns (prior a).rows (prior b).rows)[r1.2]? = some pair1 := hp1
     unfold joinFields at hrf'
     split at hrf'
     · rename_i existence
       have slt : o1.stream < shift := nextStream_gt hrf' ho1
+      have hmem : rf.name ∈ (prior a).ty.names := List.mem_map_of_mem hrf'
+      simp only [planDeps,joinDeps,List.contains_iff_mem.mpr hmem,↓reduceIte,atRow,hp1',
+        Option.map_some,Option.getD_some,fromLeft] at hu1
       rcases hpre1 with ⟨_,hsa1⟩|⟨hge,_⟩
       · rcases hpre2 with ⟨_,hsa2⟩|⟨hge,_⟩
         · have eqx := specA.2.1 rf hrf' cur cohrf o1 ho1 pair1.1 (match_members (List.mem_of_getElem? hp1)).1
-            pair2.1 (match_members (List.mem_of_getElem? hp2)).1 u equ hsa1 hsa2
+            pair2.1 (match_members (List.mem_of_getElem? hp2)).1 u equ hu1 hsa1 hsa2
           have safe : kind = .semi ∨ kind = .anti ∨ (prior b).ty.grain.covers ns := by
             simp only [Bool.or_eq_true,beq_iff_eq] at existence
             exact existence.imp_right Or.inl
@@ -191,41 +195,43 @@ theorem join_stream (kind a b ns) : preservesStream (.join kind a b ns) := by
       rcases List.mem_append.mp hrf' with hl|hr'
       · obtain ⟨fx,hfx,rfl⟩ := List.mem_map.mp hl
         obtain ⟨rightCov,curA,_⟩ := left_active hfx (label_names lb) vb.keys.1.1 cur
+        have hnm : (leftJoinField (prior b).ty (nextStream (prior a).ty) ns ((prior a).ty.grain.covers ns) ((prior b).ty.grain.covers ns) fx).name = fx.name := by
+          cases h : ns.contains fx.name <;> cases g : (prior b).ty.lookup fx.name <;>
+            simp only [Bool.false_eq_true,ite_false,ite_true,leftJoinField,h,g]
+        have hmem : fx.name ∈ (prior a).ty.names := List.mem_map_of_mem hfx
+        simp only [planDeps,joinDeps,atRow,hp1',Option.map_some,Option.getD_some,
+          hnm,List.contains_iff_mem.mpr hmem,↓reduceIte,fromLeft] at hu1
         rcases leftJoinField_origins_cases ho1 with hox|⟨fy,hns,hlu,hoyS⟩
         · have slt : o1.stream < shift := nextStream_gt hfx hox
           rcases hpre1 with ⟨_,hsa1⟩|⟨hge,_⟩
           · rcases hpre2 with ⟨_,hsa2⟩|⟨hge,_⟩
             · have cohA := coherentOrigins_subset (fun o' ho' => leftJoinField_origins_left ho') cohrf
               have eqx := specA.2.1 fx hfx curA cohA o1 hox pair1.1 (match_members (List.mem_of_getElem? hp1)).1
-                pair2.1 (match_members (List.mem_of_getElem? hp2)).1 u equ hsa1 hsa2
+                pair2.1 (match_members (List.mem_of_getElem? hp2)).1 u equ hu1 hsa1 hsa2
               obtain ⟨x1,p1⟩ := pair1; obtain ⟨x2,p2⟩ := pair2; dsimp only at eqx; subst eqx
               exact zipIdx_eq_of_snd hr1 hr2 (matchRows_left_inj vb.keys (.inr (.inr rightCov)) hp1 hp2)
             · omega
           · omega
-        · obtain ⟨oy,hoy,heqo⟩ := mem_shiftOrigins.mp hoyS
+        · obtain ⟨oy,_,heqo⟩ := mem_shiftOrigins.mp hoyS
           have sge : shift ≤ o1.stream := by rw [heqo]; exact Nat.le_add_left shift oy.stream
-          rcases hpre1 with ⟨hlt,_⟩|⟨_,y1,hy1,hsb1⟩
-          · omega
-          · rcases hpre2 with ⟨hlt,_⟩|⟨_,y2,hy2,hsb2⟩
-            · omega
-            · obtain ⟨hlc,curB,subR⟩ := leftJoinField_right_active hns hlu cur
-              have hfy : fy ∈ (prior b).ty.fields := by
-                unfold TableTy.lookup at hlu
-                cases hfd : (prior b).ty.fields.find? (·.name == fx.name) with
-                | none => rw [hfd] at hlu; cases hlu
-                | some fy' => rw [hfd] at hlu; injection hlu with e; subst e; exact List.mem_of_find?_eq_some hfd
-              have cohBs : coherentOrigins (shiftOrigins shift fy.grain).origins = true :=
-                coherentOrigins_subset subR cohrf
-              have cohB : coherentOrigins fy.grain.origins = true := by rwa [coherentOrigins_shift] at cohBs
-              have eqp : o1.plan = oy.plan := by rw [heqo]
-              have eqs : o1.stream - shift = oy.stream := by rw [heqo]; dsimp only [shift]; omega
-              have eqy := specB.2.1 fy hfy curB cohB oy hoy y1 ((match_members (List.mem_of_getElem? hp1)).2 y1 hy1).1
-                y2 ((match_members (List.mem_of_getElem? hp2)).2 y2 hy2).1 u (equ.trans eqp)
-                (by rwa [eqp,eqs] at hsb1) (by rwa [eqp,eqs] at hsb2)
-              subst eqy
-              obtain ⟨x1,p1⟩ := pair1; obtain ⟨x2,p2⟩ := pair2; dsimp only at hy1 hy2; subst hy1 hy2
-              exact zipIdx_eq_of_snd hr1 hr2 (matchRows_right_inj va.keys hlc hp1 hp2)
+          have nonA : fx.grain.risk ≠ .nonAdditive := by rw [curA]; decide
+          obtain ⟨ox,hox,epx,_⟩ := specA.1 fx hfx nonA pair1.1 (match_members (List.mem_of_getElem? hp1)).1 u hu1
+          have slt : ox.stream < shift := nextStream_gt hfx hox
+          have eqs : ox.stream = o1.stream :=
+            coherentOrigins_iff.mp cohrf ox (leftJoinField_origins_left hox) o1 ho1 (epx.trans equ)
+          omega
       · obtain ⟨fy,hfy,rfl⟩ := List.mem_map.mp hr'
+        have fresh : fy.name ∉ (prior a).ty.names := by
+          have nd := typed.1
+          simp only [TableTy.names,canonicalizeFields_names,join_names ordinary] at nd
+          have mem : fy.name ∈ extraNames (prior b).ty ns := by
+            simpa [extraNames,TableTy.names,List.filter_map,Function.comp_def] using
+              (List.mem_map_of_mem (f := Field.name) hfy)
+          exact fun h => (List.nodup_append.mp nd).2.2 _ h _ mem rfl
+        have hrnm : (rightJoinField (nextStream (prior a).ty) kind.outer ((prior a).ty.grain.covers ns) dlab fy).name = fy.name := rfl
+        simp only [planDeps,joinDeps,atRow,hp1',Option.map_some,Option.getD_some] at hu1
+        rw [hrnm,show (prior a).ty.names.contains fy.name = false by simp [fresh]] at hu1
+        simp only [Bool.false_eq_true,↓reduceIte] at hu1
         simp only [rightJoinField] at cur cohrf ho1
         cases hlc : (prior a).ty.grain.covers ns with
         | false => simp only [hlc,Bool.false_eq_true,↓reduceIte] at cur; exact False.elim (fan_inactive _ cur)
@@ -240,9 +246,10 @@ theorem join_stream (kind a b ns) : preservesStream (.join kind a b ns) := by
             · have cohB : coherentOrigins fy.grain.origins = true := by rwa [coherentOrigins_shift] at cohrf
               have eqp : o1.plan = oy.plan := by rw [heqo]
               have eqs : o1.stream - shift = oy.stream := by rw [heqo]; dsimp only [shift]; omega
+              simp only [fromRight,hy1] at hu1
               have eqy := specB.2.1 fy (List.mem_filter.mp hfy).1 cur cohB oy hoy
                 y1 ((match_members (List.mem_of_getElem? hp1)).2 y1 hy1).1
-                y2 ((match_members (List.mem_of_getElem? hp2)).2 y2 hy2).1 u (equ.trans eqp)
+                y2 ((match_members (List.mem_of_getElem? hp2)).2 y2 hy2).1 u (equ.trans eqp) hu1
                 (by rwa [eqp,eqs] at hsb1) (by rwa [eqp,eqs] at hsb2)
               subst eqy
               obtain ⟨x1,p1⟩ := pair1; obtain ⟨x2,p2⟩ := pair2; dsimp only at hy1 hy2; subst hy1 hy2

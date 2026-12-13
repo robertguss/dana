@@ -166,7 +166,7 @@ theorem read_stream {p ctx i t j arm s inputs bags perms macs rows prior}
       simp only [List.mem_map,List.mem_cons,List.not_mem_nil,or_false] at hf
       obtain ⟨nm,_,rfl⟩ := hf
       exact ⟨⟨i,0,["line"]⟩,by simp [hintro],rfl,rfl,rfl,rfl⟩
-  · intro f _ _ _ _ _ r1 hr1 r2 hr2 u _ h1 h2
+  · intro f _ _ _ _ _ r1 hr1 r2 hr2 u _ _ h1 h2
     have eq2 : r1.2 = r2.2 := congrArg Occurrence.index (h1.2.2.symm.trans h2.2.2)
     exact zipIdx_eq_of_snd hr1 hr2 eq2
   · intro f _ _ _ d fuel key origKey path _ _ r hr u _ hs
@@ -238,14 +238,17 @@ theorem reindex_stream {p inputs i j t ys deps b xs Sj} (lt : j < i)
     obtain ⟨o,ho,ep,hs⟩ := spec.1 g hg (hrisk.symm ▸ nonadd) x (sub x hx) u hu
     obtain ⟨o',ho',ep',es'⟩ := hsame.1 o ho
     exact ⟨o',ho',ep'.trans ep,x,hidx,by rwa [ep',es']⟩
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ ⟨x1,hx1,hs1⟩ ⟨x2,hx2,hs2⟩
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 ⟨x1,hx1,hs1⟩ ⟨x2,hx2,hs2⟩
     have nonadd : f.grain.risk ≠ .nonAdditive := by rw [cur]; decide
-    obtain ⟨g,hg,hrisk,hsame,_,_⟩ := fields f hf nonadd
+    obtain ⟨g,hg,hrisk,hsame,hdep,_⟩ := fields f hf nonadd
     obtain ⟨og,hog,epg,esg⟩ := hsame.2 o ho
     have cohg := coherentOrigins_of_samePlanStreams hsame coh
     have x1m := sub x1 (List.mem_of_getElem? hx1)
     have x2m := sub x2 (List.mem_of_getElem? hx2)
-    have eqx := spec.2.1 g hg (hrisk.trans cur) cohg og hog x1 x1m x2 x2m u (equ.trans epg.symm)
+    dsimp only at hu1
+    rw [hdep r1 hr1] at hu1
+    simp only [atRow,hx1,Option.map_some,Option.getD_some] at hu1
+    have eqx := spec.2.1 g hg (hrisk.trans cur) cohg og hog x1 x1m x2 x2m u (equ.trans epg.symm) hu1
       (by rwa [epg,esg]) (by rwa [epg,esg])
     subst eqx
     exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj nd hx1 hx2)

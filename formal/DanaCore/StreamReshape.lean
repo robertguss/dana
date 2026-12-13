@@ -49,7 +49,7 @@ theorem longer_stream (j cols name value) : preservesStream (.longer j cols name
   have keptNames : (b.ty.fields.filter fun f => !cols.contains f.name).map Field.name = kept := by
     simp [kept,TableTy.names,List.filter_map,Function.comp_def]
   let out := retain {b.ty with fields := (b.ty.fields.filter fun f => !cols.contains f.name).map (fun f => {f with grain := f.grain.fan}) ++
-      [⟨name,⟨.text,false⟩,bottom,⟨.current,[⟨i,0,[]⟩]⟩,.raw⟩,⟨value,first.ty,cl,vg,.raw⟩]}
+      [⟨name,⟨.text,false⟩,bottom,⟨.current,tableOrigins b.ty (readAncestors p i j) i⟩,.raw⟩,⟨value,first.ty,cl,vg,.raw⟩]}
       (((b.ty.fields.filter fun f => !cols.contains f.name).map (fun f => {f with grain := f.grain.fan})).map Field.name)
   have outNames : out.names = kept ++ [name,value] := by
     dsimp only [out]
@@ -91,26 +91,25 @@ theorem longer_stream (j cols name value) : preservesStream (.longer j cols name
     · rcases List.mem_cons.mp h1 with rfl|h1
       · simp only [planDeps,longerDeps,beq_self_eq_true,↓reduceIte,baseOccurrence,List.mem_singleton] at hu
         subst hu
-        obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨i,0,[]⟩ List.mem_cons_self
+        obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨i,0,[]⟩ (tableOrigins_mem_self b.ty (readAncestors p i j) i)
         exact ⟨o',ho',ep',.inl ⟨ep',es',rfl⟩⟩
       · cases List.mem_singleton.mp h1
         exact False.elim (nonadd nonadd_v)
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hs1 hs2
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 hs1 hs2
     obtain ⟨f1,hf1,rfl⟩ := List.mem_map.mp hf
     rcases List.mem_append.mp hf1 with h1|h1
     · obtain ⟨g,_,rfl⟩ := List.mem_map.mp h1
       exact False.elim (fan_inactive _ cur)
     · rcases List.mem_cons.mp h1 with rfl|h1
-      · have sps := retain_samePlanStreams (((b.ty.fields.filter fun f => !cols.contains f.name).map (fun f => {f with grain := f.grain.fan})).map Field.name) ⟨.current,[⟨i,0,[]⟩]⟩
-        obtain ⟨o1,ho1,ep1,_⟩ := sps.2 o ho
-        simp only [List.mem_singleton] at ho1; subst ho1
+      · simp only [planDeps,longerDeps,beq_self_eq_true,↓reduceIte,baseOccurrence,List.mem_singleton] at hu1
+        subst hu1
         rcases hs1 with h1|⟨z1,hz1,h1⟩
         · rcases hs2 with h2|⟨z2,hz2,h2⟩
           · exact zipIdx_eq_of_snd hr1 hr2 (congrArg Occurrence.index (h1.2.2.symm.trans h2.2.2))
           · have b2 := (spec.2.2.2 _ _ _ _ (source z2 (List.mem_of_getElem? hz2)) h2).1
-            rw [← ep1] at b2; dsimp only at b2; omega
+            rw [← equ] at b2; dsimp only at b2; omega
         · have b1 := (spec.2.2.2 _ _ _ _ (source z1 (List.mem_of_getElem? hz1)) h1).1
-          rw [← ep1] at b1; dsimp only at b1; omega
+          rw [← equ] at b1; dsimp only at b1; omega
       · cases List.mem_singleton.mp h1
         exact False.elim (Risk.noConfusion (nonadd_v.symm.trans cur))
   · intro f hf nonadd coh d fuel key origKey path o ho r hr u equ hs
@@ -230,21 +229,47 @@ theorem wider_stream (j n v cols) : preservesStream (.wider j n v cols) := by
       obtain ⟨o,ho,ep,hs⟩ := spec.1 vf vmem nonadd x (List.mem_filter.mp hxf).1 u (vname.symm ▸ hdep)
       obtain ⟨o',ho',ep',es'⟩ := sps.1 o ho
       exact ⟨o',ho',ep'.trans ep,k,hidx,x,hxf,by rwa [ep',es']⟩
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ ⟨k1,hk1,x1,hx1,hs1⟩ ⟨k2,hk2,x2,hx2,hs2⟩
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 ⟨k1,hk1,x1,hx1,hs1⟩ ⟨k2,hk2,x2,hx2,hs2⟩
     obtain ⟨f1,hf1,rfl⟩ := List.mem_map.mp hf
     have sps := retain_samePlanStreams ((b.ty.fields.filter fun f => f.name != n && f.name != v).map Field.name) f1.grain
     obtain ⟨o1,ho1,ep1,es1⟩ := sps.2 o ho
     have coh1 := coherentOrigins_of_samePlanStreams sps coh
+    have hk1' : (firstPer id ((prior j).rows.map (project (prior j).ty.names ((prior j).ty.names.filter (fun x => x != n && x != v)))))[r1.2]? = some k1 := hk1
     have eqx : x1 = x2 := by
       rcases List.mem_append.mp hf1 with h1|h1
       · obtain ⟨g,hg,rfl⟩ := List.mem_map.mp h1
-        exact spec.2.1 g (List.mem_filter.mp hg).1 cur coh1 o1 ho1
-          x1 (List.mem_filter.mp hx1).1 x2 (List.mem_filter.mp hx2).1 u (equ.trans ep1.symm)
-          (by rwa [ep1,es1]) (by rwa [ep1,es1])
-      · obtain ⟨c,_,rfl⟩ := List.mem_map.mp h1
-        exact spec.2.1 vf vmem cur coh1 o1 ho1
-          x1 (List.mem_filter.mp hx1).1 x2 (List.mem_filter.mp hx2).1 u (equ.trans ep1.symm)
-          (by rwa [ep1,es1]) (by rwa [ep1,es1])
+        have absent : g.name ∉ cols := fun hm =>
+          (List.nodup_append.mp unique).2.2 _ (List.mem_map_of_mem hg) _ (List.mem_map.mpr ⟨g.name,hm,rfl⟩) rfl
+        simp only [planDeps,widerDeps,atRow,hk1',Option.map_some,Option.getD_some,
+          show cols.contains g.name = false by simp [absent],Bool.false_eq_true,↓reduceIte] at hu1
+        obtain ⟨x0,hx0,hdep0⟩ := List.mem_flatMap.mp hu1
+        have gnon : g.grain.risk ≠ .nonAdditive := by rw [cur]; decide
+        obtain ⟨og,hog,epg,hsg⟩ := spec.1 g (List.mem_filter.mp hg).1 gnon x0 (List.mem_filter.mp hx0).1 u hdep0
+        have esg : og.stream = o1.stream :=
+          coherentOrigins_iff.mp coh1 og hog o1 ho1 (epg.trans (equ.trans ep1.symm))
+        have eq01 := spec.2.1 g (List.mem_filter.mp hg).1 cur coh1 og hog
+          x0 (List.mem_filter.mp hx0).1 x1 (List.mem_filter.mp hx1).1 u epg.symm hdep0
+          hsg (by rw [epg,equ,esg,es1]; exact hs1)
+        have eq02 := spec.2.1 g (List.mem_filter.mp hg).1 cur coh1 og hog
+          x0 (List.mem_filter.mp hx0).1 x2 (List.mem_filter.mp hx2).1 u epg.symm hdep0
+          hsg (by rw [epg,equ,esg,es1]; exact hs2)
+        exact eq01.symm.trans eq02
+      · obtain ⟨c,hc,rfl⟩ := List.mem_map.mp h1
+        simp only [planDeps,widerDeps,atRow,hk1',Option.map_some,Option.getD_some,
+          List.contains_iff_mem.mpr hc,↓reduceIte] at hu1
+        obtain ⟨x0,hx0,hdep0⟩ := List.mem_flatMap.mp hu1
+        have hxf0 := (List.mem_filter.mp hx0).1
+        have vnon : vf.grain.risk ≠ .nonAdditive := by rw [cur]; decide
+        obtain ⟨og,hog,epg,hsg⟩ := spec.1 vf vmem vnon x0 (List.mem_filter.mp hxf0).1 u (vname.symm ▸ hdep0)
+        have esg : og.stream = o1.stream :=
+          coherentOrigins_iff.mp coh1 og hog o1 ho1 (epg.trans (equ.trans ep1.symm))
+        have eq01 := spec.2.1 vf vmem cur coh1 og hog
+          x0 (List.mem_filter.mp hxf0).1 x1 (List.mem_filter.mp hx1).1 u epg.symm (vname.symm ▸ hdep0)
+          hsg (by rw [epg,equ,esg,es1]; exact hs1)
+        have eq02 := spec.2.1 vf vmem cur coh1 og hog
+          x0 (List.mem_filter.mp hxf0).1 x2 (List.mem_filter.mp hx2).1 u epg.symm (vname.symm ▸ hdep0)
+          hsg (by rw [epg,equ,esg,es1]; exact hs2)
+        exact eq01.symm.trans eq02
     subst eqx
     have ek1 : project b.ty.names keep x1.1 = k1 := beq_iff_eq.mp (List.mem_filter.mp hx1).2
     have ek2 : project b.ty.names keep x1.1 = k2 := beq_iff_eq.mp (List.mem_filter.mp hx2).2
@@ -338,7 +363,7 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
       | none =>
         simp only [materialized,harg,baseOccurrence,List.mem_singleton] at hcon
         subst hcon
-        obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨j,0,[]⟩ (by simp [summaryField,measureOrigins,harg])
+        obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨j,0,[]⟩ (by simp [summaryField,measureOrigins,harg,tableOrigins_mem_self])
         exact ⟨o',ho',ep',g,hidx,x,hx,.inl ⟨ep',es',rfl⟩⟩
       | some e =>
         obtain ⟨ev,ecur⟩ := hmeas e harg
@@ -346,7 +371,7 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
         | true =>
           simp only [materialized,harg,hempty,↓reduceIte,baseOccurrence,List.mem_singleton] at hcon
           subst hcon
-          obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨j,0,[]⟩ (by simp [summaryField,measureOrigins,harg,hempty])
+          obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨j,0,[]⟩ (by simp [summaryField,measureOrigins,harg,hempty,tableOrigins_mem_self])
           exact ⟨o',ho',ep',g,hidx,x,hx,.inl ⟨ep',es',rfl⟩⟩
         | false =>
           simp only [materialized,harg,hempty,Bool.false_eq_true,↓reduceIte] at hcon
@@ -354,10 +379,10 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
           obtain ⟨m,gf,hfd,gnon,_,gsub,hdep⟩ := expression_leaf e ev enon hcon
           have gn : gf.name = m := by simpa using List.find?_some hfd
           obtain ⟨o,ho,ep,hs⟩ := spec.1 gf (List.mem_of_find?_eq_some hfd) gnon x (gmem x hx) u (gn.symm ▸ hdep)
-          have hom : o ∈ measureOrigins j a.arg := by simp [measureOrigins,harg,hempty]; exact gsub o ho
+          have hom : o ∈ measureOrigins b.ty (readAncestors p i j) j a.arg := by simp [measureOrigins,harg,hempty]; exact gsub o ho
           obtain ⟨o',ho',ep',es'⟩ := sps.1 o hom
           exact ⟨o',ho',ep'.trans ep,g,hidx,x,hx,.inr (by rwa [ep',es'])⟩
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ ⟨g1,hg1,x1,hx1,hs1⟩ ⟨g2,hg2,x2,hx2,hs2⟩
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 ⟨g1,hg1,x1,hx1,hs1⟩ ⟨g2,hg2,x2,hx2,hs2⟩
     have gmem : ∀ g ∈ parts, ∀ x ∈ g.2, x ∈ b.rows.zipIdx ∧ project b.ty.names ns x.1 = g.1 := by
       intro g hg x hx
       obtain ⟨k,_,rfl⟩ := List.mem_map.mp hg
@@ -365,6 +390,7 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
       exact ⟨hf'.1,beq_iff_eq.mp hf'.2⟩
     have x1m := (gmem g1 (List.mem_of_getElem? hg1) x1 hx1).1
     have x2m := (gmem g2 (List.mem_of_getElem? hg2) x2 hx2).1
+    have hg1' : (indexedPartitions (prior j).ty.names ns (prior j).rows)[r1.2]? = some g1 := hg1
     have eqx : x1 = x2 := by
       by_cases hdj : o.plan = j
       · have u1 : u = ⟨j,x1.2⟩ := by
@@ -396,8 +422,20 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
             cases hfd : b.ty.fields.find? (·.name == kf.name) with
             | none => rw [hfd] at found; cases found
             | some kf' => rw [hfd] at found; injection found with e; subst e; exact List.mem_of_find?_eq_some hfd
-          exact spec.2.1 kf kmem cur coh1 o1 ho1 x1 x1m x2 x2m u (equ.trans ep1.symm)
-            (by rwa [ep1,es1]) (by rwa [ep1,es1])
+          have absent : kf.name ∉ aggs.map Prod.fst := fun hm =>
+            separate _ (List.mem_map_of_mem hkf) _ hm rfl
+          simp only [planDeps,groupDeps,atRow,hg1',Option.map_some,Option.getD_some,no_named absent] at hu1
+          obtain ⟨x0,hx0,hdep0⟩ := List.mem_flatMap.mp hu1
+          have x0m := (gmem g1 (List.mem_of_getElem? hg1) x0 hx0).1
+          have knon : kf.grain.risk ≠ .nonAdditive := by rw [cur]; decide
+          obtain ⟨okf,hokf,epk,hsk⟩ := spec.1 kf kmem knon x0 x0m u hdep0
+          have esk : okf.stream = o1.stream :=
+            coherentOrigins_iff.mp coh1 okf hokf o1 ho1 (epk.trans (equ.trans ep1.symm))
+          have eq01 := spec.2.1 kf kmem cur coh1 okf hokf x0 x0m x1 x1m u epk.symm hdep0
+            hsk (by rw [epk,equ,esk,es1]; exact h1)
+          have eq02 := spec.2.1 kf kmem cur coh1 okf hokf x0 x0m x2 x2m u epk.symm hdep0
+            hsk (by rw [epk,equ,esk,es1]; exact h2)
+          exact eq01.symm.trans eq02
         · obtain ⟨⟨nm,a⟩,hm,rfl⟩ := List.mem_map.mp ha
           have hcur : a = .count ∨ (∃ e, a = .sum e) ∨ (∃ e, a = .countIf e) := by
             cases a <;> simp [summaryField] at cur ⊢
@@ -408,23 +446,39 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
             rename_i h'; rw [ite_eq_left h']
           have hsens : a.sensitive = true := by rcases hcur with rfl|⟨e,rfl⟩|⟨e,rfl⟩ <;> rfl
           have hmeas := checked_measure hchk hsens
+          simp only [planDeps,groupDeps,summaryField,atRow,hg1',Option.map_some,Option.getD_some,
+            named_lookup distinct hm,groupLineage] at hu1
+          obtain ⟨x0,hx0,hcon⟩ := List.mem_flatMap.mp hu1
+          have x0m := (gmem g1 (List.mem_of_getElem? hg1) x0 hx0).1
+          unfold contributes at hcon
+          split at hcon <;> try contradiction
           cases harg : a.arg with
           | none =>
-            simp only [summaryField,measureOrigins,harg,Option.map_none,Option.getD_none,List.isEmpty_nil,↓reduceIte,List.mem_singleton] at ho1
-            subst ho1; exact False.elim (hdj ep1.symm)
+            simp only [materialized,harg,baseOccurrence,List.mem_singleton] at hcon
+            subst hcon
+            exact False.elim (hdj equ.symm)
           | some e =>
             obtain ⟨ev,ecur⟩ := hmeas e harg
             cases hempty : e.grain.origins.isEmpty with
             | true =>
-              simp only [summaryField,measureOrigins,harg,Option.map_some,Option.getD_some,hempty,↓reduceIte,List.mem_singleton] at ho1
-              subst ho1; exact False.elim (hdj ep1.symm)
+              simp only [materialized,harg,hempty,↓reduceIte,baseOccurrence,List.mem_singleton] at hcon
+              subst hcon
+              exact False.elim (hdj equ.symm)
             | false =>
+              simp only [materialized,harg,hempty,Bool.false_eq_true,↓reduceIte] at hcon
               simp only [summaryField,measureOrigins,harg,Option.map_some,Option.getD_some,hempty,Bool.false_eq_true,↓reduceIte] at ho1 coh1
               have enon : e.grain.risk ≠ .nonAdditive := by rw [ecur]; decide
-              obtain ⟨m,gf,hfd,_,gcur,go1,gsub⟩ := expression_origin_leaf e ev enon ho1
+              obtain ⟨m,gf,hfd,gnon,gcur,gsub,hdep⟩ := expression_leaf e ev enon hcon
+              have gn : gf.name = m := by simpa using List.find?_some hfd
+              obtain ⟨og,hog,epg,hsg⟩ := spec.1 gf (List.mem_of_find?_eq_some hfd) gnon x0 x0m u (gn.symm ▸ hdep)
+              have esg : og.stream = o1.stream :=
+                coherentOrigins_iff.mp coh1 og (gsub og hog) o1 ho1 (epg.trans (equ.trans ep1.symm))
               have cohg := coherentOrigins_subset gsub coh1
-              exact spec.2.1 gf (List.mem_of_find?_eq_some hfd) (gcur ecur) cohg o1 go1 x1 x1m x2 x2m u
-                (equ.trans ep1.symm) (by rwa [ep1,es1]) (by rwa [ep1,es1])
+              have eq01 := spec.2.1 gf (List.mem_of_find?_eq_some hfd) (gcur ecur) cohg og hog x0 x0m x1 x1m u
+                epg.symm (gn.symm ▸ hdep) hsg (by rw [epg,equ,esg,es1]; exact h1)
+              have eq02 := spec.2.1 gf (List.mem_of_find?_eq_some hfd) (gcur ecur) cohg og hog x0 x0m x2 x2m u
+                epg.symm (gn.symm ▸ hdep) hsg (by rw [epg,equ,esg,es1]; exact h2)
+              exact eq01.symm.trans eq02
     subst eqx
     have ek1 := (gmem g1 (List.mem_of_getElem? hg1) x1 hx1).2
     have ek2 := (gmem g2 (List.mem_of_getElem? hg2) x1 hx2).2

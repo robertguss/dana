@@ -109,10 +109,19 @@ pub(crate) fn infer_detailed(
                 Arm::Bad => s.2.clone().ok_or(Code::Invalid)?,
             }
         }
-        Op::Window(j, n, o, w) => reshape::window(get(*j)?, i, n, o, w)?,
+        Op::Window(j, n, o, w) => {
+            let reads = grain::read_ancestors(p, i, *j);
+            reshape::window(get(*j)?, i, &reads, n, o, w)?
+        }
         Op::Wider(j, n, v, c) => reshape::wider(get(*j)?, n, v, c)?,
-        Op::Longer(j, c, n, v) => reshape::longer(get(*j)?, i, c, n, v)?,
-        Op::Summarize(j, ns, aggs) => aggregate::summary(get(*j)?, *j, ns, aggs)?,
+        Op::Longer(j, c, n, v) => {
+            let reads = grain::read_ancestors(p, i, *j);
+            reshape::longer(get(*j)?, i, &reads, c, n, v)?
+        }
+        Op::Summarize(j, ns, aggs) => {
+            let reads = grain::read_ancestors(p, i, *j);
+            aggregate::summary(get(*j)?, *j, &reads, ns, aggs)?
+        }
         Op::Join(k, a, b, n) => join(*k, get(*a)?, get(*b)?, n)?,
         Op::Union(a, b) => {
             let mut t = get(*a)?.clone();
@@ -172,7 +181,9 @@ pub(crate) fn infer_detailed(
                         .collect::<Parsed<_>>()?
                 }
                 Op::Drop(..) => t.fields.retain(|f| !ns.contains(&f.name)),
-                _ => {
+                Op::Redact(j, _) => {
+                    let reads = grain::read_ancestors(p, i, *j);
+                    let fresh_origins = grain::table_origins(&t, &reads, i);
                     for f in &mut t.fields {
                         if ns.contains(&f.name) {
                             *f = Field {
@@ -181,17 +192,14 @@ pub(crate) fn infer_detailed(
                                 label: bottom(),
                                 grain: ColGrain {
                                     risk: Risk::Current,
-                                    origins: vec![Origin {
-                                        plan: i,
-                                        stream: 0,
-                                        determinant: vec![],
-                                    }],
+                                    origins: fresh_origins.clone(),
                                 },
                                 generation: Gen::Raw,
                             }
                         }
                     }
                 }
+                _ => (),
             }
             let names = t
                 .names()
@@ -227,6 +235,8 @@ pub(crate) fn infer_detailed(
         Op::Derive(j, assign) => {
             require(!assign.is_empty())?;
             let original = get(*j)?;
+            let reads = grain::read_ancestors(p, i, *j);
+            let fresh_origins = grain::table_origins(original, &reads, i);
             let mut intact = original.names();
             for (pos, (n, e)) in assign.iter().enumerate() {
                 require(!assign[..pos].iter().any(|x| x.0 == *n))?;
@@ -244,11 +254,7 @@ pub(crate) fn infer_detailed(
                 };
                 let mut g = e.grain.clone();
                 if g.origins.is_empty() {
-                    g.origins.push(Origin {
-                        plan: i,
-                        stream: 0,
-                        determinant: vec![],
-                    })
+                    g.origins = fresh_origins.clone();
                 }
                 let f = Field {
                     name: n.clone(),

@@ -694,3 +694,96 @@ sink out = stdout from p
     assert!(!clean.contains('\x1b') && !clean.contains('\u{202E}') && !clean.contains('\n'));
     Ok(())
 }
+
+#[test]
+fn grain_table_origins_block_double_counting_and_keep_valid_patterns()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pol = "\
+allow read file \"a.csv\" []
+allow read file \"b.csv\" []
+allow read file \"c.csv\" []
+";
+    let lock = "\
+file \"a.csv\" {
+  row []
+  order []
+  id: bigint []
+  k: bigint []
+}
+file \"b.csv\" {
+  row []
+  order []
+  id: bigint []
+  k2: bigint []
+}
+file \"c.csv\" {
+  row []
+  order []
+  id: bigint []
+  v: bigint []
+}
+";
+    let hdr = "schema A {\n  id: Int\n  k: Int\n  key(.id)\n}\nschema B {\n  id: Int\n  k2: Int\n  key(.id)\n}\nschema C {\n  id: Int\n  v: Int\n}\nsource a = file(\"a.csv\") as A\nsource b = file(\"b.csv\") as B\nsource c = file(\"c.csv\") as C\n";
+    for bad in [
+        format!(
+            "{hdr}\
+pipeline p1 = a.ok |> where(.k > 0) |> group_by(.id) |> summarize(n: count())
+pipeline p2 = a.ok |> where(.k < 10) |> group_by(.id) |> summarize(n: count())
+pipeline out = p1 |> union(p2) |> summarize(tot: sum(.n))
+sink s = stdout from out
+"
+        ),
+        format!(
+            "{hdr}\
+pipeline p1 = a.ok |> where(.k > 0) |> derive(one: 1)
+pipeline p2 = a.ok |> where(.k < 10) |> derive(one: 1)
+pipeline out = p1 |> union(p2) |> summarize(tot: sum(.one))
+sink s = stdout from out
+"
+        ),
+        format!(
+            "{hdr}\
+pipeline p1 = a.ok |> where(.k > 0) |> group_by(.id) |> summarize(n1: count())
+pipeline p2 = a.ok |> where(.k < 10) |> group_by(.id) |> summarize(n2: count())
+pipeline out = p1 |> join_one(p2, on: .id) |> summarize(tot: sum(.n1 + .n2))
+sink s = stdout from out
+"
+        ),
+        format!(
+            "{hdr}\
+pipeline p1 = a.ok |> left_join_one(b.ok, on: .id) |> select(.k2) |> summarize(n: count())
+pipeline p2 = a.ok |> summarize(n: count())
+pipeline out = p1 |> union(p2) |> summarize(tot: sum(.n))
+sink s = stdout from out
+"
+        ),
+    ] {
+        check_err(&bad, pol, Some(lock), "E0205")?;
+    }
+    for good in [
+        format!(
+            "{hdr}\
+pipeline p1 = a.ok |> summarize(n: count())
+pipeline p2 = b.ok |> summarize(n: count())
+pipeline out = p1 |> union(p2) |> summarize(tot: sum(.n))
+sink s = stdout from out
+"
+        ),
+        format!(
+            "{hdr}\
+pipeline p1 = a.ok |> group_by(.id) |> summarize(n: count())
+pipeline out = p1 |> summarize(tot: sum(.n))
+sink s = stdout from out
+"
+        ),
+        format!(
+            "{hdr}\
+pipeline out = a.ok |> join_many(c.ok, on: .id) |> derive(one: 1) |> summarize(tot: sum(.one))
+sink s = stdout from out
+"
+        ),
+    ] {
+        check_ok(&good, pol, Some(lock))?;
+    }
+    Ok(())
+}

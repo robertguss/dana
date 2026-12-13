@@ -652,7 +652,7 @@ fn test_reshape_suppress_shuffle_union_three_way(lean_bin: &Path) -> Result<(), 
         b"
 allow read file \"x.csv\" [pii]
 allow read file \"y.csv\" [pii]
-allow release \"4f335acc762d039a9d1154aaca5b44e5d2f728c8a4290724cedb4d943effc175\" \"approved_audit\" [pii]
+allow release \"a0a594d6dfdfb67fe5e7a0dc56c9c44f0cbf5dace3d81a3e056d9e8b4a042fcb\" \"approved_audit\" [pii]
 ",
     )
     .map_err(|e| e.to_string())?;

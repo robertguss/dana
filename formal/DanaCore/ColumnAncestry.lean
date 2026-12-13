@@ -95,8 +95,8 @@ theorem redact_anchor (j ns) : preservesAnchor (.redact j ns) := by
   cases eq
   dsimp only
   rw [retain_names,TableTy.names,List.map_map]
-  have names (fs : List Field) :
-      (fs.map (fun f => (if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f).name)) =
+  have names (orig : List Origin) (fs : List Field) :
+      (fs.map (fun f => (if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,orig⟩ .raw else f).name)) =
       fs.map Field.name := by
     apply List.map_congr_left
     intro f _

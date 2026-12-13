@@ -161,7 +161,7 @@ theorem evalPlan_conf_step {L : TagSet} {p : Program} {ctx : Context} {i : Nat} 
     obtain ⟨r₂,hb₂,ev₂⟩ := eval_bags_lookup ev₂
     cases ev₁; cases ev₂
     let rfs := prev.ty.fields.map fun f => if ns.contains f.name then
-      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f
+      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,tableOrigins prev.ty (readAncestors p i j) i⟩ .raw else f
     let mid : TableTy := {prev.ty with fields := rfs}
     have hrl : mid.fields.length = prev.ty.fields.length := by simp [mid,rfs]
     have hrlab : ∀ k (hk : k < prev.ty.fields.length),
@@ -296,7 +296,7 @@ theorem evalPlan_conf_step {L : TagSet} {p : Program} {ctx : Context} {i : Nat} 
     obtain ⟨r₂,hb₂,ev₂⟩ := eval_bags_lookup ev₂
     cases ev₁; cases ev₂
     exact projTable_longer (confLevel L) (typed_lookup ht₁ hpj hb₁) (typed_lookup ht₂ hpj hb₂)
-      (hm.trans hlm) (ho.trans hlo) i n v first cl g hcl (by rw [hfs]; exact hll)
+      (hm.trans hlm) (ho.trans hlo) (tableOrigins prev.ty (readAncestors p i j) i) n v first cl g hcl (by rw [hfs]; exact hll)
       (by rw [hfs]; exact hllab (confLevel L)) (hprev j prev r₁ r₂ hj hpj hb₁ hb₂)
   | join k a b ns =>
     unfold inferRaw at hraw

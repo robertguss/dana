@@ -145,10 +145,10 @@ theorem dedupe_stream (j ns) : preservesStream (.dedupe j ns) := by
     simp only [planDeps,selectedIndices,through,fnam,atRow,hidx',Option.map_some,Option.getD_some] at hu
     obtain ⟨o,ho,ep,hs⟩ := spec.1 g hgm gnon x (sub.subset hx) u hu
     exact ⟨o,forig.symm ▸ ho,ep,x,hidx,hs⟩
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ ⟨x1,hx1,hs1⟩ ⟨x2,hx2,hs2⟩
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 ⟨x1,hx1,hs1⟩ ⟨x2,hx2,hs2⟩
     obtain ⟨g,hg,rfl⟩ := List.mem_map.mp hf
     have hgm : g ∈ b.ty.fields := ty ▸ hg
-    simp only [hne,Bool.true_and] at cur coh ho
+    simp only [hne,Bool.true_and] at cur coh ho hu1
     have x1m : x1 ∈ b.rows.zipIdx := sub.subset (List.mem_of_getElem? hx1)
     have x2m : x2 ∈ b.rows.zipIdx := sub.subset (List.mem_of_getElem? hx2)
     by_cases hrec : (g.grain.risk == .fannedOut && recoverable p p.plans.length j g.name ns) = true
@@ -186,8 +186,10 @@ theorem dedupe_stream (j ns) : preservesStream (.dedupe j ns) := by
           have km2 : (sel.map fun x => project b.ty.names ns x.1)[r2.2]? = some (project b.ty.names ns x1.1) := by
             rw [List.getElem?_map,hx2,eqproj]; rfl
           exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj keyNd km1 km2)
-    · simp only [hrec,Bool.false_eq_true,↓reduceIte] at cur coh ho
-      have eqx := spec.2.1 g hgm cur coh o ho x1 x1m x2 x2m u equ hs1 hs2
+    · simp only [hrec,Bool.false_eq_true,↓reduceIte] at cur coh ho hu1
+      have hx1' : (retainedIndices (project (prior j).ty.names ns) (prior j).rows)[r1.2]? = some x1 := hx1
+      simp only [planDeps,selectedIndices,through,atRow,hx1',Option.map_some,Option.getD_some] at hu1
+      have eqx := spec.2.1 g hgm cur coh o ho x1 x1m x2 x2m u equ hu1 hs1 hs2
       subst eqx
       exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj selNd hx1 hx2)
   · intro f hf nonadd coh d fuel key origKey path o ho r hr u equ ⟨x,hx,hs⟩
@@ -341,7 +343,7 @@ theorem union_stream (a b) : preservesStream (.union a b) := by
       have osmem : o1.stream ∈ streams := distinctStreams_mem huf o1in
       exact ⟨{o1 with stream := streams.idxOf o1.stream},mem_canonicalizeField_origins.mpr ⟨o1,o1in,rfl⟩,
         ep,o1.stream,osmem,rfl,.inr ⟨ge,Nat.le_add_left shift oy.stream,_,hyz,by simpa [o1] using hs⟩⟩
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ ⟨s1,hs1m,e1,hp1⟩ ⟨s2,hs2m,e2,hp2⟩
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 ⟨s1,hs1m,e1,hp1⟩ ⟨s2,hs2m,e2,hp2⟩
     obtain ⟨uf,huf,rfl⟩ := List.mem_map.mp hf
     have cohuf : coherentOrigins uf.grain.origins = true := by
       rwa [coherentOrigins_canonicalize (fun o' ho' => distinctStreams_mem huf ho')] at coh
@@ -354,7 +356,8 @@ theorem union_stream (a b) : preservesStream (.union a b) := by
     obtain ⟨_,_,hmk⟩ := ok_bind hmk; cases hmk
     have hfx : fx ∈ ba.ty.fields := ta ▸ (List.of_mem_zip hxy).1
     have hfy : fy ∈ bb.ty.fields := tb ▸ (List.of_mem_zip hxy).2
-    dsimp only at cur cohuf ho1
+    have sameNm : fx.name = fy.name := pairName fx fy (by rw [ta,tb]; exact hxy)
+    dsimp only at cur cohuf ho1 hu1
     split at cur
     · rename_i keep
       rw [ite_eq_left keep] at cohuf ho1
@@ -363,12 +366,18 @@ theorem union_stream (a b) : preservesStream (.union a b) := by
       simp only [ColGrain.merge,mem_orderedOrigins,List.mem_append,← ta] at ho1
       rcases ho1 with hox|hoy
       · have slt : o1.stream < shift := nextStream_gt hfx hox
-        rcases hp1 with ⟨_,_,x1,hx1,hsa1⟩|⟨_,hge,_⟩
+        rcases hp1 with ⟨hside1,_,x1,hx1,hsa1⟩|⟨_,hge,_⟩
         · rcases hp2 with ⟨_,_,x2,hx2,hsa2⟩|⟨_,hge,_⟩
           · have cohA : coherentOrigins fx.grain.origins = true :=
               coherentOrigins_subset (fun o' ho' => mem_orderedOrigins.mpr (List.mem_append_left _ ho')) cohuf
+            have hlt1 : r1.2 < (ba.rows.zipIdx.map (ba.deps fx.name)).length := by simpa using hside1
+            have hu1' : u ∈ ba.deps fx.name x1 := by
+              change u ∈ atRow (ba.rows.zipIdx.map (ba.deps fx.name) ++ bb.rows.zipIdx.map (bb.deps fx.name)) id r1 at hu1
+              simp only [atRow,List.getElem?_append_left hlt1,List.getElem?_map,hx1,
+                Option.map_some,Option.getD_some,id_eq] at hu1
+              exact hu1
             have eqx := specA.2.1 fx hfx curA cohA o1 hox x1 (List.mem_of_getElem? hx1)
-              x2 (List.mem_of_getElem? hx2) u equ hsa1 hsa2
+              x2 (List.mem_of_getElem? hx2) u equ hu1' hsa1 hsa2
             subst eqx
             exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj (zipIdx_nodup _) hx1 hx2)
           · omega
@@ -384,8 +393,14 @@ theorem union_stream (a b) : preservesStream (.union a b) := by
             have cohB : coherentOrigins fy.grain.origins = true := by rwa [coherentOrigins_shift] at cohBs
             have eqp : o1.plan = oy.plan := by rw [heqo]
             have eqs : o1.stream - shift = oy.stream := by rw [heqo]; dsimp only [shift,ba]; omega
+            have ge1' : (ba.rows.zipIdx.map (ba.deps fx.name)).length ≤ r1.2 := by simpa using ge1
+            have hu1' : u ∈ bb.deps fy.name y1 := by
+              change u ∈ atRow (ba.rows.zipIdx.map (ba.deps fx.name) ++ bb.rows.zipIdx.map (bb.deps fx.name)) id r1 at hu1
+              simp only [atRow,List.getElem?_append_right ge1',List.length_map,List.length_zipIdx,
+                List.getElem?_map,hy1,Option.map_some,Option.getD_some,id_eq] at hu1
+              rwa [sameNm] at hu1
             have eqy := specB.2.1 fy hfy curB cohB oy hoy' y1 (List.mem_of_getElem? hy1)
-              y2 (List.mem_of_getElem? hy2) u (equ.trans eqp)
+              y2 (List.mem_of_getElem? hy2) u (equ.trans eqp) hu1'
               (by rwa [eqp,eqs] at hsb1) (by rwa [eqp,eqs] at hsb2)
             subst eqy
             have diff := nodup_getElem?_inj (zipIdx_nodup _) hy1 hy2

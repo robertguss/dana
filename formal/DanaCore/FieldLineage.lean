@@ -155,8 +155,8 @@ theorem read_lineage {p ctx i t j arm s} (checked : check p ctx = .ok ())
       rename_i _ _
       cases arm <;> simp_all <;> rcases hf with rfl|rfl|rfl <;> simp
 
-theorem derive_lineage (b : AnnotatedBag) (i xs t ys) (good : b.good)
-    (size : ys.length = b.rows.length) (check : deriveType b.ty i xs = .ok t) :
+theorem derive_lineage (b : AnnotatedBag) (reads i xs t ys) (good : b.good)
+    (size : ys.length = b.rows.length) (check : deriveType b.ty reads i xs = .ok t) :
     currentFields t.fields ys (assignedDeps b i xs) := by
   unfold deriveType at check
   obtain ⟨_,valid,check⟩ := ok_bind check
@@ -200,7 +200,7 @@ theorem derive_lineage (b : AnnotatedBag) (i xs t ys) (good : b.good)
     simp only at active ⊢
     split at active <;> rename_i h <;> simp [h] at active ⊢
     all_goals
-      have proof := materialized_current (t := b.ty) good.1 good.2 i (some (.e ty l f g term))
+      have proof := materialized_current (t := b.ty) good.1 good.2 reads i (some (.e ty l f g term))
         (by intro x eq; cases eq; exact ⟨ok,active⟩)
       simpa [carries,measureOrigins,h] using proof
 

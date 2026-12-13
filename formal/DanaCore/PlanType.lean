@@ -84,9 +84,16 @@ def joinType (kind : Kind) (a b : TableTy) (ns : List String) : Except Code Tabl
   let grain ← joinGrain kind a b ns
   return {t with fields := canonicalizeFields (joinFields kind a b ns d), grain}
 
-def measureOrigins (i : Nat) (arg : Option Expr) :=
+def tableOrigins (t : TableTy) (reads : List Nat) (freshPlan : Nat) : List Origin :=
+  let inherited := t.fields.flatMap fun f =>
+    f.grain.origins.map fun o => Origin.mk o.plan o.stream []
+  let seenPlans := inherited.map Origin.plan
+  let missing := (reads.filter fun r => !seenPlans.contains r).map fun r => Origin.mk r 0 []
+  orderedOrigins (Origin.mk freshPlan 0 [] :: (inherited ++ missing))
+
+def measureOrigins (t : TableTy) (reads : List Nat) (i : Nat) (arg : Option Expr) :=
   let origins := (arg.map fun e => e.grain.origins).getD []
-  if origins.isEmpty then [Origin.mk i 0 []] else origins
+  if origins.isEmpty then tableOrigins t reads i else origins
 
 def measureLabel (d : Label) (arg : Option Expr) :=
   match arg with | none => d | some e => d.join e.label
@@ -94,18 +101,18 @@ def measureLabel (d : Label) (arg : Option Expr) :=
 def measureFailure (l : Label) (arg : Option Expr) :=
   match arg with | none => l | some e => l.join e.failure
 
-def summaryField (j : Nat) (d : Label) (x : NamedAgg) : Field :=
+def summaryField (t : TableTy) (reads : List Nat) (j : Nat) (d : Label) (x : NamedAgg) : Field :=
   let (n,a) := x
   let risk := match a with | .sum _ | .count | .countIf _ => Risk.current | _ => .nonAdditive
-  ⟨n,a.output,measureLabel d a.arg,⟨risk,measureOrigins j a.arg⟩,.raw⟩
+  ⟨n,a.output,measureLabel d a.arg,⟨risk,measureOrigins t reads j a.arg⟩,.raw⟩
 
-def summaryType (t : TableTy) (j : Nat) (ns : List String) (aggs : List NamedAgg) : Except Code TableTy := do
+def summaryType (t : TableTy) (reads : List Nat) (j : Nat) (ns : List String) (aggs : List NamedAgg) : Except Code TableTy := do
   require (!aggs.isEmpty)
   let d := t.axes.join (← t.labels ns)
   let axis := if ns.isEmpty then bottom else d
   let keys ← ns.mapM t.lookup
   require (aggs.all fun x => (x.2.checkedType t).isOk)
-  let fields := keys.map (fun f => {f with label := f.label.join d}) ++ aggs.map (summaryField j d)
+  let fields := keys.map (fun f => {f with label := f.label.join d}) ++ aggs.map (summaryField t reads j d)
   let outcome := aggs.foldl (fun l x =>
     let next := measureFailure l x.2.arg
     match x.2 with | .min _ | .max _ => next | _ => next.join (measureLabel d x.2.arg)) t.outcome
@@ -127,15 +134,15 @@ def Win.allowed (t : TableTy) (w : Win) : Bool :=
   | .rollingMean e n => n > 0 && (Agg.mean e).allowed
   | _ => true
 
-def windowField (i : Nat) (d : Label) (x : NamedWin) : Field :=
-  ⟨x.1,x.2.output,measureLabel d x.2.arg,⟨.nonAdditive,measureOrigins i x.2.arg⟩,.raw⟩
+def windowField (t : TableTy) (reads : List Nat) (i : Nat) (d : Label) (x : NamedWin) : Field :=
+  ⟨x.1,x.2.output,measureLabel d x.2.arg,⟨.nonAdditive,measureOrigins t reads i x.2.arg⟩,.raw⟩
 
-def windowType (t : TableTy) (i : Nat) (ns : List String) (orders : List Order)
+def windowType (t : TableTy) (reads : List Nat) (i : Nat) (ns : List String) (orders : List Order)
     (wins : List NamedWin) : Except Code TableTy := do
   require (!orders.isEmpty && !wins.isEmpty)
   let d := (t.axes.join (← t.labels ns)).join (← t.labels (orders.map Order.name))
   require (wins.all fun x => x.2.allowed t)
-  let fields := t.fields ++ wins.map (windowField i d)
+  let fields := t.fields ++ wins.map (windowField t reads i d)
   let outcome := wins.foldl (fun l x =>
     let next := measureFailure l x.2.arg
     match x.2 with
@@ -154,14 +161,14 @@ def widerType (t : TableTy) (n v : String) (cols : List String) : Except Code Ta
     cols.map (fun c => Field.mk c ⟨value.ty.base,true⟩ (value.label.join d) value.grain .raw)
   return retain ⟨fields,d,d,⟨[ns],ns.isEmpty⟩,t.outcome.join d⟩ ns
 
-def longerType (t : TableTy) (i : Nat) (cols : List String) (n v : String) : Except Code TableTy := do
+def longerType (t : TableTy) (reads : List Nat) (i : Nat) (cols : List String) (n v : String) : Except Code TableTy := do
   let some c := cols.head? | throw .invalid
   let first ← t.lookup c
   let stacked ← cols.mapM t.lookup
   require (stacked.all (fun f => f.ty == first.ty))
   let g := stacked.foldl (fun g f => g.merge f.grain) {first.grain with risk := Risk.nonAdditive}
   let kept := (t.fields.filter (fun f => !cols.contains f.name)).map fun f => {f with grain := f.grain.fan}
-  let fields := kept ++ [⟨n,⟨.text,false⟩,bottom,⟨.current,[⟨i,0,[]⟩]⟩,.raw⟩,⟨v,first.ty,← t.labels cols,g,.raw⟩]
+  let fields := kept ++ [⟨n,⟨.text,false⟩,bottom,⟨.current,tableOrigins t reads i⟩,.raw⟩,⟨v,first.ty,← t.labels cols,g,.raw⟩]
   let out := retain {t with fields} (kept.map Field.name)
   return {out with grain := ⟨out.grain.keys.map (· ++ [n]),out.grain.singleton && cols.length == 1⟩}
 
@@ -415,7 +422,18 @@ def unionField (shift : Nat) (pair : Field × Field) : Except Code Field := do
   let merged := f.grain.merge (shiftOrigins shift g.grain)
   return {f with label := f.label.join g.label,grain := if keepCurrent then merged else merged.fan,gen := .raw}
 
-def assignedField (t : TableTy) (i : Nat) (xs : List NamedExpr) (n : String) : Except Code Field := do
+def readAncestors (p : Program) (i start : Nat) : List Nat := Id.run do
+  let pref := p.plans.take i
+  let mut needed := if start < pref.length then [start] else []
+  let mut reads : List Nat := []
+  for (q,idx) in pref.zipIdx.reverse do
+    if needed.contains idx then
+      match q.op with
+      | .read .. => reads := idx :: reads
+      | _ => needed := q.op.parents ++ needed
+  return reads.eraseDups
+
+def assignedField (t : TableTy) (reads : List Nat) (i : Nat) (xs : List NamedExpr) (n : String) : Except Code Field := do
   match xs.lookup n with
   | none => t.lookup n
   | some e =>
@@ -425,14 +443,14 @@ def assignedField (t : TableTy) (i : Nat) (xs : List NamedExpr) (n : String) : E
     let .e _ _ _ _ term := e
     let gen := match term with
       | .bucket .. => Gen.bucketed | .round .. => .rounded | .un .coarsen _ => .coarsened | _ => .raw
-    let g := if e.grain.origins.isEmpty then {e.grain with origins := [⟨i,0,[]⟩]} else e.grain
+    let g := if e.grain.origins.isEmpty then {e.grain with origins := tableOrigins t reads i} else e.grain
     return ⟨n,e.ty,e.label,g,gen⟩
 
-def deriveType (t : TableTy) (i : Nat) (xs : List NamedExpr) : Except Code TableTy := do
+def deriveType (t : TableTy) (reads : List Nat) (i : Nat) (xs : List NamedExpr) : Except Code TableTy := do
   let names := xs.map Prod.fst
   require (!xs.isEmpty && names.Nodup && xs.all fun x => validExpr t.fields x.2)
   let intact := t.names.filter fun n => ((xs.lookup n).map (identityAssignment n)).getD true
-  let fields ← (t.names ++ names.filter (!t.names.contains ·)).mapM (assignedField t i xs)
+  let fields ← (t.names ++ names.filter (!t.names.contains ·)).mapM (assignedField t reads i xs)
   let outcome := xs.foldl (fun l x => l.join x.2.failure) t.outcome
   return retain {t with fields,outcome} intact
 
@@ -449,10 +467,10 @@ def inferRaw (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Except C
     if arm == .ok then return s.ty.accepted
     let some b := s.ty.quarantine | throw .invalid
     return b
-  | .window j ns os ws => do windowType (← prior j) i ns os ws
+  | .window j ns os ws => do windowType (← prior j) (readAncestors p i j) i ns os ws
   | .wider j n v cs => do widerType (← prior j) n v cs
-  | .longer j cs n v => do longerType (← prior j) i cs n v
-  | .summarize j ns aggs => do summaryType (← prior j) j ns aggs
+  | .longer j cs n v => do longerType (← prior j) (readAncestors p i j) i cs n v
+  | .summarize j ns aggs => do summaryType (← prior j) (readAncestors p i j) j ns aggs
   | .join k a b ns => do joinType k (← prior a) (← prior b) ns
   | .union a b => do
     let x ← prior a
@@ -475,8 +493,9 @@ def inferRaw (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Except C
       let fields := t.fields.filter fun f => !ns.contains f.name
       return retain {t with fields} (fields.map Field.name)
     | _ =>
+      let fresh := tableOrigins t (readAncestors p i j) i
       let fields := t.fields.map fun f => if ns.contains f.name then
-        Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f
+        Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,fresh⟩ .raw else f
       return retain {t with fields} (t.names.filter fun n => !ns.contains n)
   | .rename j pairs => do
     let t ← prior j
@@ -486,7 +505,7 @@ def inferRaw (p : Program) (i : Nat) (op : Op) (ctx : Option Context) : Except C
     let move := fun (o : Origin) => {o with determinant := o.determinant.map rename}
     let fields := t.fields.map fun f => {f with name := rename f.name, grain := {f.grain with origins := orderedOrigins (f.grain.origins.map move)}}
     return {t with fields,grain := {t.grain with keys := t.grain.keys.map (·.map rename)}}
-  | .derive j assignments => do deriveType (← prior j) i assignments
+  | .derive j assignments => do deriveType (← prior j) (readAncestors p i j) i assignments
   | .sort j orders => do
     let t ← prior j
     require (!orders.isEmpty)

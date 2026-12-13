@@ -46,9 +46,9 @@ theorem no_named {xs : List (String × α)} {n} (absent : n ∉ xs.map Prod.fst)
   intro pair h
   exact bne_iff_ne.mpr (fun eq => absent (List.mem_map.mpr ⟨pair,h,eq.symm⟩))
 
-theorem summary_lineage (b : AnnotatedBag) (j ns aggs out ys)
+theorem summary_lineage (b : AnnotatedBag) (reads j ns aggs out ys)
     (good : b.good) (unique : out.names.Nodup)
-    (check : summaryType b.ty j ns aggs = .ok out) (run : summarize b.ty ns aggs b.rows = .ok ys) :
+    (check : summaryType b.ty reads j ns aggs = .ok out) (run : summarize b.ty ns aggs b.rows = .ok ys) :
     currentFields out.fields ys (groupDeps b j ns aggs) := by
   unfold summaryType at check
   obtain ⟨_,_,check⟩ := ok_bind check
@@ -87,7 +87,7 @@ theorem summary_lineage (b : AnnotatedBag) (j ns aggs out ys)
     have sensitive : a.sensitive := by cases a <;> simp [summaryField,Agg.sensitive] at active ⊢
     simp only [groupDeps,summaryField,named_lookup distinct ha]
     apply reindex_carries size
-    exact grouped_current good.1 good.2 j ns a _ checked sensitive
+    exact grouped_current good.1 good.2 reads j ns a _ checked sensitive
 
 theorem wider_lineage (b : AnnotatedBag) (n v cols out ys)
     (typed : typedBag b.ty b.rows) (good : b.good) (unique : out.names.Nodup)

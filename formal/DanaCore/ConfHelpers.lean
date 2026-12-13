@@ -124,13 +124,13 @@ theorem clear_within_fwd {L tags : TagSet} {l : Label}
   simp only [Label.within,Label.clear,List.all_eq_true,List.mem_filter] at h ⊢
   intro x hx; exact h x hx.1
 
-theorem valid_summary_aggs {t : TableTy} {aggs : List NamedAgg} {ns : List String} {out : TableTy} {j : Nat}
-    (hs : summaryType t j ns aggs = .ok out) :
+theorem valid_summary_aggs {t : TableTy} {reads : List Nat} {aggs : List NamedAgg} {ns : List String} {out : TableTy} {j : Nat}
+    (hs : summaryType t reads j ns aggs = .ok out) :
     ∃ kl keys, t.labels ns = .ok kl ∧ ns.mapM t.lookup = .ok keys ∧
       out.membership = (if ns.isEmpty then bottom else t.axes.join kl) ∧
       out.order = (if ns.isEmpty then bottom else t.axes.join kl) ∧
-      out.fields.length = (keys.map (fun f : Field => {f with label := f.label.join (t.axes.join kl)}) ++ aggs.map (summaryField j (t.axes.join kl))).length ∧
-      (∀ (lv : Level) pair, pair ∈ out.fields.zip (keys.map (fun f : Field => {f with label := f.label.join (t.axes.join kl)}) ++ aggs.map (summaryField j (t.axes.join kl))) →
+      out.fields.length = (keys.map (fun f : Field => {f with label := f.label.join (t.axes.join kl)}) ++ aggs.map (summaryField t reads j (t.axes.join kl))).length ∧
+      (∀ (lv : Level) pair, pair ∈ out.fields.zip (keys.map (fun f : Field => {f with label := f.label.join (t.axes.join kl)}) ++ aggs.map (summaryField t reads j (t.axes.join kl))) →
         lv.keep pair.1.label = lv.keep pair.2.label) ∧
       (∀ x ∈ aggs, ∀ e, x.2.arg = some e → validExpr t.fields e = true) := by
   unfold summaryType at hs
@@ -152,12 +152,12 @@ theorem valid_summary_aggs {t : TableTy} {aggs : List NamedAgg} {ns : List Strin
     simpa [he] using hcond.2
   · cases hok
 
-theorem valid_window_wins {t : TableTy} {i : Nat} {ns : List String} {os : List Order}
+theorem valid_window_wins {t : TableTy} {reads : List Nat} {i : Nat} {ns : List String} {os : List Order}
     {wins : List NamedWin} {out : TableTy}
-    (hw : windowType t i ns os wins = .ok out) :
+    (hw : windowType t reads i ns os wins = .ok out) :
     ∃ kl ol, t.labels ns = .ok kl ∧ t.labels (os.map Order.name) = .ok ol ∧
       out.membership = t.membership ∧ out.order = t.order ∧
-      out.fields = t.fields ++ wins.map (windowField i ((t.axes.join kl).join ol)) ∧
+      out.fields = t.fields ++ wins.map (windowField t reads i ((t.axes.join kl).join ol)) ∧
       (∀ x ∈ wins, ∀ e, x.2.arg = some e → validExpr t.fields e = true) := by
   unfold windowType at hw
   obtain ⟨_,h1,hw⟩ := ok_bind hw
@@ -175,8 +175,8 @@ theorem valid_window_wins {t : TableTy} {i : Nat} {ns : List String} {os : List 
   simp only [Bool.and_eq_true] at hok
   simpa [he] using hok.1
 
-theorem deriveType_facts {t : TableTy} {i : Nat} {xs : List NamedExpr} {out : TableTy}
-    (hd : deriveType t i xs = .ok out) :
+theorem deriveType_facts {t : TableTy} {reads : List Nat} {i : Nat} {xs : List NamedExpr} {out : TableTy}
+    (hd : deriveType t reads i xs = .ok out) :
     ∃ rawFields,
       out.membership = t.membership ∧ out.order = t.order ∧
       out.fields.length = rawFields.length ∧
@@ -214,7 +214,7 @@ theorem deriveType_facts {t : TableTy} {i : Nat} {xs : List NamedExpr} {out : Ta
         match e with
         | .e _ _ _ _ term =>
           let gen := match term with | .bucket .. => Gen.bucketed | .round .. => .rounded | .un .coarsen _ => .coarsened | _ => .raw
-          let g := if e.grain.origins.isEmpty then {e.grain with origins := [⟨i,0,[]⟩]} else e.grain
+          let g := if e.grain.origins.isEmpty then {e.grain with origins := tableOrigins t reads i} else e.grain
           pure ⟨nm,e.ty,e.label,g,gen⟩) = .ok f at hstep
   cases hlu : xs.lookup nm with
   | none =>
@@ -260,15 +260,15 @@ theorem joinType_facts {k : Kind} {ta tb out : TableTy} {ns : List String}
   cases hj
   exact ⟨la,lb,hla,hlb,rfl,rfl,rfl⟩
 
-theorem longerType_facts {t out : TableTy} {i : Nat} {cols : List String} {n v : String}
-    (hl : longerType t i cols n v = .ok out) :
+theorem longerType_facts {t out : TableTy} {reads : List Nat} {i : Nat} {cols : List String} {n v : String}
+    (hl : longerType t reads i cols n v = .ok out) :
     ∃ (first : Field) (cl : Label) (g : ColGrain),
       t.labels cols = .ok cl ∧
       out.membership = t.membership ∧ out.order = t.order ∧
       out.fields.length = ((t.fields.filter fun f => !cols.contains f.name) ++
-        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]).length ∧
+        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,tableOrigins t reads i⟩ .raw,Field.mk v first.ty cl g .raw]).length ∧
       (∀ (lv : Level) pair, pair ∈ out.fields.zip ((t.fields.filter fun f => !cols.contains f.name) ++
-        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]) →
+        [Field.mk n ⟨.text,false⟩ bottom ⟨.current,tableOrigins t reads i⟩ .raw,Field.mk v first.ty cl g .raw]) →
         lv.keep pair.1.label = lv.keep pair.2.label) := by
   unfold longerType at hl
   cases hhd : cols.head? with
@@ -283,8 +283,8 @@ theorem longerType_facts {t out : TableTy} {i : Nat} {cols : List String} {n v :
     let g := stacked.foldl (fun g f => g.merge f.grain) {first.grain with risk := .nonAdditive}
     let kept := (t.fields.filter fun f => !cols.contains f.name).map fun f => {f with grain := f.grain.fan}
     let rawFs := (t.fields.filter fun f => !cols.contains f.name) ++
-      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]
-    let fields := kept ++ [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]
+      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,tableOrigins t reads i⟩ .raw,Field.mk v first.ty cl g .raw]
+    let fields := kept ++ [Field.mk n ⟨.text,false⟩ bottom ⟨.current,tableOrigins t reads i⟩ .raw,Field.mk v first.ty cl g .raw]
     refine ⟨first,cl,g,hcl,by simp [retain],by simp [retain],by simp [retain],?_⟩
     intro lv pair hp
     have h1 : ∀ (xs : List Field), ∀ p ∈ (xs.map fun f => {f with grain := f.grain.fan}).zip xs,

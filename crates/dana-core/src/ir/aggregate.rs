@@ -64,7 +64,13 @@ impl Agg {
         })
     }
 }
-pub fn summary(t: &TableTy, j: usize, ns: &[String], aggs: &[NamedAgg]) -> Parsed<TableTy> {
+pub fn summary(
+    t: &TableTy,
+    j: usize,
+    reads: &[usize],
+    ns: &[String],
+    aggs: &[NamedAgg],
+) -> Parsed<TableTy> {
     require(!aggs.is_empty())?;
     let d = t.axes().join(&t.labels(ns)?);
     let axes = if ns.is_empty() { bottom() } else { d.clone() };
@@ -75,16 +81,13 @@ pub fn summary(t: &TableTy, j: usize, ns: &[String], aggs: &[NamedAgg]) -> Parse
         f.label = f.label.join(&d);
         fields.push(f)
     }
+    let fresh_origins = grain::table_origins(t, reads, j);
     for (n, a) in aggs {
         let ty = a.ty(t)?;
         let mut label = d.clone();
         let mut grain = ColGrain {
             risk: Risk::Current,
-            origins: vec![Origin {
-                plan: j,
-                stream: 0,
-                determinant: vec![],
-            }],
+            origins: fresh_origins.clone(),
         };
         if let Some(e) = a.arg() {
             label = label.join(&e.label);

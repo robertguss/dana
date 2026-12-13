@@ -238,9 +238,9 @@ theorem union_preserves (a b) : preservesSchema (.union a b) := by
   · exact aligned_relabel (tx _ h) ((canonicalizeFields_types _).trans l)
   · exact aligned_relabel (tz _ h) ((canonicalizeFields_types _).trans r)
 
-theorem redacted_fields (i : Nat) (ns : List String) (fs vs) (typed : aligned fs vs) :
+theorem redacted_fields (orig : List Origin) (ns : List String) (fs vs) (typed : aligned fs vs) :
     aligned (fs.map fun f => if ns.contains f.name then
-      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f)
+      Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,orig⟩ .raw else f)
       (((fs.map Field.name).zip vs).map fun (n,v) =>
         if ns.contains n then ⟨⟨.text,false⟩,.text "[REDACTED]"⟩ else v) := by
   induction fs generalizing vs with
@@ -267,6 +267,6 @@ theorem redact_preserves (j ns) : preservesSchema (.redact j ns) := by
   cases run
   intro y hy
   obtain ⟨x,mem,rfl⟩ := List.mem_map.mp hy
-  exact aligned_relabel (redacted_fields i ns _ _ (typed x mem)) (retain_types _ _)
+  exact aligned_relabel (redacted_fields (tableOrigins q.ty (readAncestors p i j) i) ns _ _ (typed x mem)) (retain_types _ _)
 
 end DanaCore

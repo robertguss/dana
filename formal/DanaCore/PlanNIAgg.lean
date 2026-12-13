@@ -160,16 +160,16 @@ theorem mapM_getElem {α β : Type} {f : α → Except Code β} {xs : List α} {
     | zero => exact hv
     | succ k => exact ih hvs (Nat.lt_of_succ_lt_succ hk)
 
-theorem projTable_summarize (lv : Level) {t out : TableTy} {j : Nat} {ns : List String}
+theorem projTable_summarize (lv : Level) {t out : TableTy} {reads : List Nat} {j : Nat} {ns : List String}
     {aggs : List NamedAgg} {kl : Label} {keys : List Field} {a b r₁ r₂ : Rows}
     (ht₁ : typedBag t a) (ht₂ : typedBag t b)
     (hkl : t.labels ns = .ok kl) (hkeys : ns.mapM t.lookup = .ok keys)
     (hm : out.membership = if ns.isEmpty then bottom else t.axes.join kl)
     (ho : out.order = if ns.isEmpty then bottom else t.axes.join kl)
     (hl : out.fields.length = (keys.map (fun f : Field => {f with label := f.label.join (t.axes.join kl)}) ++
-      aggs.map (summaryField j (t.axes.join kl))).length)
+      aggs.map (summaryField t reads j (t.axes.join kl))).length)
     (hlab : ∀ pair ∈ out.fields.zip (keys.map (fun f : Field => {f with label := f.label.join (t.axes.join kl)}) ++
-      aggs.map (summaryField j (t.axes.join kl))), lv.keep pair.1.label = lv.keep pair.2.label)
+      aggs.map (summaryField t reads j (t.axes.join kl))), lv.keep pair.1.label = lv.keep pair.2.label)
     (prev : projTable lv t a b)
     (hag : lv.keep (t.axes.join kl) = true →
       ∀ k (hk₁ : k < a.length) (hk₂ : k < b.length) x, x ∈ aggs →
@@ -204,7 +204,7 @@ theorem projTable_summarize (lv : Level) {t out : TableTy} {j : Nat} {ns : List 
       obtain ⟨rest₂,hrest₂,ev₂⟩ := ok_bind ev₂
       cases hrest₂; cases ev₂
       have hnone : ∀ f ∈ ([] : List Field).map (fun f : Field => {f with label := f.label.join (t.axes.join kl)}) ++
-          aggs.map (summaryField j (t.axes.join kl)), lv.keep f.label = false := by
+          aggs.map (summaryField t reads j (t.axes.join kl)), lv.keep f.label = false := by
         intro f hf
         simp only [List.map_nil,List.nil_append,List.mem_map] at hf
         obtain ⟨x,_,rfl⟩ := hf
@@ -300,7 +300,7 @@ theorem projTable_summarize (lv : Level) {t out : TableTy} {j : Nat} {ns : List 
     have hvl1 : vals₁.length = aggs.length := by simpa using mapM_length hv₁
     have hvl2 : vals₂.length = aggs.length := by simpa using mapM_length hv₂
     have hagg_eq : ∀ idx (hidx : idx < aggs.length),
-        lv.keep (summaryField j (t.axes.join kl) (aggs[idx]'hidx)).label = true →
+        lv.keep (summaryField t reads j (t.axes.join kl) (aggs[idx]'hidx)).label = true →
         vals₁[idx]'(by omega) = vals₂[idx]'(by omega) := by
       intro idx hidx hkagg
       have hcol : column (((a.zip args₁).filter fun (r,_) => project t.names ns r == (partitions t.names ns b)[g].1).map Prod.snd) idx =
@@ -368,8 +368,8 @@ theorem projTable_summarize (lv : Level) {t out : TableTy} {j : Nat} {ns : List 
       rw [hcol] at hv1i
       rw [hv1i] at hv2i; exact Except.ok.inj hv2i
     have hproj_aggs : ∀ (k : Nat) (hk : k ≤ aggs.length),
-        projRow lv ((aggs.take k).map (summaryField j (t.axes.join kl))) (vals₁.take k) =
-        projRow lv ((aggs.take k).map (summaryField j (t.axes.join kl))) (vals₂.take k) := by
+        projRow lv ((aggs.take k).map (summaryField t reads j (t.axes.join kl))) (vals₁.take k) =
+        projRow lv ((aggs.take k).map (summaryField t reads j (t.axes.join kl))) (vals₂.take k) := by
       intro k
       induction k with
       | zero => intro _; simp [projRow]
@@ -383,7 +383,7 @@ theorem projTable_summarize (lv : Level) {t out : TableTy} {j : Nat} {ns : List 
         congr 1
         simp only [List.map_cons,List.map_nil,projRow,List.zip_cons_cons,List.zip_nil_right,List.filterMap_cons,
           List.filterMap_nil]
-        cases hka : lv.keep (summaryField j (t.axes.join kl) (aggs[k]'(by omega))).label with
+        cases hka : lv.keep (summaryField t reads j (t.axes.join kl) (aggs[k]'(by omega))).label with
         | false => simp
         | true => simp [hagg_eq k (by omega) hka]
     have hfin := hproj_aggs aggs.length (Nat.le_refl _)
@@ -395,12 +395,12 @@ theorem windowValue_congr {a₁ a₂ : List (List Payload)} {k₁ k₂ r₁ r₂
     windowValue a₁ k₁ r₁ e = windowValue a₂ k₂ r₂ e := by
   rcases e with ⟨⟨_,w⟩,j⟩; subst hk; subst hr; unfold windowValue; dsimp only at hc ⊢; rw [hc]
 
-theorem projTable_window (lv : Level) {t out : TableTy} {i : Nat} {ns : List String}
+theorem projTable_window (lv : Level) {t out : TableTy} {reads : List Nat} {i : Nat} {ns : List String}
     {os : List Order} {wins : List NamedWin} {kl ol : Label} {a b r₁ r₂ : Rows}
     (ht₁ : typedBag t a) (ht₂ : typedBag t b)
     (hkl : t.labels ns = .ok kl) (hol : t.labels (os.map Order.name) = .ok ol)
     (hm : out.membership = t.membership) (ho : out.order = t.order)
-    (hf : out.fields = t.fields ++ wins.map (windowField i ((t.axes.join kl).join ol)))
+    (hf : out.fields = t.fields ++ wins.map (windowField t reads i ((t.axes.join kl).join ol)))
     (prev : projTable lv t a b)
     (hag : lv.keep ((t.axes.join kl).join ol) = true →
       ∀ k (hk₁ : k < a.length) (hk₂ : k < b.length) x, x ∈ wins →
@@ -419,7 +419,7 @@ theorem projTable_window (lv : Level) {t out : TableTy} {i : Nat} {ns : List Str
   have prev := prev hmem
   cases hd : lv.keep d with
   | false =>
-    have hnone : ∀ f ∈ wins.map (windowField i d), lv.keep f.label = false := by
+    have hnone : ∀ f ∈ wins.map (windowField t reads i d), lv.keep f.label = false := by
       intro f hf'
       obtain ⟨x,_,rfl⟩ := List.mem_map.mp hf'
       simp only [windowField,measureLabel]
@@ -432,7 +432,7 @@ theorem projTable_window (lv : Level) {t out : TableTy} {i : Nat} {ns : List Str
           let rank := sorted.findIdx (fun x : List Value × Nat => rowOrder t.names x.1 p.1 os == Ordering.eq)
           let ordered := sorted.filterMap (fun x : List Value × Nat => args[x.2]?)
           return p.1 ++ (← wins.zipIdx.mapM (windowValue ordered k rank))) = .ok out' →
-        out'.map (projRow lv (t.fields ++ wins.map (windowField i d))) = rs.map (projRow lv t.fields) := by
+        out'.map (projRow lv (t.fields ++ wins.map (windowField t reads i d))) = rs.map (projRow lv t.fields) := by
       intro rs args out' htr hev
       have hlen := mapM_length hev
       apply List.ext_getElem (by simp [hlen])
@@ -553,7 +553,7 @@ theorem projTable_window (lv : Level) {t out : TableTy} {i : Nat} {ns : List Str
     have hwl1 : ws₁.length = wins.length := by simpa using mapM_length hws₁
     have hwl2 : ws₂.length = wins.length := by simpa using mapM_length hws₂
     have hwin_eq : ∀ widx (hw : widx < wins.length),
-        lv.keep (windowField i d (wins[widx]'hw)).label = true →
+        lv.keep (windowField t reads i d (wins[widx]'hw)).label = true →
         ws₁[widx]'(by omega) = ws₂[widx]'(by omega) := by
       intro widx hw hkw
       have hcol : column ((windowOrder t ns os a (a[rowIdx]'hr1)).filterMap fun x => args₁[x.2]?) widx =
@@ -616,8 +616,8 @@ theorem projTable_window (lv : Level) {t out : TableTy} {i : Nat} {ns : List Str
       rw [hweq] at hv1i
       rw [hv1i] at hv2i; exact Except.ok.inj hv2i
     have hproj_wins : ∀ (k : Nat) (hk : k ≤ wins.length),
-        projRow lv ((wins.take k).map (windowField i d)) (ws₁.take k) =
-        projRow lv ((wins.take k).map (windowField i d)) (ws₂.take k) := by
+        projRow lv ((wins.take k).map (windowField t reads i d)) (ws₁.take k) =
+        projRow lv ((wins.take k).map (windowField t reads i d)) (ws₂.take k) := by
       intro k
       induction k with
       | zero => intro _; simp [projRow]
@@ -631,7 +631,7 @@ theorem projTable_window (lv : Level) {t out : TableTy} {i : Nat} {ns : List Str
         congr 1
         simp only [List.map_cons,List.map_nil,projRow,List.zip_cons_cons,List.zip_nil_right,List.filterMap_cons,
           List.filterMap_nil]
-        cases hkw : lv.keep (windowField i d (wins[k]'(by omega))).label with
+        cases hkw : lv.keep (windowField t reads i d (wins[k]'(by omega))).label with
         | false => simp
         | true => simp [hwin_eq k (by omega) hkw]
     have hfin := hproj_wins wins.length (Nat.le_refl _)

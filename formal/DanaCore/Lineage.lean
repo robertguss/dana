@@ -158,7 +158,7 @@ def streamSpec (p : Program) (inputs : Array (Rows × Rows)) (i : Nat) (b : Anno
       ∃ o ∈ f.grain.origins, o.plan = u.domain ∧ S o.plan o.stream r u) ∧
   (∀ f ∈ b.ty.fields, f.grain.risk = .current → coherentOrigins f.grain.origins = true →
     ∀ o ∈ f.grain.origins, ∀ r1 ∈ b.rows.zipIdx, ∀ r2 ∈ b.rows.zipIdx, ∀ u,
-      u.domain = o.plan → S o.plan o.stream r1 u → S o.plan o.stream r2 u → r1 = r2) ∧
+      u.domain = o.plan → u ∈ b.deps f.name r1 → S o.plan o.stream r1 u → S o.plan o.stream r2 u → r1 = r2) ∧
   (∀ f ∈ b.ty.fields, f.grain.risk ≠ .nonAdditive → coherentOrigins f.grain.origins = true →
     ∀ d fuel key origKey, certifiedPath p d fuel i f.name key = some (d, origKey) →
     ∀ o ∈ f.grain.origins, ∀ r ∈ b.rows.zipIdx, ∀ u,
@@ -185,7 +185,7 @@ theorem streamSpec_aligned {p inputs i b S} (spec : streamSpec p inputs i b S) :
     coherentOrigins_iff.mp coh2 o2' ho2' o2 ho2 (ep2.trans (equ.trans eqp))
   have hs1' : S o1.plan o1.stream r1 u := by rwa [← equ,← ep1,← s1]
   have hs2' : S o1.plan o1.stream r2 u := by rwa [eqp,← (equ.trans eqp),← ep2,eqs,← s2]
-  exact spec.2.1 f1 (List.mem_of_find?_eq_some fd1) cur1 coh1 o1 ho1 r1 hr1 r2 hr2 u equ hs1' hs2'
+  exact spec.2.1 f1 (List.mem_of_find?_eq_some fd1) cur1 coh1 o1 ho1 r1 hr1 r2 hr2 u equ hu1 hs1' hs2'
 
 theorem streamSpec_eq_fields {p inputs i u t rows deps S} (eq : t.fields = u.fields)
     (spec : streamSpec p inputs i ⟨u,rows,deps⟩ S) :

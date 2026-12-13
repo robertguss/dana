@@ -5,12 +5,12 @@ namespace DanaCore
 theorem projTable_longer (lv : Level) {t out : TableTy} {cols : List String} {a b : Rows}
     (ht₁ : typedBag t a) (ht₂ : typedBag t b)
     (hm : out.membership = t.membership) (ho : out.order = t.order)
-    (i : Nat) (n v : String) (first : Field) (cl : Label) (g : ColGrain)
+    (orig : List Origin) (n v : String) (first : Field) (cl : Label) (g : ColGrain)
     (hcl : t.labels cols = .ok cl)
     (hl : out.fields.length = ((t.fields.filter fun f : Field => !cols.contains f.name) ++
-      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]).length)
+      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,orig⟩ .raw,Field.mk v first.ty cl g .raw]).length)
     (hlab : ∀ pair ∈ out.fields.zip ((t.fields.filter fun f : Field => !cols.contains f.name) ++
-      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw,Field.mk v first.ty cl g .raw]),
+      [Field.mk n ⟨.text,false⟩ bottom ⟨.current,orig⟩ .raw,Field.mk v first.ty cl g .raw]),
       lv.keep pair.1.label = lv.keep pair.2.label)
     (prev : projTable lv t a b) :
     projTable lv out (longer t cols a) (longer t cols b) := by

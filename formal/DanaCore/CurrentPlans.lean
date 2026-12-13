@@ -21,7 +21,7 @@ theorem summary_current (j ns aggs) : preservesCurrent (.summarize j ns aggs) :=
   obtain ⟨q,plan,rfl,ty,lookup,valid⟩ := parents j _ h
   simp only [evalPlan,plan,lookup,← ty] at run
   rw [← ty] at check
-  exact summary_lineage _ _ _ _ _ _ valid.good typed.1 check run
+  exact summary_lineage _ _ _ _ _ _ _ valid.good typed.1 check run
 
 theorem wider_current (j n v cols) : preservesCurrent (.wider j n v cols) := by
   intro p i ctx t inputs bags perms macs ys prior _ parents typed check run
@@ -39,7 +39,7 @@ theorem derive_current (j xs) : preservesCurrent (.derive j xs) := by
   obtain ⟨q,plan,rfl,ty,lookup,valid⟩ := parents j _ h
   simp only [evalPlan,plan,lookup] at run
   rw [← ty] at check
-  exact derive_lineage _ _ _ _ _ valid.good (mapped_size run) check
+  exact derive_lineage _ _ _ _ _ _ valid.good (mapped_size run) check
 
 theorem join_current (kind a b ns) : preservesCurrent (.join kind a b ns) := by
   intro p i ctx t inputs bags perms macs ys prior _ parents typed check run
@@ -175,7 +175,7 @@ theorem longer_current (j cols n v) : preservesCurrent (.longer j cols n v) := b
     exact False.elim (fan_inactive _ active)
   · rcases List.mem_cons.mp h with rfl|h
     · simp only [planDeps,longerDeps,beq_self_eq_true,ite_true]
-      exact fresh_carries _ _
+      exact fresh_table_carries _ _ _ _
     · cases List.mem_singleton.mp h
       have bad := nonadd {first.grain with risk := .nonAdditive} rfl stacked
       exact False.elim (Risk.noConfusion (bad.symm.trans active))
@@ -264,7 +264,7 @@ theorem redact_current (j ns) : preservesCurrent (.redact j ns) := by
   obtain ⟨x,hx,rfl⟩ := List.mem_map.mp hf
   by_cases h : ns.contains x.name = true
   · simp only [h,ite_true,planDeps]
-    exact fresh_carries _ _
+    exact fresh_table_carries _ _ _ _
   · simp only [h,planDeps,Bool.false_eq_true,ite_false] at active ⊢
     apply through_current valid.keys.1 valid.good _ hx active; simp
 

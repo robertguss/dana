@@ -12,6 +12,7 @@ impl Win {
 pub fn window(
     t: &TableTy,
     i: usize,
+    reads: &[usize],
     ns: &[String],
     orders: &[Order],
     wins: &[NamedWin],
@@ -21,14 +22,11 @@ pub fn window(
         .axes()
         .join(&t.labels(ns)?)
         .join(&t.labels(&orders.iter().map(|o| o.name().clone()).collect::<Vec<_>>())?);
+    let fresh_origins = grain::table_origins(t, reads, i);
     let mut out = t.clone();
     for (name, w) in wins {
         let mut l = d.clone();
-        let mut origins = vec![Origin {
-            plan: i,
-            stream: 0,
-            determinant: vec![],
-        }];
+        let mut origins = fresh_origins.clone();
         if let Some(e) = w.arg() {
             check_expr(e, &t.fields)?;
             l = l.join(&e.label);
@@ -98,7 +96,14 @@ pub fn wider(t: &TableTy, name: &str, value: &str, cols: &[String]) -> Parsed<Ta
     grain::retain(&mut out, &ns);
     Ok(out)
 }
-pub fn longer(t: &TableTy, i: usize, cols: &[String], name: &str, value: &str) -> Parsed<TableTy> {
+pub fn longer(
+    t: &TableTy,
+    i: usize,
+    reads: &[usize],
+    cols: &[String],
+    name: &str,
+    value: &str,
+) -> Parsed<TableTy> {
     let first = t.field(cols.first().ok_or(Code::Invalid)?)?;
     let mut g = first.grain.clone();
     g.risk = Risk::NonAdditive;
@@ -107,6 +112,7 @@ pub fn longer(t: &TableTy, i: usize, cols: &[String], name: &str, value: &str) -
         require(f.ty == first.ty)?;
         g.merge(&f.grain)
     }
+    let fresh_origins = grain::table_origins(t, reads, i);
     let mut out = t.clone();
     out.fields.retain(|f| !cols.contains(&f.name));
     let ns = out.names();
@@ -119,11 +125,7 @@ pub fn longer(t: &TableTy, i: usize, cols: &[String], name: &str, value: &str) -
         label: bottom(),
         grain: ColGrain {
             risk: Risk::Current,
-            origins: vec![Origin {
-                plan: i,
-                stream: 0,
-                determinant: vec![],
-            }],
+            origins: fresh_origins,
         },
         generation: Gen::Raw,
     });

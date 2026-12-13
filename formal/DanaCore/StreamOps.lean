@@ -35,7 +35,7 @@ theorem redact_stream (j ns) : preservesStream (.redact j ns) := by
   let outRows := b.rows.map fun x => (pq.ty.names.zip x).map cell
   have outLen : outRows.length = b.rows.length := by simp [outRows]
   have namesEq : (retain {pq.ty with fields := pq.ty.fields.map (fun f =>
-      if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f)}
+      if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,tableOrigins pq.ty (readAncestors p i j) i⟩ .raw else f)}
       (pq.ty.names.filter (!ns.contains ·))).names = b.ty.names := by
     rw [retain_names,TableTy.names,List.map_map,ty]
     apply List.map_congr_left
@@ -53,8 +53,8 @@ theorem redact_stream (j ns) : preservesStream (.redact j ns) := by
     · simp only [hred,↓reduceIte,planDeps,baseOccurrence,List.mem_singleton] at hu
       subst hu
       refine ⟨⟨i,0,[]⟩,?_,rfl,.inl ⟨rfl,rfl,rfl⟩⟩
-      simp only [hred,↓reduceIte,mem_orderedOrigins,List.mem_map,List.mem_singleton]
-      exact ⟨⟨i,0,[]⟩,rfl,by simp [subsetNames]⟩
+      simp only [hred,↓reduceIte,mem_orderedOrigins,List.mem_map]
+      exact ⟨⟨i,0,[]⟩,tableOrigins_mem_self pq.ty (readAncestors p i j) i,by simp [subsetNames]⟩
     · simp only [hred,Bool.false_eq_true,↓reduceIte,planDeps,through] at nonadd hu
       obtain ⟨x,hx,hidx,_⟩ := indexed_origin (xs := b.rows.zipIdx) (by simp [b]) hr
       change (List.zipIdx (prior j).rows)[r.2]? = some x at hidx
@@ -64,23 +64,21 @@ theorem redact_stream (j ns) : preservesStream (.redact j ns) := by
       obtain ⟨o',ho',ep',es'⟩ := sps.1 o ho
       refine ⟨o',?_,ep'.trans ep,.inr ⟨x,hidx,by rwa [ep',es']⟩⟩
       simpa only [hred,Bool.false_eq_true,↓reduceIte] using ho'
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hs1 hs2
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 hs1 hs2
     obtain ⟨f1,hf1,rfl⟩ := List.mem_map.mp hf
     obtain ⟨g,hg,rfl⟩ := List.mem_map.mp hf1
     have hgm : g ∈ b.ty.fields := ty ▸ hg
     by_cases hred : ns.contains g.name = true
-    · simp only [hred,↓reduceIte,mem_orderedOrigins,List.mem_map,List.mem_singleton] at ho
-      obtain ⟨o0,rfl,rfl⟩ := ho
-      have eqp : (if subsetNames [] (pq.ty.names.filter (!ns.contains ·)) = true then Origin.mk i 0 [] else ⟨i,0,[]⟩).plan = i := by split <;> rfl
-      rw [eqp] at equ
+    · simp only [hred,↓reduceIte,planDeps,baseOccurrence,List.mem_singleton] at hu1
+      subst hu1
       rcases hs1 with h1|⟨x1,hx1,h1⟩
       · rcases hs2 with h2|⟨x2,hx2,h2⟩
         · exact zipIdx_eq_of_snd hr1 hr2 (congrArg Occurrence.index (h1.2.2.symm.trans h2.2.2))
         · have bnd := (spec.2.2.2 _ _ _ _ (List.mem_of_getElem? hx2) h2).1
-          rw [eqp] at bnd; omega
+          rw [← equ] at bnd; dsimp only at bnd; omega
       · have bnd := (spec.2.2.2 _ _ _ _ (List.mem_of_getElem? hx1) h1).1
-        rw [eqp] at bnd; omega
-    · simp only [hred,Bool.false_eq_true,↓reduceIte] at cur coh ho
+        rw [← equ] at bnd; dsimp only at bnd; omega
+    · simp only [hred,Bool.false_eq_true,↓reduceIte,planDeps,through] at cur coh ho hu1
       have sps := retain_samePlanStreams (pq.ty.names.filter (!ns.contains ·)) g.grain
       obtain ⟨og,hog,epg,esg⟩ := sps.2 o ho
       have cohg := coherentOrigins_of_samePlanStreams sps coh
@@ -92,8 +90,10 @@ theorem redact_stream (j ns) : preservesStream (.redact j ns) := by
       · rcases hs2 with h2|⟨x2,hx2,h2⟩
         · have b1 := (spec.2.2.2 _ _ _ _ (List.mem_of_getElem? hx1) h1).1
           rw [h2.1] at b1; omega
-        · have eqx := spec.2.1 g hgm cur cohg og hog x1 (List.mem_of_getElem? hx1)
-            x2 (List.mem_of_getElem? hx2) u (equ.trans epg.symm)
+        · have hx1' : (List.zipIdx (prior j).rows)[r1.2]? = some x1 := hx1
+          simp only [atRow,hx1',Option.map_some,Option.getD_some] at hu1
+          have eqx := spec.2.1 g hgm cur cohg og hog x1 (List.mem_of_getElem? hx1)
+            x2 (List.mem_of_getElem? hx2) u (equ.trans epg.symm) hu1
             (by rwa [epg,esg]) (by rwa [epg,esg])
           subst eqx
           exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj (zipIdx_nodup _) hx1 hx2)
@@ -116,7 +116,7 @@ theorem redact_stream (j ns) : preservesStream (.redact j ns) := by
           cases hc : ns.contains g.name with
           | false => rfl
           | true =>
-            have hnm : (if ns.contains g.name then Field.mk g.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else g).name = g.name := by
+            have hnm : (if ns.contains g.name then Field.mk g.name ⟨.text,false⟩ bottom ⟨.current,tableOrigins pq.ty (readAncestors p i j) i⟩ .raw else g).name = g.name := by
               simp only [hc,↓reduceIte]
             rw [hnm] at safe
             exact False.elim (safe.1 (List.contains_iff_mem.mp hc))
@@ -217,7 +217,7 @@ theorem derive_stream (j xs) : preservesStream (.derive j xs) := by
         | true =>
           simp only [materialized,Expr.grain,hempty,↓reduceIte,baseOccurrence,List.mem_singleton] at hu
           subst hu
-          obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨i,0,[]⟩ (by simp [Expr.grain,hempty])
+          obtain ⟨o',ho',ep',es'⟩ := sps.1 ⟨i,0,[]⟩ (by simp [Expr.grain,hempty,tableOrigins_mem_self])
           have hxsnd : x.2 = r.2 := by
             have hlt := (List.getElem?_eq_some_iff.mp hidx).1
             rw [List.getElem?_eq_getElem hlt,List.getElem_zipIdx] at hidx
@@ -231,9 +231,10 @@ theorem derive_stream (j xs) : preservesStream (.derive j xs) := by
           obtain ⟨o,ho,ep,hs⟩ := spec.1 g (List.mem_of_find?_eq_some hfd) gnon x hx u (gn.symm ▸ hdep)
           obtain ⟨o',ho',ep',es'⟩ := sps.1 o (gsub o ho)
           exact ⟨o',by simpa only [Expr.grain,hempty,Bool.false_eq_true,↓reduceIte] using ho',ep'.trans ep,.inr ⟨x,hidx,by rwa [ep',es']⟩⟩
-  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hs1 hs2
+  · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 hs1 hs2
     obtain ⟨f1,hf1,rfl⟩ := List.mem_map.mp hf
     obtain ⟨n,_,hassign⟩ := mapped_ok hfields f1 hf1
+    have hnm := assigned_name hassign
     have sps := retain_samePlanStreams (b.ty.names.filter fun n => ((xs.lookup n).map (identityAssignment n)).getD true) f1.grain
     obtain ⟨o1,ho1,ep1,es1⟩ := sps.2 o ho
     have coh1 := coherentOrigins_of_samePlanStreams sps coh
@@ -246,6 +247,8 @@ theorem derive_stream (j xs) : preservesStream (.derive j xs) := by
       · have b1 := (spec.2.2.2 _ _ _ _ (List.mem_of_getElem? hx1) h1).1
         rw [h2.1] at b1; omega
       · have b1 := (spec.2.2.2 _ _ _ _ (List.mem_of_getElem? hx1) h1).1
+        have hx1' : (List.zipIdx (prior j).rows)[r1.2]? = some x1 := hx1
+        simp only [planDeps,assignedDeps,hnm,atRow,hx1',Option.map_some,Option.getD_some] at hu1
         unfold assignedField at hassign
         cases hlu : xs.lookup n <;> rw [hlu] at hassign
         · dsimp only at hassign
@@ -254,8 +257,10 @@ theorem derive_stream (j xs) : preservesStream (.derive j xs) := by
           | none => rw [hfd] at hassign; cases hassign
           | some g =>
             rw [hfd] at hassign; injection hassign with hgf; subst hgf
+            simp only [hlu] at hu1
+            have gn : g.name = n := by simpa using List.find?_some hfd
             have eqx := spec.2.1 g (List.mem_of_find?_eq_some hfd) cur coh1 o1 ho1
-              x1 (List.mem_of_getElem? hx1) x2 (List.mem_of_getElem? hx2) u (equ.trans ep1.symm)
+              x1 (List.mem_of_getElem? hx1) x2 (List.mem_of_getElem? hx2) u (equ.trans ep1.symm) (gn.symm ▸ hu1)
               (by rwa [ep1,es1]) (by rwa [ep1,es1])
             subst eqx
             exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj (zipIdx_nodup _) hx1 hx2)
@@ -263,33 +268,45 @@ theorem derive_stream (j xs) : preservesStream (.derive j xs) := by
           have emem : (n,e) ∈ xs := by obtain ⟨_,_,eq,_⟩ := List.lookup_eq_some_iff.mp hlu; simp [eq]
           have ev := hvalid.2.2 n e emem
           dsimp only at hassign
+          simp only [hlu] at hu1
           split at hassign
-          · obtain ⟨old,hold,hassign⟩ := ok_bind hassign; cases hassign
+          · rename_i hid
+            rw [ite_eq_left hid] at hu1
+            obtain ⟨old,hold,hassign⟩ := ok_bind hassign; cases hassign
             unfold TableTy.lookup at hold
             cases hfd : b.ty.fields.find? (·.name == n) with
             | none => rw [hfd] at hold; cases hold
             | some g =>
               rw [hfd] at hold; injection hold with hgo; subst hgo
+              have gn : g.name = n := by simpa using List.find?_some hfd
               have eqx := spec.2.1 g (List.mem_of_find?_eq_some hfd) cur coh1 o1 ho1
-                x1 (List.mem_of_getElem? hx1) x2 (List.mem_of_getElem? hx2) u (equ.trans ep1.symm)
+                x1 (List.mem_of_getElem? hx1) x2 (List.mem_of_getElem? hx2) u (equ.trans ep1.symm) (gn.symm ▸ hu1)
                 (by rwa [ep1,es1]) (by rwa [ep1,es1])
               subst eqx
               exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj (zipIdx_nodup _) hx1 hx2)
-          · obtain ⟨ety,el,ef,eg,eterm⟩ := e
+          · rename_i hnot
+            rw [ite_eq_right hnot] at hu1
+            obtain ⟨ety,el,ef,eg,eterm⟩ := e
             cases hassign
             cases hempty : eg.origins.isEmpty with
             | true =>
-              simp only [Expr.grain,hempty,↓reduceIte,List.mem_singleton] at ho1
-              subst ho1; rw [← ep1] at b1; dsimp only at b1; omega
+              simp only [materialized,Expr.grain,hempty,↓reduceIte,baseOccurrence,List.mem_singleton] at hu1
+              subst hu1
+              rw [← equ] at b1; dsimp only at b1; omega
             | false =>
+              simp only [materialized,Expr.grain,hempty,Bool.false_eq_true,↓reduceIte] at hu1
               simp only [Expr.grain,hempty,Bool.false_eq_true,↓reduceIte] at cur coh1 ho1
               have nonadd : (Expr.e ety el ef eg eterm).grain.risk ≠ .nonAdditive := by
                 change eg.risk ≠ .nonAdditive; rw [cur]; decide
-              obtain ⟨m,g,hfd,_,gcur,go1,gsub⟩ := expression_origin_leaf (.e ety el ef eg eterm) ev nonadd ho1
+              obtain ⟨m,g,hfd,gnon,gcur,gsub,hdep⟩ := expression_leaf (.e ety el ef eg eterm) ev nonadd hu1
+              have gn : g.name = m := by have e := List.find?_some hfd; exact beq_iff_eq.mp e
+              obtain ⟨og,hog,epg,hsg⟩ := spec.1 g (List.mem_of_find?_eq_some hfd) gnon x1 (List.mem_of_getElem? hx1) u (gn.symm ▸ hdep)
+              have esg : og.stream = o1.stream :=
+                coherentOrigins_iff.mp coh1 og (gsub og hog) o1 ho1 (epg.trans (equ.trans ep1.symm))
               have cohg := coherentOrigins_subset gsub coh1
-              have eqx := spec.2.1 g (List.mem_of_find?_eq_some hfd) (gcur cur) cohg o1 go1
-                x1 (List.mem_of_getElem? hx1) x2 (List.mem_of_getElem? hx2) u (equ.trans ep1.symm)
-                (by rwa [ep1,es1]) (by rwa [ep1,es1])
+              have eqx := spec.2.1 g (List.mem_of_find?_eq_some hfd) (gcur cur) cohg og hog
+                x1 (List.mem_of_getElem? hx1) x2 (List.mem_of_getElem? hx2) u epg.symm (gn.symm ▸ hdep)
+                hsg (by rw [epg,equ,esg,es1]; exact h2)
               subst eqx
               exact zipIdx_eq_of_snd hr1 hr2 (nodup_getElem?_inj (zipIdx_nodup _) hx1 hx2)
   · intro f hf nonadd coh d fuel key origKey path o ho r hr u equ hs

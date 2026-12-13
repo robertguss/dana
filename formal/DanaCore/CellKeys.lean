@@ -58,7 +58,7 @@ theorem redact_keys (j ns) : preservesKeys (.redact j ns) := by
   rw [retain_names]
   let cell := fun (pair : String × Value) =>
     if ns.contains pair.1 then Value.mk ⟨.text,false⟩ (.text "[REDACTED]") else pair.2
-  have names : ({q.ty with fields := q.ty.fields.map fun f => if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,[⟨i,0,[]⟩]⟩ .raw else f} : TableTy).names = q.ty.names := by
+  have names : ({q.ty with fields := q.ty.fields.map fun f => if ns.contains f.name then Field.mk f.name ⟨.text,false⟩ bottom ⟨.current,tableOrigins q.ty (readAncestors p i j) i⟩ .raw else f} : TableTy).names = q.ty.names := by
     rw [TableTy.names,List.map_map]
     apply List.map_congr_left
     intro f _
@@ -168,7 +168,7 @@ theorem unchanged_update {fs row} {xs : List NamedExpr} {updates n} (bound : bin
       simpa [List.lookup,beq_eq_false_iff_ne.mpr eq] using
         ih (fun x hx => valid x (List.mem_cons_of_mem _ hx)) tail intact
 
-theorem assigned_name {t i xs n f} (ok : assignedField t i xs n = .ok f) : f.name = n := by
+theorem assigned_name {t reads i xs n f} (ok : assignedField t reads i xs n = .ok f) : f.name = n := by
   unfold assignedField at ok
   split at ok
   · exact lookup_name ok
@@ -178,10 +178,10 @@ theorem assigned_name {t i xs n f} (ok : assignedField t i xs n = .ok f) : f.nam
     · split at ok
       cases ok; rfl
 
-theorem derived_lookup {t i xs fs x updates n}
+theorem derived_lookup {t reads i xs fs x updates n}
     (typed : rowConforms t x)
     (valid : ∀ z ∈ xs, validExpr t.fields z.2 = true)
-    (fields : (t.names ++ (xs.map Prod.fst).filter (!t.names.contains ·)).mapM (assignedField t i xs) = .ok fs)
+    (fields : (t.names ++ (xs.map Prod.fst).filter (!t.names.contains ·)).mapM (assignedField t reads i xs) = .ok fs)
     (values : xs.mapM (updateValue (t.names.zip x)) = .ok updates)
     (hn : n ∈ t.names) (intact : ((xs.lookup n).map (identityAssignment n)).getD true) :
     ((fs.map Field.name).zip ((fs.map Field.name).filterMap (fun k => (updates ++ t.names.zip x).lookup k))).lookup n =
@@ -192,7 +192,7 @@ theorem derived_lookup {t i xs fs x updates n}
     intro a ha
     obtain ⟨f,hf,rfl⟩ := List.mem_map.mp ha
     obtain ⟨m,_,field⟩ := mapped_ok fields f hf
-    obtain ⟨v,hv,_⟩ := assigned_value _ _ _ _ _ _ _ typed
+    obtain ⟨v,hv,_⟩ := assigned_value _ _ _ _ _ _ _ _ typed
       valid values field
     exact ⟨v,hv⟩
   have found : n ∈ fs.map Field.name := by rw [names]; exact List.mem_append_left _ hn
