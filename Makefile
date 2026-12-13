@@ -84,3 +84,4 @@ check-phase5: lean-bin
 	python3 -B eval/review_study.py self-test
 	python3 -B eval/test_agent_eval.py
 	python3 -B eval/test_agent_limits.py
+	python3 -B eval/test_agent_heldout.py

@@ -2,7 +2,7 @@
 
 The primary measure is **verified submissions by turn budget, out of all sessions**. A short run that ends with the wrong result is a failure. Compare time, edits and cost alongside completion. First-draft correctness is useful for diagnosing onboarding friction and has no pass threshold.
 
-The [December 2026 baseline](AGENT-BASELINE.md) records the first live comparison and its limitations. The [feedback trials](AGENT-FEEDBACK.md) examine two ways to help a stalled agent.
+The [held-out study](AGENT-HELDOUT.md) measures completion and repair on twelve new jobs, including multi-column fixtures with optional fields. The [December 2026 baseline](AGENT-BASELINE.md) records the first live comparison and its limitations. The [feedback trials](AGENT-FEEDBACK.md) examine two ways to help a stalled agent.
 
 ## Run the offline rehearsal
 
@@ -13,9 +13,10 @@ cargo build --locked -p dana-exec --bin dana
 python3 -B eval/agent_eval.py --simulate --out-json build/agent-rehearsal.json
 python3 -B eval/test_agent_eval.py
 python3 -B eval/test_agent_limits.py
+python3 -B eval/test_agent_heldout.py
 ```
 
-The scripted agent inspects the catalog, writes an invalid program, receives E0002, substitutes the reference solution, checks and tests it, then submits. Each task should have a verified draft at turn three and a verified submission at turn four. These are test expectations. Never use scripted runs to estimate model performance. CI exercises all 12 tasks without a model service.
+The scripted agent inspects the catalog, writes an invalid program, receives E0002, substitutes the reference solution, checks and tests it, then submits. Each task should have a verified draft at turn three and a verified submission at turn four. These are test expectations. Never use scripted runs to estimate model performance. CI exercises all 12 public tasks without a model service. It also checks the 12 held-out references, deliberately incorrect alternatives and published traces offline.
 
 ## Run a model
 
