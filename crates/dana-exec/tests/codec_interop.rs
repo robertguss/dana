@@ -328,7 +328,9 @@ INSERT INTO items VALUES
 
     let lock = EntryLock {
         row: vec!["dept".into(), "id".into()],
+        row_trust: Trust::Trusted,
         order: vec!["dept".into(), "id".into()],
+        order_trust: Trust::Trusted,
         keys: vec![vec!["dept".into(), "id".into()]],
         columns: vec![
             ColLock {
@@ -516,7 +518,9 @@ INSERT INTO items VALUES
     assert!(bad_init.status.success());
     let bad_lock = EntryLock {
         row: vec!["id".into()],
+        row_trust: Trust::Trusted,
         order: vec!["id".into()],
+        order_trust: Trust::Trusted,
         keys: vec![vec!["id".into()]],
         columns: vec![
             lock.columns[1].clone(),

@@ -65,7 +65,15 @@ pub fn lock_catalog(policy: &Policy, lock: Option<&SchemaLock>, filter: &Catalog
                         ("name".into(), Json::String(tbl_name.clone())),
                         ("access".into(), access_array(&access)),
                         ("row_tags".into(), string_array(&entry.row)),
+                        (
+                            "row_trust".into(),
+                            Json::String(trust_name(entry.row_trust).into()),
+                        ),
                         ("order_tags".into(), string_array(&entry.order)),
+                        (
+                            "order_trust".into(),
+                            Json::String(trust_name(entry.order_trust).into()),
+                        ),
                         ("keys".into(), keys_json(&entry.keys)),
                         (
                             "columns".into(),
@@ -99,7 +107,15 @@ pub fn lock_catalog(policy: &Policy, lock: Option<&SchemaLock>, filter: &Catalog
                     ("name".into(), Json::String(path.clone())),
                     ("access".into(), access_array(&access)),
                     ("row_tags".into(), string_array(&entry.row)),
+                    (
+                        "row_trust".into(),
+                        Json::String(trust_name(entry.row_trust).into()),
+                    ),
                     ("order_tags".into(), string_array(&entry.order)),
+                    (
+                        "order_trust".into(),
+                        Json::String(trust_name(entry.order_trust).into()),
+                    ),
                     ("keys".into(), keys_json(&entry.keys)),
                     (
                         "columns".into(),

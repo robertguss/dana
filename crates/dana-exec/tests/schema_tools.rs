@@ -30,7 +30,9 @@ fn lock_fmt_merge_is_strictly_monotonic_across_trust_tags_and_type_changes()
 -> Result<(), Box<dyn std::error::Error>> {
     let existing = EntryLock {
         row: vec!["pii".to_owned()],
+        row_trust: Trust::Untrusted,
         order: vec!["ferpa".to_owned()],
+        order_trust: Trust::Untrusted,
         columns: vec![
             ColLock {
                 name: "explicit_untrusted".to_owned(),
@@ -88,7 +90,9 @@ fn lock_fmt_merge_is_strictly_monotonic_across_trust_tags_and_type_changes()
 
     let proposed = EntryLock {
         row: vec!["financial".to_owned()],
+        row_trust: Trust::Trusted,
         order: vec![],
+        order_trust: Trust::Trusted,
         columns: vec![
             ColLock {
                 name: "explicit_untrusted".to_owned(),
@@ -146,7 +150,9 @@ fn lock_fmt_merge_is_strictly_monotonic_across_trust_tags_and_type_changes()
 
     let merged = merge_entry_preserving_floors(Some(&existing), proposed);
     assert_eq!(merged.row, vec!["financial", "pii"]);
+    assert_eq!(merged.row_trust, Trust::Untrusted);
     assert_eq!(merged.order, vec!["ferpa"]);
+    assert_eq!(merged.order_trust, Trust::Untrusted);
     assert!(merged.keys.is_empty());
 
     let c1 = merged.col("explicit_untrusted").ok_or("missing c1")?;

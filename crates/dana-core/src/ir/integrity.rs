@@ -194,7 +194,7 @@ fn sink_control_trusted(s: &Sink) -> bool {
     }
 }
 
-fn control_trusted(p: &Program) -> bool {
+pub(crate) fn control_trusted(p: &Program) -> bool {
     p.sources.iter().all(source_control_trusted)
         && p.plans.iter().all(|q| plan_control_trusted(p, q))
         && p.sinks.iter().all(sink_control_trusted)

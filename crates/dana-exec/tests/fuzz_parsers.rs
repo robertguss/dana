@@ -325,7 +325,9 @@ fn fuzz_sqlite_decoder_and_corrupt_files() -> Result<(), Box<dyn Error>> {
 
     let lock = EntryLock {
         row: vec!["id".into()],
+        row_trust: Trust::Trusted,
         order: vec!["id".into()],
+        order_trust: Trust::Trusted,
         keys: vec![vec!["id".into()]],
         columns: vec![
             ColLock {

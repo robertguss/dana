@@ -98,7 +98,9 @@ impl ColLock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryLock {
     pub row: Vec<String>,
+    pub row_trust: Trust,
     pub order: Vec<String>,
+    pub order_trust: Trust,
     pub columns: Vec<ColLock>,
     pub keys: Vec<Vec<String>>,
 }
@@ -276,7 +278,7 @@ fn parse_entry_block(
         return Err(HostError::new(s.line, "expected 'row' floor in lock entry"));
     }
     s.skip_ws();
-    let row = parse_sorted_tag_list(s)?;
+    let (row, row_trust) = parse_axis_floor(s)?;
 
     s.skip_ws();
     if s.read_ident()? != "order" {
@@ -286,7 +288,7 @@ fn parse_entry_block(
         ));
     }
     s.skip_ws();
-    let order = parse_sorted_tag_list(s)?;
+    let (order, order_trust) = parse_axis_floor(s)?;
 
     let mut columns = Vec::new();
     let mut seen_cols = BTreeSet::new();
@@ -371,7 +373,9 @@ fn parse_entry_block(
 
     Ok(EntryLock {
         row,
+        row_trust,
         order,
+        order_trust,
         columns,
         keys,
     })
@@ -381,37 +385,55 @@ fn is_host_attr(s: &str) -> bool {
     matches!(s, "trusted" | "untrusted" | "person_id" | "non_additive")
 }
 
-fn parse_sorted_tag_list(s: &mut Scanner<'_>) -> Result<Vec<String>, HostError> {
+fn parse_axis_floor(s: &mut Scanner<'_>) -> Result<(Vec<String>, Trust), HostError> {
     s.expect_byte(b'[')?;
     s.skip_ws();
     let mut tags = Vec::new();
+    let mut trust = Trust::Trusted;
+    let mut seen_untrusted = false;
     if s.eat_byte(b']') {
-        return Ok(tags);
+        return Ok((tags, trust));
     }
     loop {
         s.skip_ws();
         let tag = s.read_ident()?.to_owned();
-        if is_host_attr(&tag) {
+        if tag == "untrusted" {
+            if seen_untrusted {
+                return Err(HostError::new(
+                    s.line,
+                    "duplicate 'untrusted' in row/order floor",
+                ));
+            }
+            seen_untrusted = true;
+            trust = Trust::Untrusted;
+        } else if is_host_attr(&tag) {
             return Err(HostError::new(
                 s.line,
                 format!("host attribute '{tag}' is not valid in row/order floor"),
             ));
+        } else {
+            if seen_untrusted {
+                return Err(HostError::new(
+                    s.line,
+                    "host attribute 'untrusted' must appear last in row/order floor",
+                ));
+            }
+            if let Some(prev) = tags.last()
+                && quote(prev) >= quote(&tag)
+            {
+                return Err(HostError::new(
+                    s.line,
+                    "lock tags must be sorted without duplicates",
+                ));
+            }
+            tags.push(tag);
         }
-        if let Some(prev) = tags.last()
-            && quote(prev) >= quote(&tag)
-        {
-            return Err(HostError::new(
-                s.line,
-                "lock tags must be sorted without duplicates",
-            ));
-        }
-        tags.push(tag);
         s.skip_ws();
         if s.eat_byte(b',') {
             continue;
         }
         if s.eat_byte(b']') {
-            return Ok(tags);
+            return Ok((tags, trust));
         }
         return Err(HostError::new(s.line, "expected ',' or ']' in tag list"));
     }

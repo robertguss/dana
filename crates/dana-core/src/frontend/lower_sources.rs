@@ -549,11 +549,11 @@ pub(super) fn build_source(
     sort_wire_set(&mut order_tags);
     let row_floor = Label {
         tags: row_tags,
-        trust: Trust::Trusted,
+        trust: lock.row_trust,
     };
     let order_floor = Label {
         tags: order_tags,
-        trust: Trust::Trusted,
+        trust: lock.order_trust,
     };
 
     let ok_ty = if is_db {

@@ -7,7 +7,7 @@ use crate::{
     discover::catalog::entry_tags_within_grant,
     host::lock::{DbEngine, EntryLock, SchemaLock},
     ir::{
-        Adapter, Context, Destination, Grant, Label, Program, Risk, Target, Wire,
+        Adapter, Context, Destination, Grant, Label, Program, Risk, Target, Trust, Wire,
         check::{CheckErr, NodeId},
         hex,
         integrity::sink_residual_outcome,
@@ -286,12 +286,26 @@ fn check_db_upsert_lock(
         ));
     }
 
+    let ctrl = if crate::ir::integrity::control_trusted(program) {
+        Trust::Trusted
+    } else {
+        Trust::Untrusted
+    };
     if !input.membership.join(outcome).within(&dest_lock.row) {
         return Err(Diagnostic::new(
             "E0203",
             span,
             format!(
                 "db_upsert input/outcome membership tags exceed {conn}.\"{table}\" row floor in schema.lock"
+            ),
+        ));
+    }
+    if input.membership.trust.max(ctrl) > dest_lock.row_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert cannot write untrusted membership or control flow into trusted {conn}.\"{table}\" row floor in schema.lock"
             ),
         ));
     }
@@ -313,6 +327,15 @@ fn check_db_upsert_lock(
             span,
             format!(
                 "db_upsert input order tags exceed {conn}.\"{table}\" order floor in schema.lock"
+            ),
+        ));
+    }
+    if input.order.trust.max(ctrl) > dest_lock.order_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert cannot write untrusted order or control flow into trusted {conn}.\"{table}\" order floor in schema.lock"
             ),
         ));
     }
@@ -360,6 +383,11 @@ fn check_locked_file_sink(
         all_lock_row.extend(c.tags.iter().cloned());
         all_lock_order.extend(c.tags.iter().cloned());
     }
+    let ctrl = if crate::ir::integrity::control_trusted(program) {
+        Trust::Trusted
+    } else {
+        Trust::Untrusted
+    };
     if !input.membership.join(outcome).within(&all_lock_row) {
         return Err(Diagnostic::new(
             "E0203",
@@ -369,11 +397,29 @@ fn check_locked_file_sink(
             ),
         ));
     }
+    if input.membership.trust.max(ctrl) > dest_lock.row_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "file sink '{path}' cannot write untrusted membership or control flow into trusted locked row floor"
+            ),
+        ));
+    }
     if !input.order.join(outcome).within(&all_lock_order) {
         return Err(Diagnostic::new(
             "E0203",
             span,
             format!("file sink '{path}' order tags exceed locked file floor (cannot relabel)"),
+        ));
+    }
+    if input.order.trust.max(ctrl) > dest_lock.order_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "file sink '{path}' cannot write untrusted order or control flow into trusted locked order floor"
+            ),
         ));
     }
     check_persisted_columns(

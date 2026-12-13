@@ -59,7 +59,9 @@ fn example_policy_and_lock_parse_accurately() -> Result<(), String> {
         .lookup_db("Seminary", "students")
         .ok_or("missing students table")?;
     assert_eq!(students.row, vec!["ferpa", "pii"]);
+    assert_eq!(students.row_trust, Trust::Untrusted);
     assert_eq!(students.order, vec!["ferpa", "pii"]);
+    assert_eq!(students.order_trust, Trust::Untrusted);
     assert_eq!(students.keys, vec![vec!["student_id"]]);
     let sid = students.col("student_id").ok_or("missing student_id")?;
     assert_eq!(sid.native_type, NativeType::Bigint);
@@ -301,5 +303,31 @@ table \"events\" {
     let coarse = ev.col("coarse_at").ok_or("missing coarse_at")?;
     assert_eq!(coarse.native_type, NativeType::TimestampSized(3));
     assert!(coarse.native_type.narrows_postgres_write());
+
+    let untrusted_floor = b"\
+file \"stage.parquet\" {
+  row [ferpa, pii, untrusted]
+  order [untrusted]
+  id: bigint []
+}
+";
+    let uf = parse_lock(untrusted_floor).map_err(|e| e.to_string())?;
+    let uf_fmt = dana_core::host::lock_fmt::format_lock(&uf);
+    assert_eq!(uf_fmt.as_bytes(), untrusted_floor);
+    let stage = uf.lookup_file("stage.parquet").ok_or("missing stage")?;
+    assert_eq!(stage.row, vec!["ferpa", "pii"]);
+    assert_eq!(stage.row_trust, Trust::Untrusted);
+    assert!(stage.order.is_empty());
+    assert_eq!(stage.order_trust, Trust::Untrusted);
+
+    for bad_floor in [
+        b"file \"x.csv\" {\n  row [trusted]\n  order []\n  id: bigint []\n}\n".as_slice(),
+        b"file \"x.csv\" {\n  row [untrusted, pii]\n  order []\n  id: bigint []\n}\n".as_slice(),
+        b"file \"x.csv\" {\n  row [untrusted, untrusted]\n  order []\n  id: bigint []\n}\n"
+            .as_slice(),
+        b"file \"x.csv\" {\n  row []\n  order [person_id]\n  id: bigint []\n}\n".as_slice(),
+    ] {
+        assert!(parse_lock(bad_floor).is_err());
+    }
     Ok(())
 }

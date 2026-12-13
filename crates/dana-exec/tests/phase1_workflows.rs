@@ -325,8 +325,8 @@ fn workflow_c_combined_1b_1c_1d_1e_pipeline_with_public_release() -> Result<(), 
   key(.pid)
 }
 file "public_bands.csv" {
-  row []
-  order []
+  row [untrusted]
+  order [untrusted]
   month: date [untrusted]
   n: bigint [untrusted]
   total_pts: bigint [untrusted]

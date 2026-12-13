@@ -57,7 +57,9 @@ pub fn merge_entry_preserving_floors(
         return normalize_entry(proposed);
     };
     proposed.row = union_sorted_tags(&prev.row, &proposed.row);
+    proposed.row_trust = prev.row_trust.max(proposed.row_trust);
     proposed.order = union_sorted_tags(&prev.order, &proposed.order);
+    proposed.order_trust = prev.order_trust.max(proposed.order_trust);
 
     for col in &mut proposed.columns {
         if let Some(old_col) = prev.col(&col.name) {
@@ -138,11 +140,27 @@ fn sort_dedup_tags(tags: &[String]) -> Vec<String> {
     out
 }
 
+fn format_axis_floor(tags: &[String], trust: Trust) -> String {
+    let mut items = tags.to_vec();
+    if trust == Trust::Untrusted {
+        items.push("untrusted".to_owned());
+    }
+    items.join(", ")
+}
+
 fn write_entry_block(out: &mut String, entry: &EntryLock) {
     let norm = normalize_entry(entry.clone());
     out.push_str("{\n");
-    let _ = writeln!(out, "  row [{}]", norm.row.join(", "));
-    let _ = writeln!(out, "  order [{}]", norm.order.join(", "));
+    let _ = writeln!(
+        out,
+        "  row [{}]",
+        format_axis_floor(&norm.row, norm.row_trust)
+    );
+    let _ = writeln!(
+        out,
+        "  order [{}]",
+        format_axis_floor(&norm.order, norm.order_trust)
+    );
     for col in &norm.columns {
         write_col_line(out, col);
     }

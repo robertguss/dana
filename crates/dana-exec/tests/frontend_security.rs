@@ -653,3 +653,49 @@ sink out = file(\"out.parquet\", private: true, allows: [pii]) from p
     );
     Ok(())
 }
+
+#[test]
+fn multi_job_row_and_order_trust_floors_block_laundering() -> Result<(), Box<dyn std::error::Error>>
+{
+    let pol = "allow read db App \"src\" []\nallow read db App \"stage\" []\nallow write db App \"stage\" []\nallow write db App \"trusted_dst\" []\nallow read file \"stage.parquet\" []\nallow write file \"stage.parquet\" []\nallow write file \"report.csv\" []\n";
+    let make_lock = |floor: &str| {
+        format!(
+            "database App sqlite\ntable \"src\" {{\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}}\ntable \"stage\" {{\n  row [{floor}]\n  order [{floor}]\n  id: bigint []\n  key(.id)\n}}\ntable \"trusted_dst\" {{\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}}\nfile \"stage.parquet\" {{\n  row [{floor}]\n  order [{floor}]\n  id: bigint []\n  note: text [untrusted]\n}}\n"
+        )
+    };
+    let trusted_lock = make_lock("");
+    let untrusted_lock = make_lock("untrusted");
+    let src_hdr = "schema Src {\n  id: Int\n  note: Text [untrusted]\n  key(.id)\n}\nsource s = db(App, \"src\") as Src\n";
+    let db_filter = format!(
+        "{src_hdr}pipeline p = s |> where(.note != \"\") |> select(.id)\nsink out = db_upsert(App, \"stage\", key: .id) from p\n"
+    );
+    let db_sort = format!(
+        "{src_hdr}pipeline p = s |> sort(asc(.note)) |> select(.id)\nsink out = db_upsert(App, \"stage\", key: .id) from p\n"
+    );
+    let file_partial = format!(
+        "{src_hdr}pipeline p = s |> where(.note != \"\")\nsink out = file(\"stage.parquet\") from p\n"
+    );
+    let trusted_proj = format!(
+        "{src_hdr}pipeline p = s |> select(.id)\nsink out = db_upsert(App, \"stage\", key: .id) from p\n"
+    );
+    expect_err(&db_filter, pol, Some(&trusted_lock), "E0203")?;
+    expect_err(&db_sort, pol, Some(&trusted_lock), "E0203")?;
+    expect_err(&file_partial, pol, Some(&trusted_lock), "E0203")?;
+
+    let pol_p = parse_policy(pol.as_bytes()).map_err(|e| e.to_string())?;
+    let t_lock = parse_lock(trusted_lock.as_bytes()).map_err(|e| e.to_string())?;
+    let u_lock = parse_lock(untrusted_lock.as_bytes()).map_err(|e| e.to_string())?;
+    check_source(trusted_proj.as_bytes(), &pol_p, Some(&t_lock))
+        .map_err(|d| d.render(Some(&trusted_proj)))?;
+    check_source(db_filter.as_bytes(), &pol_p, Some(&u_lock))
+        .map_err(|d| d.render(Some(&db_filter)))?;
+    check_source(file_partial.as_bytes(), &pol_p, Some(&u_lock))
+        .map_err(|d| d.render(Some(&file_partial)))?;
+
+    let job2_csv = "schema Stage {\n  id: Int\n  key(.id)\n}\nsource st = db(App, \"stage\") as Stage\npipeline p = st |> derive(label: \"ok\")\nsink out = file(\"report.csv\") from p\n";
+    expect_err(job2_csv, pol, Some(&untrusted_lock), "E0202")?;
+
+    let job2_ignore = "schema StageId {\n  id: Int\n  key(.id)\n}\nsource st = file(\"stage.parquet\", extra_columns: ignore) as StageId\nsink out = db_upsert(App, \"trusted_dst\", key: .id) from st.ok\n";
+    expect_err(job2_ignore, pol, Some(&untrusted_lock), "E0203")?;
+    Ok(())
+}
