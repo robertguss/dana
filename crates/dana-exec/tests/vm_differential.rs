@@ -93,7 +93,10 @@ fn live_fixture_result(
     Ok((bags, intents, vec![true; tests.len()]))
 }
 
-pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box<dyn Error>> {
+pub(crate) fn assert_three_way_outcome(
+    lean_bin: &Path,
+    req: &Request,
+) -> Result<Option<Code>, Box<dyn Error>> {
     let id = CASE_ID.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir().join(format!("dana-vm-diff-{}-{id}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
@@ -116,6 +119,7 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
         "Lean != Oracle on request:\n{}",
         req.render()
     );
+    let mut final_code = None;
     for batch_size in [2048, 3] {
         let outcome = live_fixture_result(req, batch_size);
         match (&o_res, outcome) {
@@ -126,7 +130,8 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
                 );
             }
             (dana_core::ir::Result::Error(expected, _), Err(actual)) => {
-                assert_eq!(*expected, actual)
+                assert_eq!(*expected, actual);
+                final_code = Some(*expected);
             }
             _ => {
                 return Err(format!(
@@ -137,7 +142,33 @@ pub(crate) fn assert_three_way(lean_bin: &Path, req: &Request) -> Result<(), Box
             }
         }
     }
-    Ok(())
+    Ok(final_code)
+}
+
+pub(crate) fn assert_three_way_ok(lean_bin: &Path, req: &Request) -> Result<(), Box<dyn Error>> {
+    match assert_three_way_outcome(lean_bin, req)? {
+        None => Ok(()),
+        Some(code) => Err(format!(
+            "expected Ok from Lean/Oracle/VM, got {code:?} for {}",
+            req.render()
+        )
+        .into()),
+    }
+}
+
+pub(crate) fn assert_three_way_err(
+    lean_bin: &Path,
+    req: &Request,
+    expected: Code,
+) -> Result<(), Box<dyn Error>> {
+    match assert_three_way_outcome(lean_bin, req)? {
+        Some(actual) if actual == expected => Ok(()),
+        other => Err(format!(
+            "expected Error({expected:?}) from Lean/Oracle/VM, got {other:?} for {}",
+            req.render()
+        )
+        .into()),
+    }
 }
 
 struct Rng(u64);
@@ -171,6 +202,8 @@ fn three_way_curated_examples_and_all_ops() -> Result<(), Box<dyn Error>> {
 fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Error>> {
     let lean = ensure_lean_bin()?;
     let mut rng = Rng(0x55AA_1234_9988_7766);
+    let mut ok_trials = 0usize;
+    let mut arith_trials = 0usize;
 
     for trial in 0..80usize {
         let mut req = cases::base_request();
@@ -318,36 +351,48 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
         };
 
         let cmp_op = [Binary::Gt, Binary::Le, Binary::Eq, Binary::Ne][trial % 4];
-        let pred_cmp = Expr {
-            ty: ScalarTy::optional(Base::Bool),
-            label: l.clone(),
-            failure: l.clone(),
-            grain: fields[0].grain.clone(),
-            term: Term::Bin(cmp_op, Box::new(fx.clone()), Box::new(lit_t)),
-        };
-        let pred = Expr {
-            ty: bool_ty,
-            label: l.clone(),
-            failure: l.clone(),
-            grain: fields[0].grain.clone(),
-            term: Term::Bin(
-                Binary::Default,
-                Box::new(pred_cmp),
-                Box::new(Expr {
+        let mut pred = match cmp_op {
+            Binary::Eq | Binary::Ne => Expr {
+                ty: bool_ty,
+                label: l.clone(),
+                failure: l.clone(),
+                grain: fields[0].grain.clone(),
+                term: Term::Bin(cmp_op, Box::new(fx.clone()), Box::new(lit_t)),
+            },
+            _ => {
+                let pred_cmp = Expr {
+                    ty: ScalarTy::optional(Base::Bool),
+                    label: l.clone(),
+                    failure: l.clone(),
+                    grain: fields[0].grain.clone(),
+                    term: Term::Bin(cmp_op, Box::new(fx.clone()), Box::new(lit_t)),
+                };
+                Expr {
                     ty: bool_ty,
                     label: l.clone(),
                     failure: l.clone(),
-                    grain: ColGrain {
-                        risk: Risk::Current,
-                        origins: vec![],
-                    },
-                    term: Term::Lit(Value(bool_ty, Payload::Bool(false))),
-                }),
-            ),
+                    grain: fields[0].grain.clone(),
+                    term: Term::Bin(
+                        Binary::Default,
+                        Box::new(pred_cmp),
+                        Box::new(Expr {
+                            ty: bool_ty,
+                            label: l.clone(),
+                            failure: l.clone(),
+                            grain: ColGrain {
+                                risk: Risk::Current,
+                                origins: vec![],
+                            },
+                            term: Term::Lit(Value(bool_ty, Payload::Bool(false))),
+                        }),
+                    ),
+                }
+            }
         };
-        req.program
-            .plans
-            .push(Plan(in_t.clone(), Op::Where(0, pred)));
+        expr::annotate(&mut pred, &in_t.fields).map_err(|c| format!("{c:?}"))?;
+        let where_op = Op::Where(0, pred);
+        let where_t = plan::infer(&req.program, 1, &where_op).map_err(|c| format!("{c:?}"))?;
+        req.program.plans.push(Plan(where_t.clone(), where_op));
 
         let denom = if trial.is_multiple_of(13) {
             fw.clone()
@@ -383,62 +428,56 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
                 ),
             }
         };
-        let div_e = Expr {
+        let mut div_e = Expr {
             ty: int_ty,
             label: l.clone(),
             failure: l.clone(),
             grain: fields[0].grain.clone(),
             term: Term::Bin(Binary::Div, Box::new(fx.clone()), Box::new(denom)),
         };
-        let mut d_t = in_t.clone();
-        d_t.fields.push(Field {
-            name: "z".into(),
-            ty: int_ty,
-            label: l.clone(),
-            grain: fields[0].grain.clone(),
-            generation: Gen::Raw,
-        });
-        req.program
-            .plans
-            .push(Plan(d_t.clone(), Op::Derive(1, vec![("z".into(), div_e)])));
+        expr::annotate(&mut div_e, &where_t.fields).map_err(|c| format!("{c:?}"))?;
+        let derive_op = Op::Derive(1, vec![("z".into(), div_e)]);
+        let d_t = plan::infer(&req.program, 2, &derive_op).map_err(|c| format!("{c:?}"))?;
+        req.program.plans.push(Plan(d_t, derive_op));
 
-        let sum_ty = dana_core::ir::aggregate::summary(
-            &d_t,
-            3,
-            &["g".into()],
-            &[
+        let sum_op = Op::Summarize(
+            2,
+            vec!["g".into()],
+            vec![
                 ("cnt".into(), Agg::Count),
                 ("sx".into(), Agg::Sum(fx.clone())),
                 ("mx".into(), Agg::Mean(fx.clone())),
-                ("vx".into(), Agg::Variance(fx.clone())),
+                ("vx".into(), Agg::Variance(fx)),
             ],
-        )
-        .map_err(|c| format!("{c:?}"))?;
-        req.program.plans.push(Plan(
-            sum_ty.clone(),
-            Op::Summarize(
-                2,
-                vec!["g".into()],
-                vec![
-                    ("cnt".into(), Agg::Count),
-                    ("sx".into(), Agg::Sum(fx.clone())),
-                    ("mx".into(), Agg::Mean(fx.clone())),
-                    ("vx".into(), Agg::Variance(fx)),
-                ],
-            ),
-        ));
+        );
+        let sum_ty = plan::infer(&req.program, 3, &sum_op).map_err(|c| format!("{c:?}"))?;
+        req.program.plans.push(Plan(sum_ty, sum_op));
 
         let lim = (rng.next() % 5) + 1;
-        let sort_ord = vec![Order::Desc("cnt".into()), Order::Asc("g".into())];
-        req.program
-            .plans
-            .push(Plan(sum_ty.clone(), Op::Sort(3, sort_ord)));
-        req.program
-            .plans
-            .push(Plan(sum_ty, Op::Limit(4, lim as usize)));
+        let sort_op = Op::Sort(3, vec![Order::Desc("cnt".into()), Order::Asc("g".into())]);
+        let sort_ty = plan::infer(&req.program, 4, &sort_op).map_err(|c| format!("{c:?}"))?;
+        req.program.plans.push(Plan(sort_ty, sort_op));
 
-        assert_three_way(&lean, &req)?;
+        let limit_op = Op::Limit(4, lim as usize);
+        let limit_ty = plan::infer(&req.program, 5, &limit_op).map_err(|c| format!("{c:?}"))?;
+        req.program.plans.push(Plan(limit_ty, limit_op));
+
+        match assert_three_way_outcome(&lean, &req)? {
+            None => ok_trials += 1,
+            Some(Code::Arithmetic) => arith_trials += 1,
+            Some(other) => {
+                return Err(format!("trial {trial} returned unexpected error {other:?}").into());
+            }
+        }
     }
+    assert!(
+        ok_trials >= 60,
+        "expected >=60 Ok randomized trials, got {ok_trials} ok and {arith_trials} arithmetic"
+    );
+    assert!(
+        arith_trials >= 1,
+        "expected >=1 Arithmetic randomized trial, got 0"
+    );
     Ok(())
 }
 
@@ -567,7 +606,7 @@ sink out_f = file(\"out.parquet\") from q
         .map(Record::Row)
         .collect();
     assert_eq!(all_recs, records);
-    assert_three_way(
+    assert_three_way_ok(
         &ensure_lean_bin()?,
         &unit.to_request(
             Environment {

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::assert_three_way;
+use crate::{assert_three_way_err, assert_three_way_ok};
 use dana_core::frontend::check_source;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
@@ -61,11 +61,7 @@ pub(crate) fn base_request() -> Request {
             label: l.clone(),
             grain: ColGrain {
                 risk: Risk::Current,
-                origins: vec![Origin {
-                    plan: 1,
-                    stream: 0,
-                    determinant: vec!["line".into()],
-                }],
+                origins: vec![],
             },
             generation: Gen::Raw,
         })
@@ -91,14 +87,20 @@ pub(crate) fn base_request() -> Request {
         keys: vec![],
     };
     let p = Program {
-        tags: vec!["pii".into(), "secret".into()],
+        tags: vec![
+            "ferpa".into(),
+            "financial".into(),
+            "health".into(),
+            "pii".into(),
+            "secret".into(),
+        ],
         sources: vec![src],
         plans: vec![Plan(ok_t, Op::Read(0, Arm::Ok))],
         sinks: vec![],
         tests: vec![],
     };
     let ctx = Context {
-        minimum: 2,
+        minimum: 5,
         forbid_manual: false,
         export_enabled: true,
         grants: vec![Grant::AllowRead(Target::File("in.csv".into()), vec![])],
@@ -168,7 +170,7 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         permutations: vec![],
         macs: vec![],
     };
-    assert_three_way(
+    assert_three_way_ok(
         lean_bin,
         &exp_unit.to_request(exp_env, exp_unit.context.export_enabled),
     )?;
@@ -202,7 +204,7 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         macs: vec![],
     };
     assert!(!enr_unit.context.export_enabled);
-    assert_three_way(lean_bin, &enr_unit.to_request(enr_env, true))?;
+    assert_three_way_ok(lean_bin, &enr_unit.to_request(enr_env, true))?;
 
     let reg_unit = check_source(
         &fs::read(root.join("examples/registrar_sync.dana"))?,
@@ -241,18 +243,18 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
         macs: vec![],
     };
     assert!(!reg_unit.context.export_enabled);
-    assert_three_way(lean_bin, &reg_unit.to_request(reg_env, true))?;
+    assert_three_way_ok(lean_bin, &reg_unit.to_request(reg_env, true))?;
     Ok(())
 }
 
 pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<dyn Error>> {
     let mut r_invalid = base_request();
     r_invalid.live.inputs.clear();
-    assert_three_way(lean_bin, &r_invalid)?;
+    assert_three_way_err(lean_bin, &r_invalid, Code::Invalid)?;
 
     let mut r_denied = base_request();
     r_denied.context.grants.clear();
-    assert_three_way(lean_bin, &r_denied)?;
+    assert_three_way_err(lean_bin, &r_denied, Code::Denied)?;
 
     let mut r_shape = base_request();
     r_shape.program.sources[0].ty.2 = None;
@@ -265,21 +267,39 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
         0,
         vec![Record::Invalid(String::new(), "shape".into())],
     )];
-    assert_three_way(lean_bin, &r_shape)?;
+    assert_three_way_err(lean_bin, &r_shape, Code::Shape)?;
 
     let mut r_decode = r_shape.clone();
     r_decode.live.inputs = vec![Input::RowsInput(
         0,
         vec![Record::Invalid("x".into(), "decode".into())],
     )];
-    assert_three_way(lean_bin, &r_decode)?;
+    assert_three_way_err(lean_bin, &r_decode, Code::Decode)?;
 
     let mut r_constraint = r_shape.clone();
+    let ty = ScalarTy::required(Base::Int);
+    let mut pred = dana_core::frontend::types::make_expr(
+        ScalarTy::required(Base::Bool),
+        Term::Bin(
+            Binary::Gt,
+            Box::new(dana_core::frontend::types::make_expr(
+                ty,
+                Term::Field("x".into()),
+            )),
+            Box::new(dana_core::frontend::types::make_expr(
+                ty,
+                Term::Lit(Value(ty, Payload::Int(0))),
+            )),
+        ),
+    );
+    expr::annotate(&mut pred, &r_constraint.program.sources[0].ty.1.fields)
+        .map_err(|c| format!("{c:?}"))?;
+    r_constraint.program.sources[0].columns[0].predicate = Some(pred);
     r_constraint.live.inputs = vec![Input::RowsInput(
         0,
-        vec![Record::Invalid("x".into(), "constraint".into())],
+        vec![Record::Row(vec![Value(ty, Payload::Int(-1))])],
     )];
-    assert_three_way(lean_bin, &r_constraint)?;
+    assert_three_way_err(lean_bin, &r_constraint, Code::Constraint)?;
 
     let mut r_dup = base_request();
     r_dup.program.sources[0].keys = vec![vec!["x".into()]];
@@ -293,7 +313,6 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
         determinant: vec!["x".into()],
     }];
     r_dup.program.plans[0].0 = r_dup.program.sources[0].ty.1.clone();
-    let ty = ScalarTy::required(Base::Int);
     r_dup.live.inputs = vec![Input::RowsInput(
         0,
         vec![
@@ -301,55 +320,32 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
             Record::Row(vec![Value(ty, Payload::Int(7))]),
         ],
     )];
-    assert_three_way(lean_bin, &r_dup)?;
+    assert_three_way_err(lean_bin, &r_dup, Code::Duplicate)?;
 
     let mut r_arith = base_request();
-    let l = check::bottom();
-    let cg = ColGrain {
-        risk: Risk::Current,
-        origins: vec![Origin {
-            plan: 0,
-            stream: 0,
-            determinant: vec![],
-        }],
-    };
-    let div_zero = Expr {
+    let mut div_zero = dana_core::frontend::types::make_expr(
         ty,
-        label: l.clone(),
-        failure: l.clone(),
-        grain: cg.clone(),
-        term: Term::Bin(
+        Term::Bin(
             Binary::Div,
-            Box::new(Expr {
+            Box::new(dana_core::frontend::types::make_expr(
                 ty,
-                label: l.clone(),
-                failure: l.clone(),
-                grain: cg.clone(),
-                term: Term::Field("x".into()),
-            }),
-            Box::new(Expr {
+                Term::Field("x".into()),
+            )),
+            Box::new(dana_core::frontend::types::make_expr(
                 ty,
-                label: l.clone(),
-                failure: l.clone(),
-                grain: cg.clone(),
-                term: Term::Lit(Value(ty, Payload::Int(0))),
-            }),
+                Term::Lit(Value(ty, Payload::Int(0))),
+            )),
         ),
-    };
-    let mut deriv_t = r_arith.program.plans[0].0.clone();
-    deriv_t.fields.push(Field {
-        name: "q".into(),
-        ty,
-        label: l.clone(),
-        grain: cg,
-        generation: Gen::Raw,
-    });
-    r_arith.program.plans.push(Plan(
-        deriv_t.clone(),
-        Op::Derive(0, vec![("q".into(), div_zero)]),
-    ));
-    r_arith.program.plans.push(Plan(deriv_t, Op::Limit(1, 1)));
-    assert_three_way(lean_bin, &r_arith)?;
+    );
+    expr::annotate(&mut div_zero, &r_arith.program.plans[0].0.fields)
+        .map_err(|c| format!("{c:?}"))?;
+    let derive_op = Op::Derive(0, vec![("q".into(), div_zero)]);
+    let deriv_t = plan::infer(&r_arith.program, 1, &derive_op).map_err(|c| format!("{c:?}"))?;
+    r_arith.program.plans.push(Plan(deriv_t, derive_op));
+    let limit_op = Op::Limit(1, 1);
+    let limit_t = plan::infer(&r_arith.program, 2, &limit_op).map_err(|c| format!("{c:?}"))?;
+    r_arith.program.plans.push(Plan(limit_t, limit_op));
+    assert_three_way_err(lean_bin, &r_arith, Code::Arithmetic)?;
 
     test_remaining_error_codes_and_dec_min_three_way(lean_bin)
 }
@@ -395,9 +391,10 @@ sink o = stdout from p
             macs: vec![],
         }
     };
-    assert_three_way(
+    assert_three_way_err(
         lean_bin,
         &u_val.to_request(val_env, u_val.context.export_enabled),
+        Code::Validation,
     )?;
 
     let dec_min_code = br#"
@@ -429,9 +426,10 @@ sink o = stdout from p
             macs: vec![],
         }
     };
-    assert_three_way(
+    assert_three_way_err(
         lean_bin,
         &u_dec.to_request(dec_env, u_dec.context.export_enabled),
+        Code::Arithmetic,
     )?;
 
     let root = super::repo::repo_root();
@@ -445,7 +443,7 @@ sink o = stdout from p
         Some(&ex_lock),
     )
     .map_err(|d| d.render(None))?;
-    assert_three_way(
+    assert_three_way_ok(
         lean_bin,
         &reg_unit.to_request(
             Environment {
@@ -481,7 +479,7 @@ test "failing_assertion" {
     let mut u_ass = check_source(assert_code, &pol, Some(&lock)).map_err(|d| d.render(None))?;
     u_ass.context.forbid_manual = true;
     u_ass.context.export_enabled = true;
-    assert_three_way(
+    assert_three_way_err(
         lean_bin,
         &u_ass.to_request(
             Environment {
@@ -491,6 +489,7 @@ test "failing_assertion" {
             },
             u_ass.context.export_enabled,
         ),
+        Code::Assertion,
     )?;
     Ok(())
 }
@@ -644,7 +643,7 @@ sink out_j = file("joined.csv") from joined
         permutations: vec![],
         macs,
     };
-    assert_three_way(lean_bin, &unit.to_request(env, unit.context.export_enabled))?;
+    assert_three_way_ok(lean_bin, &unit.to_request(env, unit.context.export_enabled))?;
     test_reshape_suppress_shuffle_union_three_way(lean_bin)
 }
 
@@ -751,7 +750,7 @@ sink g_out = stdout from grp_masked
         permutations: vec![perm],
         macs: vec![],
     };
-    assert_three_way(lean_bin, &unit.to_request(env, unit.context.export_enabled))?;
+    assert_three_way_ok(lean_bin, &unit.to_request(env, unit.context.export_enabled))?;
 
     let dup_melt = vec![row(1, "A", "k1", 10, 20), row(1, "A", "k1", 30, 40)];
     let pivot_err_env = Environment {
@@ -759,9 +758,10 @@ sink g_out = stdout from grp_masked
         permutations: vec![(shuffle_idx, 0, vec![])],
         macs: vec![],
     };
-    assert_three_way(
+    assert_three_way_err(
         lean_bin,
         &unit.to_request(pivot_err_env, unit.context.export_enabled),
+        Code::Pivot,
     )?;
     Ok(())
 }
