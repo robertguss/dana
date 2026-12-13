@@ -627,3 +627,106 @@ fn public_preview_truncation_and_bidi_sanitization() -> Result<(), Box<dyn std::
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn dry_run_scrubs_cli_secrets_host_paths_and_hides_secret_decode_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("dry_run_scrub")?;
+    let root = dir.join("secret_host_root");
+    fs::create_dir_all(&root)?;
+
+    let file_secret = "DryRunCliSecretVal77QRS";
+    let secret_path = dir.join("cli_hmac.key");
+    fs::write(&secret_path, file_secret)?;
+    #[cfg(unix)]
+    fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600))?;
+
+    let missing_file = format!("missing_{file_secret}.csv");
+    let src_path = dir.join("missing.dana");
+    let lock_path = dir.join("missing.lock");
+    let pol_path = dir.join("missing.policy");
+    fs::write(
+        &src_path,
+        format!(
+            "schema S {{\n  id: Int [pii]\n  key(.id)\n}}\nsource s = file(\"{missing_file}\") as S\nsink out = stdout from s.ok\n"
+        ),
+    )?;
+    fs::write(
+        &lock_path,
+        format!(
+            "file \"{missing_file}\" {{\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n  key(.id)\n}}\n"
+        ),
+    )?;
+    fs::write(
+        &pol_path,
+        format!("allow read file \"{missing_file}\" [pii]\n"),
+    )?;
+
+    let mut cmd = Command::new(dana_bin());
+    clean_dana_env(&mut cmd);
+    let out = cmd
+        .args(["dry-run", "--allow-preview", "--policy"])
+        .arg(&pol_path)
+        .arg("--lock")
+        .arg(&lock_path)
+        .arg("--root")
+        .arg(&root)
+        .arg("--secret-file")
+        .arg(format!("hmac_key={}", secret_path.display()))
+        .arg(&src_path)
+        .output()?;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(file_secret), "secret leaked: {stderr}");
+    assert!(
+        !stderr.contains(&root.to_string_lossy().into_owned()),
+        "host root leaked: {stderr}"
+    );
+    assert!(stderr.contains("[REDACTED:secret]"), "{stderr}");
+
+    let pq_path = root.join("corrupt_sec.parquet");
+    fs::write(&pq_path, b"NOT_PARQUET_PAYLOAD_DATA")?;
+    let pq_src = dir.join("pq.dana");
+    let pq_lock = dir.join("pq.lock");
+    let pq_pol = dir.join("pq.policy");
+    fs::write(
+        &pq_src,
+        "schema S {\n  sec: Text [secret]\n}\nsource s = file(\"corrupt_sec.parquet\") as S\nsink out = stdout from s.ok\n",
+    )?;
+    fs::write(
+        &pq_lock,
+        "file \"corrupt_sec.parquet\" {\n  row [secret]\n  order [secret]\n  sec: text [secret]\n}\n",
+    )?;
+    fs::write(
+        &pq_pol,
+        "allow read file \"corrupt_sec.parquet\" [secret]\n",
+    )?;
+
+    let mut pq_cmd = Command::new(dana_bin());
+    clean_dana_env(&mut pq_cmd);
+    let pq_out = pq_cmd
+        .args(["dry-run", "--allow-preview", "--policy"])
+        .arg(&pq_pol)
+        .arg("--lock")
+        .arg(&pq_lock)
+        .arg("--root")
+        .arg(&root)
+        .arg(&pq_src)
+        .output()?;
+    assert!(!pq_out.status.success());
+    let pq_err = String::from_utf8_lossy(&pq_out.stderr);
+    assert!(pq_err.contains("dry-run failed [stage=exec"), "{pq_err}");
+    assert!(pq_err.contains("code=host]"), "{pq_err}");
+    assert!(!pq_err.contains("corrupt_sec.parquet"), "{pq_err}");
+    assert!(!pq_err.contains("PAR1"), "{pq_err}");
+    assert!(
+        !pq_err.contains(&root.to_string_lossy().into_owned()),
+        "{pq_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

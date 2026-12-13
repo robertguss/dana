@@ -480,6 +480,7 @@ allow export file \"never_written.csv\" [pii, secret]\n";
     let no_sec_src = "\
 schema Row {
   id: Int [pii]
+  code: Text [pii]
   email: Text [pii, untrusted]
   key(.id)
 }
@@ -488,17 +489,17 @@ sink up = db_upsert(Store, \"target2\", key: .id, allows: [pii]) from inc
 sink f = file(\"never_written.csv\", private: true, sanitize_formulas: true, allows: [pii]) from inc
 ";
     conn.execute_batch(
-        "CREATE TABLE incoming2 (id INTEGER PRIMARY KEY NOT NULL, email TEXT NOT NULL);\
-         CREATE TABLE target2 (id INTEGER PRIMARY KEY NOT NULL, email TEXT NOT NULL);\
-         INSERT INTO incoming2 VALUES (1, 'same@example.org'), (2, 'new_mail@example.org'), (3, 'added@example.org');\
-         INSERT INTO target2 VALUES (1, 'same@example.org'), (2, 'old_mail@example.org');",
+        "CREATE TABLE incoming2 (id INTEGER PRIMARY KEY NOT NULL, code TEXT NOT NULL, email TEXT NOT NULL);\
+         CREATE TABLE target2 (id INTEGER PRIMARY KEY NOT NULL, code TEXT NOT NULL, email TEXT NOT NULL);\
+         INSERT INTO incoming2 VALUES (1, 'c1', 'same@example.org'), (2, 'c2_new', 'new_mail@example.org'), (3, 'c3', 'added@example.org');\
+         INSERT INTO target2 VALUES (1, 'c1', 'same@example.org'), (2, 'c2_old', 'old_mail@example.org');",
     )
     .map_err(|e| e.to_string())?;
 
     let lock2_txt = "\
 database Store sqlite\n\
-table \"incoming2\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n  email: text [pii, untrusted]\n  key(.id)\n}\n\
-table \"target2\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n  email: text [pii, untrusted]\n  key(.id)\n}\n";
+table \"incoming2\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n  code: text [pii, trusted]\n  email: text [pii, untrusted]\n  key(.id)\n}\n\
+table \"target2\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii]\n  code: text [pii, trusted]\n  email: text [pii, untrusted]\n  key(.id)\n}\n";
     let pol2_txt = "\
 allow read db Store \"incoming2\" [pii]\n\
 allow read db Store \"target2\" [pii]\n\
@@ -558,13 +559,26 @@ allow export file \"never_written.csv\" [pii]\n";
         preview_txt.contains("diff: inserts=1 updates=1 unchanged=1"),
         "{preview_txt}"
     );
+    let h_add = dana_core::oracle::observer::untrusted_handle(b"added@example.org");
+    let h_old = dana_core::oracle::observer::untrusted_handle(b"old_mail@example.org");
+    let h_new = dana_core::oracle::observer::untrusted_handle(b"new_mail@example.org");
     assert!(
-        preview_txt.contains("+ insert: | 3 | \"added@example.org\" |"),
+        preview_txt.contains(&format!("+ insert: | 3 | \"c3\" | {h_add} |")),
         "{preview_txt}"
     );
     assert!(
-        preview_txt
-            .contains("~ update: | 2 | \"old_mail@example.org\" -> \"new_mail@example.org\" |"),
+        preview_txt.contains(&format!(
+            "~ update: | 2 | \"c2_old\" -> \"c2_new\" | {h_old} -> {h_new} |"
+        )),
+        "{preview_txt}"
+    );
+    assert!(!preview_txt.contains("added@example.org"), "{preview_txt}");
+    assert!(
+        !preview_txt.contains("old_mail@example.org"),
+        "{preview_txt}"
+    );
+    assert!(
+        !preview_txt.contains("new_mail@example.org"),
         "{preview_txt}"
     );
     assert!(!root.join("never_written.csv").exists());

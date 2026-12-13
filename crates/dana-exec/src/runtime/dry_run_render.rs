@@ -3,8 +3,8 @@
 use crate::runtime::dry_run::DryRunUpsertDiff;
 use crate::vm::fixtures::format_bounded_payload;
 use dana_core::host::sanitize_display;
-use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Value};
-use dana_core::oracle::observer::render as observer_render;
+use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Trust, Value};
+use dana_core::oracle::observer::{render as observer_render, untrusted_handle};
 use std::fmt::Write as _;
 
 pub(super) const MAX_PREVIEW_ROWS: usize = 50;
@@ -178,6 +178,13 @@ pub(super) fn render_human_sink_preview(
 fn format_human_cell(field: &Field, payload: &Payload) -> String {
     if field.label.tags.iter().any(|t| t == "secret") {
         return "[REDACTED:secret]".to_owned();
+    }
+    if field.label.trust == Trust::Untrusted {
+        match payload {
+            Payload::Text(s) => return untrusted_handle(s.as_bytes()),
+            Payload::Bytes(b) => return untrusted_handle(b),
+            _ => {}
+        }
     }
     format_bounded_payload(payload)
 }

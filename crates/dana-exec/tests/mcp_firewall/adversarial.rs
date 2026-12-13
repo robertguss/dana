@@ -382,12 +382,61 @@ table \"rec\" {\n  row []\n  order []\n  id: bigint [pii]\n  key(.id)\n}\n";
     }
 
     let bin = env!("CARGO_BIN_EXE_dana");
-    let mut child = Command::new(bin)
+    for (env_k, env_v, want_prefix) in [
+        (
+            "DANA_DB_Store",
+            sq_a.to_string_lossy().into_owned(),
+            "DANA_DB_*",
+        ),
+        (
+            "DANA_SECRET_k",
+            "ENV_SECRET_SHOULD_NEVER_LEAK".to_owned(),
+            "DANA_SECRET_*",
+        ),
+        (
+            "DANA_ROOT",
+            host.to_string_lossy().into_owned(),
+            "DANA_ROOT",
+        ),
+    ] {
+        let mut bad = Command::new(bin);
+        bad.env_remove("DANA_ROOT")
+            .env_remove("DANA_POLICY")
+            .env_remove("DANA_LOCK");
+        for (k, _) in std::env::vars() {
+            if k.starts_with("DANA_DB_") || k.starts_with("DANA_SECRET_") {
+                bad.env_remove(&k);
+            }
+        }
+        let res = bad
+            .args(["mcp", "--workspace", &ws.to_string_lossy()])
+            .env("DANA_POLICY", &env_pol)
+            .env("DANA_LOCK", &env_lock)
+            .env(env_k, &env_v)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            !res.status.success(),
+            "{env_k} must fail closed on dana mcp"
+        );
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(err.contains(want_prefix), "{err}");
+        assert!(!err.contains(&env_v), "env value leaked: {err}");
+    }
+
+    let mut cmd = Command::new(bin);
+    cmd.env_remove("DANA_ROOT")
+        .env_remove("DANA_POLICY")
+        .env_remove("DANA_LOCK");
+    for (k, _) in std::env::vars() {
+        if k.starts_with("DANA_DB_") || k.starts_with("DANA_SECRET_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let mut child = cmd
         .args(["mcp", "--workspace", &ws.to_string_lossy()])
         .env("DANA_POLICY", &env_pol)
         .env("DANA_LOCK", &env_lock)
-        .env("DANA_DB_Store", &sq_a)
-        .env("DANA_SECRET_k", "ENV_SECRET_SHOULD_NEVER_LEAK")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -402,17 +451,12 @@ table \"rec\" {\n  row []\n  order []\n  id: bigint [pii]\n  key(.id)\n}\n";
         .map_err(|e| e.to_string())?;
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"check","arguments":{{"file":"env_db_alias.dana"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"dry_run","arguments":{{"file":"prot.dana"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"dry_run","arguments":{{"file":"prot.dana"}}}}}}"#
-        )
-        .map_err(|e| e.to_string())?;
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"check","arguments":{{"file":"prot.dana"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"check","arguments":{{"file":"prot.dana"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
     }
@@ -428,18 +472,16 @@ table \"rec\" {\n  row []\n  order []\n  id: bigint [pii]\n  key(.id)\n}\n";
         .filter(|l| !l.trim().is_empty())
         .map(json::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(resps.len(), 4);
+    assert_eq!(resps.len(), 3);
     let (r0, e0) = extract_tool_text(&resps[0])?;
     assert!(e0, "env policy hardlink must be rejected: {r0}");
-    let (r1, e1) = extract_tool_text(&resps[1])?;
-    assert!(e1, "env db hardlink must be rejected: {r1}");
     assert!(
-        resps[2].obj_get("error").is_some(),
+        resps[1].obj_get("error").is_some(),
         "dry_run must be rejected"
     );
-    let (r3, e3) = extract_tool_text(&resps[3])?;
-    assert!(!e3, "check should succeed: {r3}");
-    assert!(r3.starts_with("ok (digest: "));
+    let (r2, e2) = extract_tool_text(&resps[2])?;
+    assert!(!e2, "check should succeed: {r2}");
+    assert!(r2.starts_with("ok (digest: "));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

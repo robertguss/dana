@@ -158,6 +158,26 @@ fn parse_mcp_config(
     rest: &[String],
     mut worker: Option<worker::CompileWorker>,
 ) -> Result<McpConfig, String> {
+    for (k, _) in env::vars() {
+        if k.starts_with("DANA_SECRET_") {
+            return Err(
+                "DANA_SECRET_* environment variables are forbidden on 'dana mcp' (zero live secret access)"
+                    .into(),
+            );
+        }
+        if k.starts_with("DANA_DB_") {
+            return Err(
+                "DANA_DB_* environment variables are forbidden on 'dana mcp' (zero live data access)"
+                    .into(),
+            );
+        }
+        if k == "DANA_ROOT" {
+            return Err(
+                "DANA_ROOT environment variable is forbidden on 'dana mcp' (zero live data access)"
+                    .into(),
+            );
+        }
+    }
     for arg in rest {
         for (flag, reason) in [
             (

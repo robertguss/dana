@@ -21,7 +21,6 @@ const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WORKER_PARAMS: usize = 256;
 const MAX_WORKER_OPTIONS: usize = 16;
 const MAX_WORKER_ALIASES: usize = MAX_IMPORT_FILES * 4;
-#[cfg(target_os = "linux")]
 const VIRTUAL_MEMORY_KIB: usize = 512 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 const POLICY: u8 = 0;
@@ -65,6 +64,7 @@ impl CompileTool {
 pub(super) enum WorkerError {
     Io,
     Timeout,
+    MemoryLimit,
     Failed,
     OutputLimit,
 }
@@ -74,6 +74,7 @@ impl WorkerError {
         match self {
             Self::Io => "compiler worker communication failed",
             Self::Timeout => "compiler worker exceeded its time limit",
+            Self::MemoryLimit => "compiler worker exceeded its memory limit",
             Self::Failed => "compiler worker exited unsuccessfully",
             Self::OutputLimit => "compiler worker exceeded its output limit",
         }
@@ -168,7 +169,7 @@ fn spawn_worker_process(exe: &Path, tool_arg: &str) -> io::Result<Child> {
     let mut cmd = Command::new("/bin/sh");
     cmd.args([
         "-c",
-        "ulimit -v \"$1\" 2>/dev/null || true; shift; exec \"$@\"",
+        "ulimit -v \"$1\" && shift && exec \"$@\"",
         "dana-compiler",
     ])
     .arg(VIRTUAL_MEMORY_KIB.to_string())
@@ -192,9 +193,42 @@ fn spawn_worker_process(exe: &Path, tool_arg: &str) -> io::Result<Child> {
         .spawn()
 }
 
+fn child_rss_kib(pid: u32) -> Option<u64> {
+    let out = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+}
+
+fn default_rss_limit_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(VIRTUAL_MEMORY_KIB as u64)
+    }
+}
+
 fn supervise(
     child: &mut Child,
     timeout: Duration,
+    write_input: impl FnOnce(std::process::ChildStdin) -> io::Result<()> + Send,
+) -> Result<Vec<u8>, WorkerError> {
+    supervise_with(child, timeout, default_rss_limit_kib(), write_input)
+}
+
+fn supervise_with(
+    child: &mut Child,
+    timeout: Duration,
+    rss_limit_kib: Option<u64>,
     write_input: impl FnOnce(std::process::ChildStdin) -> io::Result<()> + Send,
 ) -> Result<Vec<u8>, WorkerError> {
     let deadline = Instant::now() + timeout;
@@ -214,12 +248,22 @@ fn supervise(
                     Ok::<_, io::Error>(bytes)
                 })
                 .map_err(|_| WorkerError::Io)?;
+            let mut ticks: u32 = 0;
             loop {
                 match child.try_wait().map_err(|_| WorkerError::Io)? {
                     Some(status) if status.success() => break,
                     Some(_) => return Err(WorkerError::Failed),
                     None if Instant::now() >= deadline => return Err(WorkerError::Timeout),
-                    None => thread::sleep(Duration::from_millis(5)),
+                    None => {
+                        if let Some(limit) = rss_limit_kib
+                            && ticks.is_multiple_of(5)
+                            && child_rss_kib(child.id()).is_some_and(|rss| rss > limit)
+                        {
+                            return Err(WorkerError::MemoryLimit);
+                        }
+                        ticks = ticks.wrapping_add(1);
+                        thread::sleep(Duration::from_millis(5));
+                    }
                 }
             }
             input
@@ -416,6 +460,13 @@ mod tests {
             Err(WorkerError::Timeout)
         ));
         assert!(overdue.try_wait()?.is_some());
+
+        let mut mem_over = child("exec /bin/sleep 30")?;
+        assert!(matches!(
+            supervise_with(&mut mem_over, TIME_LIMIT, Some(1), |_| Ok(())),
+            Err(WorkerError::MemoryLimit)
+        ));
+        assert!(mem_over.try_wait()?.is_some());
 
         let mut good = child("printf ok")?;
         assert!(matches!(supervise(&mut good, TIME_LIMIT, |_| Ok(())), Ok(out) if out == b"ok"));

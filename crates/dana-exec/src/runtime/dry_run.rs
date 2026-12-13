@@ -14,7 +14,7 @@ use crate::runtime::loader::load_entry_workspace;
 use crate::runtime::preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
-use crate::runtime::redact_operator_error;
+use crate::runtime::{build_operator_secret_rules, redact_operator_error_with};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};
@@ -25,7 +25,7 @@ use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::ir::integrity::job_outcome;
 use dana_core::ir::{
     Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
-    Value,
+    Value, Wire,
 };
 use render::{
     HumanUpsertDiff, MAX_DIFF_SAMPLES, MAX_PREVIEW_ROWS, UpsertSample, render_human_sink_preview,
@@ -91,19 +91,48 @@ pub fn dry_run_bundle_with_preview(
     let unit = check_bundle(bundle, &cfg.params, &cfg.policy, cfg.lock.as_ref())
         .map_err(|d| d.render())?;
 
-    validate_supported_adapters(&unit.program, cfg).map_err(|m| redact_operator_error(&m))?;
+    let secret_rules = build_operator_secret_rules(cfg);
+    validate_supported_adapters(&unit.program, cfg)
+        .map_err(|m| redact_operator_error_with(&m, &secret_rules))?;
     let is_protected =
         !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
     if is_protected && preview == PreviewMode::Strict {
-        let _ =
-            prepare_resources(&unit.program, cfg, true).map_err(|m| redact_operator_error(&m))?;
+        let _ = prepare_resources(&unit.program, cfg, true)
+            .map_err(|m| redact_operator_error_with(&m, &secret_rules))?;
         return Ok(PROTECTED_DRY_RUN_ACK.to_owned());
     }
     let mut host = prepare_dry_run_host(cfg, &unit.program, &unit.context, preview)
-        .map_err(|m| redact_operator_error(&m))?;
+        .map_err(|m| redact_operator_error_with(&m, &secret_rules))?;
     match execute_dry_run_live(&mut host, &unit.program, &unit.context, preview) {
         Ok(rendered) => Ok(rendered),
-        Err(msg) => Err(redact_operator_error(&msg)),
+        Err(msg) => Err(redact_operator_error_with(&msg, &secret_rules)),
+    }
+}
+
+fn program_touches_secret(program: &Program) -> bool {
+    job_outcome(program).tags.iter().any(|t| t == "secret")
+        || program
+            .sources
+            .iter()
+            .any(|s| s.ty.1.all().tags.iter().any(|t| t == "secret"))
+}
+
+fn format_secret_dry_run_vm_err(err: VmError) -> String {
+    match err {
+        VmError::Code(code) => format!("dry-run failed [stage=exec code={}]", Wire::render(&code)),
+        VmError::Host(_) => "dry-run failed [stage=exec code=host]".to_owned(),
+        VmError::Located { location, source } => {
+            let loc = dana_core::host::sanitize_display(&location);
+            match *source {
+                VmError::Code(code) => {
+                    format!(
+                        "dry-run failed [stage=exec {loc} code={}]",
+                        Wire::render(&code)
+                    )
+                }
+                _ => format!("dry-run failed [stage=exec {loc} code=host]"),
+            }
+        }
     }
 }
 
@@ -316,7 +345,14 @@ fn execute_dry_run_live(
     ctx: &Context,
     preview: PreviewMode,
 ) -> Result<String, String> {
-    execute_live_program(program, host, DEFAULT_BATCH_SIZE).map_err(VmError::into_message)?;
+    let has_secret_data = program_touches_secret(program);
+    execute_live_program(program, host, DEFAULT_BATCH_SIZE).map_err(|err| {
+        if has_secret_data {
+            format_secret_dry_run_vm_err(err)
+        } else {
+            err.into_message()
+        }
+    })?;
 
     let empty_clearance = Vec::new();
     let collected_ref = host.collected.borrow();
@@ -336,20 +372,36 @@ fn execute_dry_run_live(
                 .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
             let write_cols: Vec<String> = sink.ty.1.fields.iter().map(|f| f.name.clone()).collect();
             host.db_sessions
-                .verify_upsert_target(conn, binding, table, entry_lock, &write_cols)?;
+                .verify_upsert_target(conn, binding, table, entry_lock, &write_cols)
+                .map_err(|e| {
+                    if has_secret_data {
+                        "dry-run failed [stage=diff code=host]".to_owned()
+                    } else {
+                        e
+                    }
+                })?;
             if host.sink_diff_allowed[si]
                 && is_upsert_diff_allowed(ctx, host.lock, sink, conn, table, preview)
             {
                 let incoming = full_rows.as_deref().unwrap_or(&[]);
-                Some(compute_readonly_upsert_diff(
-                    host,
-                    conn,
-                    table,
-                    sink,
-                    keys,
-                    incoming,
-                    preview == PreviewMode::AllowPreview,
-                )?)
+                Some(
+                    compute_readonly_upsert_diff(
+                        host,
+                        conn,
+                        table,
+                        sink,
+                        keys,
+                        incoming,
+                        preview == PreviewMode::AllowPreview,
+                    )
+                    .map_err(|e| {
+                        if has_secret_data {
+                            "dry-run failed [stage=diff code=host]".to_owned()
+                        } else {
+                            e
+                        }
+                    })?,
+                )
             } else {
                 None
             }
