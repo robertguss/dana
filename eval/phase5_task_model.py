@@ -25,3 +25,4 @@ class GradeResult:
     note: str
     outputs_ok: bool | None = None
     plan_failures: Tuple[str, ...] = ()
+    stdout_difference: str | None = None

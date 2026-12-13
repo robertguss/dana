@@ -36,6 +36,8 @@ def inspect_model(model, data, limit):
     if Counter((r["task"], r["repeat"]) for r in runs) != expected:
         raise ValueError(f"{model} needs exactly three independent sessions per task")
     for run in runs:
+        if any("stdout_check" in event for event in run["trace"]):
+            raise ValueError("Unexpected destination feedback")
         validate_run(model, run, limit)
     totals = summary(runs, limit)
     if totals != data["summary"]:
@@ -57,7 +59,8 @@ def inspect_reports(reports):
     models = {}
     conditions = None
     for report in reports:
-        if report["simulated"] is not False or report["protocol"] != PROTOCOL or report["repeats"] != 3:
+        if (report["simulated"] is not False or report["protocol"] != PROTOCOL or report["repeats"] != 3
+                or report.get("stdout_feedback")):
             raise ValueError("Expected live agent-iterations-v1 reports with three repeats")
         settings = (report["guide_sha256"], report["budget"], report.get("max_tokens"),
                     report.get("repeat_feedback", False))

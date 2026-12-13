@@ -163,6 +163,7 @@ def grade_source(
             ir_note = "explain: timeout"
 
         outputs_ok = None
+        difference = None
         notes: List[str] = []
         if not fmt_ok:
             notes.append(fmt_note)
@@ -172,7 +173,7 @@ def grade_source(
             notes.append(ir_note)
         if fmt_ok and test_ok and ir_ok:
             try:
-                error = check_outputs(
+                error, difference = check_outputs(
                     resolved_bin, task.task_id, tmp, src_path, pol_path, lock_path, timeout_s
                 )
                 outputs_ok = not error
@@ -187,6 +188,7 @@ def grade_source(
             test_ok=test_ok,
             ir_ok=ir_ok,
             outputs_ok=outputs_ok,
+            stdout_difference=difference,
             plan_failures=tuple(plan_failures),
             passed=outputs_ok is True,
             note="; ".join(notes) if notes else "all gates passed",

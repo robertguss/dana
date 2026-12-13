@@ -120,7 +120,7 @@ def verify_report(report):
                 revision += int(e["changed"])
                 if e["revision"] != revision:
                     raise ValueError("Tool calls tied to an inconsistent revision")
-                if not 0 <= e.get("queue_ms", 0) <= e["model_ms"] or "edit" in e or "repair_hint" in e:
+                if not 0 <= e.get("queue_ms", 0) <= e["model_ms"] or "edit" in e or "repair_hint" in e or "stdout_check" in e:
                     raise ValueError("Unexpected timing or intervention")
         if model["summary"] != summarize(runs, compare_bins):
             raise ValueError("Comparison summary differs from session traces")

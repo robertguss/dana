@@ -199,9 +199,26 @@ def prepare(root, task):
     return job
 
 
+def stdout_check(binary, root, deadline, required):
+    result = mcp(binary, root, deadline, dict(name="explain", arguments=dict(file="job.dana")))
+    if result["error"]:
+        raise Stop("tool_unavailable")
+    try:
+        sinks = json.loads(result["text"])["sinks"]
+        if not isinstance(sinks, list):
+            raise ValueError
+        count = sum(sink["kind"] == "stdout" for sink in sinks)
+    except (ValueError, KeyError, TypeError):
+        raise Stop("tool_unavailable") from None
+    if count < required:
+        return (f"The request requires {required} stdout sink(s). The current plan has {count}. "
+                "Add the missing output(s) with a separate sink declaration for each, then check and test.")
+    return None
+
+
 def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_feedback=False,
              pause=False, resume=None, fresh=False, allow_edit=False, repair_prompt=None, batch_guidance=False,
-             pause_on_parser=False):
+             pause_on_parser=False, stdout_feedback=False):
     deadline = time.monotonic() + (resume.seconds_left if resume else budget.seconds)
     job = prepare(root, task)
     tools = mcp(binary, root, deadline)
@@ -230,6 +247,7 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
             if allow_edit:
                 messages[0] = message("system", INSTRUCTIONS + "\n" + EDIT_OPTION)
             context = dict(feedback=resume.feedback)
+    inspected = 0
     seen = set()
     for turn in range(len(trace) + 1, budget.turns + 1):
         context.update(turn=turn, max_turns=budget.turns, tools_left=tools_left)
@@ -302,6 +320,13 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
             feedback.append(result)
             remaining(deadline)
         context = dict(feedback=feedback)
+        if (stdout_feedback and task.min_stdout_sinks and len(drafts) > inspected and turn < budget.turns
+                and any(c["name"] in ("check", "test") and not c["error"] for c in event["calls"])):
+            hint = stdout_check(binary, root, deadline, task.min_stdout_sinks)
+            inspected = len(drafts)
+            event["stdout_check"] = "missing" if hint else "satisfied"
+            if hint:
+                context["destination_feedback"] = hint
         if pause_on_parser and drafts and turn < budget.turns and any(
                 c["name"] in ("check", "test") and c["error"] == "E0002" for c in event["calls"]):
             return Stall(messages, feedback, calls, set(), tools_left, remaining(deadline))
@@ -349,11 +374,13 @@ def run_session(binary, task, guide, agent, budget, trace, drafts, **options):
     return status, elapsed(start)
 
 
-def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False, batch_guidance=False):
+def evaluate(binary, task, guide, agent, budget, *, repeat_feedback=False, batch_guidance=False,
+             stdout_feedback=False):
     binary = Path(binary).resolve()
     trace, drafts = [], []
     status, author_ms = run_session(binary, task, guide, agent, budget, trace, drafts,
-                                    repeat_feedback=repeat_feedback, batch_guidance=batch_guidance)
+                                    repeat_feedback=repeat_feedback, batch_guidance=batch_guidance,
+                                    stdout_feedback=stdout_feedback)
     return score(binary, task, status, author_ms, trace, drafts)
 
 
@@ -457,6 +484,8 @@ def score(binary, task, status, author_ms, trace, drafts):
                     grades[source]["name_error"] = name_error(grade.note)
                 if diagnostic and diagnostic[1] == "E0002":
                     grades[source]["parser_error"] = parser_error(grade.note, source)
+                if grade.stdout_difference:
+                    grades[source]["stdout_difference"] = grade.stdout_difference
                 if grade.plan_failures:
                     grades[source]["plan_failures"] = list(grade.plan_failures)
             except (OSError, ValueError, subprocess.SubprocessError):

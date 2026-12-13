@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from statistics import median
 
+from phase5_outputs import STDOUT_DIFFERENCES
 from agent_baseline import unchanged_errors, validate_run
 from agent_checks import metrics, unavailable
 from agent_heldout import BUDGET, FREEZE, MODELS, digest, schedule
@@ -36,7 +37,10 @@ def diagnostic(value):
 
 
 def validate_draft(draft):
-    fields(draft, ("turn", "result", "diagnostic"), ("name_error", "parser_error", "plan_failures"))
+    fields(draft, ("turn", "result", "diagnostic"), ("name_error", "parser_error", "plan_failures", "stdout_difference"))
+    if "stdout_difference" in draft:
+        require(draft["result"] == "output_mismatch" and draft["stdout_difference"] in STDOUT_DIFFERENCES,
+                "Unexpected stdout difference")
     require(draft["result"] in GRADES and diagnostic(draft["diagnostic"]), "Invalid draft")
     if "name_error" in draft:
         require(draft["diagnostic"] == "E0101" and draft["name_error"] in {*NAME_ERRORS.values(), "other"},
@@ -54,8 +58,8 @@ def validate_draft(draft):
     require(draft["result"] != "plan" or draft.get("plan_failures"), "Missing plan failures")
 
 
-def validate_trace(run):
-    validate_run(run["model"], run, BUDGET.turns)
+def validate_trace(run, budget=BUDGET, *, stdout_feedback=False):
+    validate_run(run["model"], run, budget.turns)
     status, drafts = run["status"], run["revisions"]
     require(natural(run["author_ms"]) and status in GRADES | STOPS, "Invalid session")
     for draft in drafts:
@@ -67,11 +71,11 @@ def validate_trace(run):
     if status == "output_token_limit":
         require(run["turns"] > 0, "Missing token-limited response")
     if status == "turn_limit":
-        require(run["turns"] == BUDGET.turns, "Premature turn limit")
-    revisions = calls = 0
+        require(run["turns"] == budget.turns, "Premature turn limit")
+    revisions = calls = inspected = 0
     for event in run["trace"]:
         fields(event, ("turn", "revision", "changed", "calls", "model_ms", "queue_ms",
-                       "input_tokens", "output_tokens", "cost_microusd"), ("error", "finish_reason"))
+                       "input_tokens", "output_tokens", "cost_microusd"), ("error", "finish_reason", "stdout_check"))
         require(type(event["changed"]) is bool, "Invalid change")
         if event.get("error") or event.get("finish_reason"):
             require(not event["calls"] and not event["changed"], "Invalid action changed the job")
@@ -82,13 +86,19 @@ def validate_trace(run):
         require(event.get("finish_reason") == ("length" if limited else None), "Invalid token limit")
         require(all(natural(event[k]) for k in ("model_ms", "queue_ms", "input_tokens", "output_tokens"))
                 and event["queue_ms"] <= event["model_ms"] and event["cost_microusd"] == 0, "Invalid usage")
+        if "stdout_check" in event:
+            require(stdout_feedback and event["stdout_check"] in ("missing", "satisfied")
+                    and revisions > inspected and event["turn"] < budget.turns
+                    and any(c["name"] in ("check", "test") and c["error"] is None for c in event["calls"]),
+                    "Unexpected destination inspection")
+            inspected = revisions
         for call in event["calls"]:
             fields(call, ("name", "error"), ("ms",))
             calls += 1
             require(call["name"] in (*TOOLS, "unauthorized") and natural(call.get("ms", 0))
                     and (call["error"] in ("tool_error", "interrupted", "invalid_arguments", "unauthorized")
                          or diagnostic(call["error"])), "Invalid tool call")
-    require(calls <= BUDGET.tools, "Over tool budget")
+    require(calls <= budget.tools, "Over tool budget")
 
 
 def validate(runs):

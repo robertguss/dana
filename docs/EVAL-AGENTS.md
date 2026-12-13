@@ -4,6 +4,10 @@ The primary measure is **verified submissions by turn budget, out of all session
 
 The [held-out study](AGENT-HELDOUT.md) measures completion and repair on twelve new jobs, including multi-column fixtures with optional fields. The [December 2026 baseline](AGENT-BASELINE.md) records the first live comparison and its limitations. The [feedback trials](AGENT-FEEDBACK.md) examine two ways to help a stalled agent.
 
+## Specify what must be delivered
+
+For each output, state the destination, exact ordered column names, types and optionality, row order and tie rule. Distinguish the main output from any quarantine output. Keep permissions in the host policy. A model should know the requested interface without seeing a grading row. For example, a public inventory assignment might say “Emit one stdout table with the exact header `item,available`. Sort by item ascending. Emit rejected rows separately with the exact header `line,column,error_kind` in source order.”
+
 ## Run the offline rehearsal
 
 Use the [synthetic grader prerequisites](EVAL-PHASE5.md), including PostgreSQL and PyArrow. From the repository root, choose a fresh output path.
@@ -14,6 +18,7 @@ python3 -B eval/agent_eval.py --simulate --out-json build/agent-rehearsal.json
 python3 -B eval/test_agent_eval.py
 python3 -B eval/test_agent_limits.py
 python3 -B eval/test_agent_heldout.py
+python3 -B eval/test_agent_destinations.py
 ```
 
 The scripted agent inspects the catalog, writes an invalid program, receives E0002, substitutes the reference solution, checks and tests it, then submits. Each task should have a verified draft at turn three and a verified submission at turn four. These are test expectations. Never use scripted runs to estimate model performance. CI exercises all 12 public tasks without a model service. It also checks the 12 held-out references, deliberately incorrect alternatives and published traces offline.
@@ -45,6 +50,20 @@ Use `--repeat-feedback` only for an experimental run. When an allowed tool repea
 When the chat endpoint reports `finish_reason: length` and returns no usable text, the runner records the response as one turn and ends the session with `output_token_limit`. Keep it in the denominator. A missing provider response remains an infrastructure failure.
 
 Pass one combined report or several report paths to the [baseline checker](../eval/agent_baseline.py). It verifies three distinct model IDs, task and repeat coverage, a common guide digest and budgets, turn and draft consistency, and recomputed summaries. It exits nonzero for incomplete evidence, including unavailable infrastructure. Check family independence and provider configuration separately. Preserve failed requests when a provider outage requires a fresh run.
+
+## Check requested stdout destinations
+
+Use `--stdout-feedback` for an experimental run on assignments that specify a minimum number of stdout sinks. Try it offline with a fresh output path.
+
+```sh
+python3 -B eval/agent_eval.py --simulate --task T01 --stdout-feedback --out-json build/stdout-rehearsal.json
+```
+
+After a successful `check` or `test` with a turn remaining, the host requests the current file's MCP `explain` plan once per revision. It counts sinks whose kind is stdout. When the count falls short, the next turn includes `destination_feedback` with the requested and declared counts. A direct submission bypasses the reminder. Grading still checks the final submission. This intervention cannot confirm correct rows, visibility, output shape or the purpose of each sink. It never changes permissions.
+
+The host's inspections consume session time. The report counts them separately in `stdout_checks` as `missing` or `satisfied`. Only model-requested calls consume the author tool budget. The baseline checker rejects runs with this intervention. See the [destination and action trials](AGENT-DESTINATIONS.md) for the comparison.
+
+For synthetic stdout mismatches, the grader can attach a fixed `stdout_difference` label to a draft. Exact output bytes still decide the grade. If one actual and one expected section remain after canceling exact matches, parse their CSV and classify the first difference as `header`, `row_count`, `order`, `cells`, `serialization` or `malformed`. A difference confined to the last header cell with all parsed data rows in order gets the more specific `last_header_only` label. The order comparison preserves duplicate counts. Equal parsed text with different bytes is a serialization difference, which can include a distinction between missing and quoted empty text. Ambiguous or unmatched sections get `sections`. These post-session labels contain no output values and never enter the model conversation. Keep them restricted to synthetic studies.
 
 ## Compare response limits after a parser error
 

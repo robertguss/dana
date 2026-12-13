@@ -1,4 +1,7 @@
+from collections import Counter
 from contextlib import contextmanager
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -79,6 +82,36 @@ def report_matches(path, fixture, env):
     return path.read_bytes() == notes_csv(env["DANA_SECRET_pseudo_key"])
 
 
+STDOUT_DIFFERENCES = {"sections", "header", "last_header_only", "row_count", "order", "cells", "serialization", "malformed"}
+
+
+def stdout_difference(actual, expected):
+    def rows(data):
+        stream = io.StringIO(data.decode("utf-8"), newline="")
+        return [tuple(row) for row in csv.reader(stream, strict=True)]
+
+    actual, expected = Counter(actual), Counter(expected)
+    left, right = list((actual - expected).elements()), list((expected - actual).elements())
+    if len(left) != 1 or len(right) != 1:
+        return "sections"
+    try:
+        got, want = rows(left[0]), rows(right[0])
+    except (UnicodeDecodeError, csv.Error):
+        return "malformed"
+    if not got or not want or got[0] != want[0]:
+        if (got and want and got[0] and want[0] and got[0][:-1] == want[0][:-1]
+                and got[1:] == want[1:]):
+            return "last_header_only"
+        return "header"
+    if len(got) != len(want):
+        return "row_count"
+    if got == want:
+        return "serialization"
+    if Counter(got[1:]) == Counter(want[1:]):
+        return "order"
+    return "cells"
+
+
 def check_outputs(dana, task_id, tmp, source, policy, lock, timeout):
     fixture = FIXTURES[task_id]
     root = tmp / "data"
@@ -98,15 +131,18 @@ def check_outputs(dana, task_id, tmp, source, policy, lock, timeout):
             env["DANA_SECRET_pseudo_key"] = secrets.token_hex(32)
         run = subprocess.run(args, cwd=tmp, capture_output=True, timeout=timeout, env=env)
         if run.returncode or run.stderr:
-            return "execution failed"
+            return "execution failed", None
         if fixture.stdout:
             sections = re.split(rb"(?m)^== [a-zA-Z_][a-zA-Z_0-9]* ==\n", run.stdout)
-            if sections[0] or sorted(sections[1:]) != sorted(s.encode() for s in fixture.stdout):
-                return "stdout mismatch"
+            expected = [s.encode() for s in fixture.stdout]
+            if sections[0]:
+                return "stdout mismatch", "sections"
+            if sorted(sections[1:]) != sorted(expected):
+                return "stdout mismatch", stdout_difference(sections[1:], expected)
         elif run.stdout != b"ok\n":
-            return "stdout mismatch"
+            return "stdout mismatch", None
         if fixture.report and not report_matches(reports / fixture.report, fixture, env):
-            return "report mismatch"
+            return "report mismatch", None
         if task_id == "T05":
             roster = json.loads(query("SELECT json_agg(roster ORDER BY person_id) FROM roster"))
             changes = query("SELECT action,id FROM changes ORDER BY id")
@@ -116,5 +152,5 @@ def check_outputs(dana, task_id, tmp, source, policy, lock, timeout):
                 dict(person_id=5, email="new@example.org"),
                 dict(person_id=7, email="keep@example.org"),
             ] or changes != "INSERT|3\nINSERT|5\n":
-                return "database mismatch"
-    return ""
+                return "database mismatch", None
+    return "", None

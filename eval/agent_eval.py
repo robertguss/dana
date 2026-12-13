@@ -17,6 +17,7 @@ def summary(runs, limit):
     events = [event for r in runs for event in r["trace"]]
     calls = [call for event in events for call in event["calls"]]
     cutoffs = sorted({k for k in (1, 3, 5, 10, 20, limit) if k <= limit})
+    inspections = Counter(e["stdout_check"] for e in events if "stdout_check" in e)
     repeats = Counter()
     names, repeated_names = Counter(), Counter()
     for run in runs:
@@ -61,6 +62,7 @@ def summary(runs, limit):
         tool_calls=Counter(call["name"] for call in calls),
         tool_errors=Counter(call["error"] for call in calls if call["error"]),
         repeated_errors=repeats,
+        **(dict(stdout_checks=inspections) if inspections else {}),
         **(dict(name_errors=names, repeated_name_errors=repeated_names) if names else {}),
         invalid_actions=sum(event.get("error") == "invalid_action" for event in events),
         input_tokens=total("input_tokens"), output_tokens=total("output_tokens"),
@@ -109,6 +111,8 @@ def main():
     parser.add_argument("--max-output-tokens", type=positive)
     parser.add_argument("--repeat-feedback", action="store_true",
                         help="show a repair hint after a diagnostic repeats without a source edit")
+    parser.add_argument("--stdout-feedback", action="store_true",
+                        help="compare checked plans with requested stdout sink counts")
     parser.add_argument("--seconds", type=positive, default=Budget.seconds)
     parser.add_argument("--dana-bin", type=Path, default=Path("target/debug/dana"))
     parser.add_argument("--out-json", type=Path, required=True)
@@ -127,6 +131,8 @@ def main():
     tasks = [t for t in TASKS if not args.task or t.task_id in args.task]
     report = dict(protocol=PROTOCOL, simulated=args.simulate, guide_sha256=digest,
                   budget=asdict(budget), repeats=args.repeats, repeat_feedback=args.repeat_feedback, models={})
+    if args.stdout_feedback:
+        report["stdout_feedback"] = True
     if args.max_output_tokens is not None:
         report["max_tokens"] = args.max_output_tokens
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -141,7 +147,7 @@ def main():
                         adapter_turn, args.adapter.resolve(), model, max_tokens=args.max_output_tokens
                     )
                     result = evaluate(args.dana_bin, task, guide, agent, budget,
-                                      repeat_feedback=args.repeat_feedback)
+                                      repeat_feedback=args.repeat_feedback, stdout_feedback=args.stdout_feedback)
                     runs.append(dict(repeat=repeat, **result))
                     totals = summary(runs, budget.turns)
                     report["models"][model] = dict(summary=totals, sessions=runs)
