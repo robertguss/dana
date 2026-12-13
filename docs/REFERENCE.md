@@ -175,7 +175,7 @@ Use `dana COMMAND FILE` unless specified. `check`, `run`, `dry-run`, `explain` a
 |---|---|
 | check | Resolve, type and policy check offline against approved metadata. |
 | run | Check then execute. Only host-authorized run accepts `--allow-export` (reporting credential-redacted preflight/commit diagnostics and structured `stage + step/sink + error code` without raw cell values on failure; unapproved protected runs stay fail-closed). |
-| dry-run | Check and preview changes with zero writes. Bare `dry-run` stays fail-closed on protected jobs (`dry-run: protected transcript withheld`); pass `--allow-preview` (human CLI only, forbidden on `dana mcp` and other subcommands) for readable previews and real read-only `db_upsert` insert/update/unchanged diffs. |
+| dry-run | Check and preview changes with zero writes. Bare `dry-run` stays fail-closed on protected jobs (`dry-run: protected transcript withheld`); pass `--allow-preview` (human CLI only, forbidden on `dana mcp` and other subcommands) for readable previews and real read-only `db_upsert` insert/update/unchanged diffs (redacting `"secret"` and wrapping untrusted text/bytes in `[UNTRUSTED_TEXT:sha256:...:len=N]` handles). |
 | explain | Show checked dependencies, labels, keys, releases and pushdown decisions without values; pass `--json` for a structured JSON `ExplainReport`. |
 | test | Run isolated synthetic fixtures with exact assertion spans and full bounded synthetic diffs. |
 | format | Print deterministic equivalent source, idempotently. |

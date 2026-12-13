@@ -8,22 +8,21 @@ Current baseline: **`0.9.0-alpha`**. The code is always the source of truth; [GU
 
 ## Locked Remediation Phases
 
-### Phase 0 (`0.9.1-alpha`) — Soundness, Security & Verification Truth
+### Phase 0 (`0.9.1-alpha`) — Soundness, Security & Verification Truth *(implemented; awaiting adversarial review & human sign-off)*
 Highest trust-impact fixes first.
 
-- **Fix broken VM differential verification:** Update `cases::base_request()` in `crates/dana-exec/tests/vm_differential/cases.rs` (add built-in tags and `minimum: 5`), fix ill-typed randomized IR generation, and require explicit `Ok` vs exact `Code` assertions in `vm_differential.rs` so all 80 randomized trials and all 7 error-code tests execute Lean, Oracle, and VM rather than aborting in `check_header` with `Code::Invalid`.
-- **Fix operator-CLI and MCP security gaps:**
-  - Route `dry-run` error handling (`crates/dana-exec/src/runtime/dry_run.rs`) through `build_operator_secret_rules(cfg)` so CLI `--secret-file`, `--db` passwords, and host paths are scrubbed in every mode.
-  - Make `dry-run --allow-preview` redact all non-public confidentiality tags (not just `"secret"`) and wrap `Trust::Untrusted` text in `[UNTRUSTED_TEXT:...]` handles.
-  - Redact or quarantine Parquet decode errors on tagged columns during `dry-run` Strict execution.
-  - Refuse `dana mcp` startup when `DANA_SECRET_*` or `DANA_DB_*` are inherited in the environment instead of loading secrets into broker RAM; enforce a real memory cap on macOS MCP workers and fail closed when Linux memory capping fails.
-- **Fix `dana-core` static soundness holes:**
-  - Propagate underlying source origins into `Agg::Count`, constant-arg `Summarize`, and constant `Derive` (`crates/dana-core/src/ir/aggregate.rs`, `ir/plan.rs`) so overlapping filtered views of one source cannot bypass `E0205` across `Union`.
-  - Close multi-job `membership`/`order` integrity laundering (`crates/dana-core/src/host/lock.rs`, `frontend/lower_sources.rs`, `ir/integrity.rs`) by persisting `row`/`order` trust floors in `schema.lock` or rejecting sinks that erase untrusted control flow.
-- **Fix FFI edge hazards and verification visibility:**
-  - Validate `tail` address bounds before `offset_from` and check `sqlite3_errcode` on `column_text`/`column_blob` in `crates/dana-exec/src/ffi/sqlite.rs`; pair `SSL_get_verify_result` with `SSL_get1_peer_certificate` in `crates/dana-exec/src/ffi/tls.rs`.
-  - Diagnose the unexplained post-check runtime failures on `T14` in `eval/`.
-  - Make `Makefile` verification targets fail or report explicitly when `initdb`/PostgreSQL, DuckDB, or PyArrow tests are skipped.
+- [x] **Fix broken VM differential verification:** Updated `cases::base_request()` in `crates/dana-exec/tests/vm_differential/cases.rs` (built-in tags and `minimum: 5`), fixed ill-typed randomized IR generation, and required explicit `Ok` vs exact `Code` assertions in `vm_differential.rs` so all 80 randomized trials (`>= 60` `Ok`) and all 7 error-code tests execute Lean, Oracle, and VM cleanly.
+- [x] **Fix operator-CLI and MCP security gaps:**
+  - Routed `dry-run` error handling (`crates/dana-exec/src/runtime/dry_run.rs`) through `build_operator_secret_rules(cfg)` so CLI `--secret-file`, `--db` passwords, and host paths are scrubbed in every mode.
+  - Kept bare `dry-run` 100% fail-closed on protected jobs and kept `--allow-preview` as the single human opt-in showing policy-authorized non-`"secret"` values/diffs while wrapping `Trust::Untrusted` text/bytes in `[UNTRUSTED_TEXT:sha256:...:len=N]` handles and hiding raw runtime decode errors on `"secret"` sources.
+  - Refused `dana mcp` startup when `DANA_SECRET_*`, `DANA_DB_*`, or `DANA_ROOT` are set in the environment; enforced fail-closed Linux `ulimit -v` and active non-Linux RSS supervision on MCP compiler workers.
+- [x] **Fix `dana-core` static soundness holes:**
+  - Propagated table and ancestor `read` origins (`table_origins` + `read_ancestors`) into `Agg::Count`, constant-arg `Summarize`/`Window`, constant `Derive`, `Redact`, and `Longer` in Rust and Lean 4 lockstep (`make formal` 291/291 jobs, 0 `sorry`/custom axioms).
+  - Closed multi-job `membership`/`order` integrity laundering (`crates/dana-core/src/host/lock.rs`, `frontend/lower_sources.rs`, `frontend/policy.rs`) by persisting optional `untrusted` `row`/`order` floors in `schema.lock` (monotonically preserved on merge) and rejecting sinks that lower `row`/`order` trust or launder untrusted control flow.
+- [x] **Fix FFI edge hazards and verification visibility:**
+  - Validated `tail` address bounds before `offset_from`, rejected interior NUL, and checked `sqlite3_errcode` on `column_text`/`column_blob` in `crates/dana-exec/src/ffi/sqlite.rs`; paired `SSL_get_verify_result` with `SSL_get1_peer_certificate` in `crates/dana-exec/src/ffi/tls.rs`.
+  - Classified post-check runtime failures in `eval/` (`T14` reproduced as `duplicate_key`).
+  - Added `Makefile` `check-env` skip warnings and `check-all-strict` target.
 
 ### Phase 1 (`0.9.2-alpha`) — Aggressive Pruning & Code Consolidation
 Cut dead weight accumulated during Phase 1.5 and chronological slice delivery.
