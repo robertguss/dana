@@ -1,40 +1,81 @@
-# Dana roadmap
+# Dana Roadmap
 
-## Current cycle
+Current baseline: **`0.9.0-alpha`**. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
-The [guarantee ledger](GUARANTEE-LEDGER.md) describes the 0.9.0-alpha implementation. The following milestones track the next cycle. Version targets are provisional. Each boundary needs adversarial review and explicit human approval.
+> **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
-| Milestone | Evidence to collect | Status |
-|---|---|---|
-| 1.5 · AI authoring effectiveness | Measure [turns to verified completion](EVAL-AGENTS.md), edits, repeated errors and silent wrong answers across models. Improve the guide, tools and diagnostics. Evaluate human oversight separately. | [Live baseline](AGENT-BASELINE.md), [feedback trials](AGENT-FEEDBACK.md), [context recovery](AGENT-RECOVERY.md), [isolated repairs](AGENT-FRAGMENTS.md), [full assignment checks](AGENT-CHECKS.md), [guide trials](AGENT-GUIDE-TRIALS.md) and [payroll repairs](AGENT-LIMITS.md) recorded. [Gemma edit trial](AGENT-EDITS.md) incomplete. [Held-out evaluation](AGENT-HELDOUT.md), [destination follow-ups](AGENT-DESTINATIONS.md) and [output contracts](AGENT-CONTRACTS.md) recorded. Adversarial review and approval pending. |
-| 2 · 0.10 · Operate and recover a private job | Reference host deployment, reviewed input and policy versions, persistent classifications, private receipts, release budgets and recovery between destinations. An independent operator completes registrar sync and recovery drills. | Proposed |
-| 3 · 0.11 · Composition and parity | Cover combined suppression and shuffle, untrusted file control, observer equivalence and generated differential cases. Publish tested capacity limits. | Proposed |
-| 4 · 0.12 beta · Independent value | Held-out tasks across models, comparable restricted SQL and incumbent workflows, timed human review and independent partner use. | Proposed |
-| 1.0 decision | External teams repeat, upgrade and recover workflows without maintainer intervention. | Proposed |
+---
 
-### Phase 1.5 work
+## Locked Remediation Phases
 
-1. **A · Instrument authoring.** Separate turns, tool calls and edits. Grade drafts independently. Test the loop with scripted agents in CI.
-2. **B · Establish the baseline.** Run three model families on the 12 synthetic tasks, three fresh sessions per task. Report verified completion by turn budget and investigate failures. First-draft correctness is descriptive.
-3. **C · Reduce wasted turns.** Keep full history and whole-file replacement by default. Use the original prompt and a 4,096-token response limit for comparable runs. The [guide trials](AGENT-GUIDE-TRIALS.md) addressed database fixtures and built-in tags. The [payroll study](AGENT-LIMITS.md) found table width errors. The compiler now marks the offending row and the guide shows multiple columns. Faster repair from the diagnostic alone remains unproven. The cause of the earlier payroll mismatch remains unknown.
-4. **D · Check generalization.** The [frozen evaluation](AGENT-HELDOUT.md) verified 51 of 108 original starts. After separate fresh starts for 32 unavailable routes, 59 of 108 verified. Nine missing destinations, two execution failures and two output mismatches passed both author checks in the supplemented results. The [follow-up studies](AGENT-DESTINATIONS.md) support adding a stdout example, stating exact output headers and keeping plan reminders optional. All four original inspection-date requests in the focused retest differed only in the final header field. All four with the exact header verified. The earlier traces cannot establish the same cause. Calibrate Flint’s output limit separately.
-5. **E · Check output contracts.** On [eight fresh assignments](AGENT-CONTRACTS.md), precise prose verified 28 of 32 starts and the same requirements as JSON verified 26 of 32. Both formats had a median of three turns on success. The next trial should specify inclusion, exclusion and boundary cases on additional jobs. Keep phase review and human approval open.
+### Phase 0 (`0.9.1-alpha`) — Soundness, Security & Verification Truth
+Highest trust-impact fixes first.
 
-Humans control permissions and assess effects. The [timed review](REVIEW-STUDY.md) tests whether a reviewer can identify a changed calculation, population or destination. The [quickstart](QUICKSTART.md) is optional practice. Human programming proficiency is not an authoring criterion.
+- **Fix broken VM differential verification:** Update `cases::base_request()` in `crates/dana-exec/tests/vm_differential/cases.rs` (add built-in tags and `minimum: 5`), fix ill-typed randomized IR generation, and require explicit `Ok` vs exact `Code` assertions in `vm_differential.rs` so all 80 randomized trials and all 7 error-code tests execute Lean, Oracle, and VM rather than aborting in `check_header` with `Code::Invalid`.
+- **Fix operator-CLI and MCP security gaps:**
+  - Route `dry-run` error handling (`crates/dana-exec/src/runtime/dry_run.rs`) through `build_operator_secret_rules(cfg)` so CLI `--secret-file`, `--db` passwords, and host paths are scrubbed in every mode.
+  - Make `dry-run --allow-preview` redact all non-public confidentiality tags (not just `"secret"`) and wrap `Trust::Untrusted` text in `[UNTRUSTED_TEXT:...]` handles.
+  - Redact or quarantine Parquet decode errors on tagged columns during `dry-run` Strict execution.
+  - Refuse `dana mcp` startup when `DANA_SECRET_*` or `DANA_DB_*` are inherited in the environment instead of loading secrets into broker RAM; enforce a real memory cap on macOS MCP workers and fail closed when Linux memory capping fails.
+- **Fix `dana-core` static soundness holes:**
+  - Propagate underlying source origins into `Agg::Count`, constant-arg `Summarize`, and constant `Derive` (`crates/dana-core/src/ir/aggregate.rs`, `ir/plan.rs`) so overlapping filtered views of one source cannot bypass `E0205` across `Union`.
+  - Close multi-job `membership`/`order` integrity laundering (`crates/dana-core/src/host/lock.rs`, `frontend/lower_sources.rs`, `ir/integrity.rs`) by persisting `row`/`order` trust floors in `schema.lock` or rejecting sinks that erase untrusted control flow.
+- **Fix FFI edge hazards and verification visibility:**
+  - Validate `tail` address bounds before `offset_from` and check `sqlite3_errcode` on `column_text`/`column_blob` in `crates/dana-exec/src/ffi/sqlite.rs`; pair `SSL_get_verify_result` with `SSL_get1_peer_certificate` in `crates/dana-exec/src/ffi/tls.rs`.
+  - Diagnose the unexplained post-check runtime failures on `T14` in `eval/`.
+  - Make `Makefile` verification targets fail or report explicitly when `initdb`/PostgreSQL, DuckDB, or PyArrow tests are skipped.
 
-See the [alpha assessment](plans/2026-12-12-dana-alpha-assessment.md) for the experiments behind this sequence.
+### Phase 1 (`0.9.2-alpha`) — Aggressive Pruning & Code Consolidation
+Cut dead weight accumulated during Phase 1.5 and chronological slice delivery.
 
-## Original 0.8.0 gates
+- **Prune `eval/` (~5.7k LOC / ~1 MiB):** Stop bespoke free-route JSON-in-chat experiments. Delete committed `eval/results/` logs, the 11 single-use `eval/agent_*.py` runners, 3 hardcoded report parsers, 4 static-log `test_agent_*.py` CI gates, and the 7 rejected experimental flags in `eval/agent_session.py`. Keep only the reusable synthetic output grader and fixtures.
+- **Prune `dana-core` and `dana-exec` bloat:**
+  - Delete `crates/dana-core/src/discover/quarantine.rs`, dead `ir/approval.rs`, the duplicated AST walker in `frontend/params.rs`, unused `observer.rs`/`grain.rs` helpers, dead Parquet batch/pruning/duration plumbing (`read_parquet_batches`, `RowGroupPred`, `dana.duration_columns`), and unused SQLite `-DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE` build flags.
+  - Route live `stdout` cell redaction (`crates/dana-exec/src/runtime/sinks.rs`) through `dana_core::oracle::observer` so one renderer governs all channels, and withhold untrusted-controlled table structure where specified.
+  - Reorganize the 18 chronological `slice1*`/`remediation_*` test files by domain with a single shared `TempDir` helper.
 
-Every row requires its evidence, adversarial review and explicit human approval before the next phase. All six phases are complete and merged on `main` (`0.8.0`, pre-1.0).
+### Phase 2 (`0.10.0-alpha`) — Operational Core & Adapter Architecture
+Make regulated jobs genuinely operable and eliminate fragile NIH runtime maintenance.
 
-| Phase | Deliverable | Required evidence | Status |
-|---|---|---|---|
-| 0 · Archive and specification | Preserve the original tip on origin as `archive/v0.7` and annotated `v0.7-archive`. Replace implementation with charter, reference, privacy, IR, grammar and three examples. | Clean GCC and Clang `make grammar`, IELR zero conflicts, every example and Dana fence accepted, obsolete imperative forms rejected. Review and sign off before Rust or Lean work. | Complete (PR #39) |
-| 1 · Semantics | Fresh zero-crate Rust `src/ir/`, naive row oracle and compact Lean 4 core in `formal/` (aim 3–6k lines). | All four IR theorems without proof holes, assumed results or excluded core cases. Show successful witnesses per operation. Compare canonical bytes from `danacore` and Rust on curated and randomized plans including failures. | Complete (PR #40) |
-| 2 · Frontend | Fresh lexer, parser, formatter, resolver, separate type, privacy, integrity, grain and policy checks, table fixtures and offline doubles. Deliver check, format, test and embedded guide. | All examples parse, check, format idempotently and pass offline tests. Pass adversarial privacy, grain and integrity rejections and grammar parity. | Complete (PR #41) |
-| 3 · Streaming | Audit and selectively lift only leaf shims, SQLite, delimited, JSON and time code. Build run, pipelined column batches and fresh flat Parquet with real hybrid bit packing, statistics, projection, uncompressed/gzip/zstd. | Lean, oracle and VM agree. Fuzz parsers, test codec interoperability and measure peak RSS on multi-million-row CSV and Parquet at increasing sizes to demonstrate streaming. | Complete (PRs #43–#47; [FFI safety](FFI-SAFETY.md)) |
-| 4 · Databases | Audit PostgreSQL, lock verification, schema-sync, infer-schema, parameterized pushdown including multi-row windows, dry-run and explain. | Differential equality across oracle, VM, SQLite and PostgreSQL. Prove paths exercised with plans. Pass preview leak probes. | Complete (PRs #48–#51) |
-| 5 · Pilots | MCP firewall, regulated pilots and guide-only AI evaluation. The original pilots included an HTTPS adapter that Phase 0 of the 0.8.1 roadmap removes. | Real WTS-class jobs complete end to end with zero observed privacy leaks and zero external crates. Pre-register a high first-attempt threshold, publish numerator and denominator and meet it. | Complete (PRs #52–#55; [Eval 12/12](EVAL-PHASE5.md)) |
+- **Evaluate `cargo-vet`-audited adapters in `crates/dana-exec`:** Keep `crates/dana-core` strictly zero-crate and `#![forbid(unsafe_code)]` forever. Replace the ~10.9k LOC of hand-rolled Parquet, Postgres, TLS, zlib/zstd FFI shims and 285k LOC of vendored SQLite C source with `cargo-vet`-reviewed Rust crates where that eliminates `unsafe` FFI modules and unlocks real-world Parquet (`INT8..UINT64`, `BYTE_STREAM_SPLIT`, naive timestamps) and Postgres (`bpchar`/`CHAR(n)`, mTLS, PgBouncer, channel binding) compatibility.
+- **Fix or cut SQL pushdown (`crates/dana-exec/src/plan/`):** Either eliminate mandatory full-table pre-admission scans on pushed SQL queries (via SQL-side domain checks or explicit trusted-constraint locks) so pushdown delivers real I/O savings, or delete SQLite pushdown and split-radix complexity.
+- **Operational durability and governance:**
+  - Reference host deployment with OS isolation and verified input/policy versions.
+  - Private pre-effect execution ledger (`dana.ledger`), multi-sink recovery/idempotency, and cross-run release budgets.
+  - Per-sink/per-plan release approval targeting (replacing file-wide `(digest, reason)` matching).
+  - Close the `1+1=2` suppression reconstruction hole.
 
-Record exact commands, environments, failures and skipped coverage. A fallback path cannot qualify an unexercised implementation.
+### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth
+Remove everyday ETL blockers and replace smoke checks with real verification.
+
+- **Close core ETL language/runtime walls:**
+  - Safe parameterized/template file paths confined under `--root`.
+  - Numeric casts (`to_int`, `to_float`), regex or custom `validate_pattern`, nullable-compatible joins, and `db_upsert` support after `group_by(.person_id) |> summarize(...)`.
+  - Fix `fn` shadowing collision with built-in scalar names (`bucket`, `coarsen`, etc.) and `column_lineage` `SemiJoin`/`AntiJoin` attribution.
+  - Global VM memory caps/spill (joins, sorts, windows, `median`/`percentile`, key sets) and deduplicate `HashAggregateState::group_people` allocations.
+- **Formal and test depth:**
+  - Wire `formal/DanaCore/witnesses.sexpr` and `observer` into Lean differential checks.
+  - Prove unified `suppress_small_groups(drop) |> shuffle() |> public_file` confidentiality in Lean.
+  - Replace deterministic `fuzz_parsers.rs` smoke loops with coverage-guided fuzzing (`cargo-fuzz`) covering the Dana parser, wire decoder, Parquet, Postgres, `schema.lock`/`dana.policy`, and MCP JSON-RPC.
+  - Expand macOS CI (`.github/workflows/ci.yml`) to run full Rust, formal, and Postgres checks.
+
+### Phase 4 (`0.12.0-beta`) — Human Review & Frontier Agent Validation
+Collect honest external evidence before considering `1.0`.
+
+- **Real timed human review:** Run the review study with independent human reviewers (surfacing concrete predicate constants in human review mode so thresholds are auditable without reading raw code).
+- **Native frontier-model evaluation:** Evaluate frontier coding models (Claude, GPT/Codex, Gemini) using real `dana mcp` + CLI workflows on realistic multi-stage pipelines, retaining full synthetic sources and stderr on every failure.
+- **`1.0` decision gate (post-`0.12`):** Only when independent teams run, upgrade, and recover regulated pipelines without maintainer intervention.
+
+---
+
+## Key Architectural Decisions
+
+1. **Code is always the source of truth.** Docs stay bare-minimum and code-verified; historical experiments and superseded plans live in git history, not `docs/`.
+2. **Split supply-chain boundary.** `crates/dana-core` remains strictly zero-crate and `#![forbid(unsafe_code)]` forever. `crates/dana-exec` may adopt `cargo-vet`-audited crates instead of maintaining fragile hand-rolled codecs, DB wire drivers, and raw C FFI shims.
+3. **One typed IR, one observer.** Every evaluator consumes checked Core IR 2.1; every agent-facing output flows through one observer implementation.
+4. **Honest verification over green theater.** Silent test skips, broken differential harnesses, and smoke-test "fuzzing" are defects.
+
+## Non-Goals & Deferred Ideas
+
+- **Permanent non-goals (per [CHARTER.md](CHARTER.md)):** General-purpose scripting, ambient I/O, arbitrary SQL, dynamic endpoints, plugins, package registry, or anonymity guarantees against auxiliary data or malicious hosts.
+- **Deferred until post-`0.12` demonstrated need:** Nested JSON/Parquet algebra (arrays/maps/structs), non-equi/range and M:N joins, timezone-aware calendars, cloud object stores, distributed execution, and interactive UIs.

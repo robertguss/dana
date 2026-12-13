@@ -1,6 +1,6 @@
 # One typed core, wire version 2.1
 
-This is the implementation contract for the shared wire IR in Rust `src/ir/` and Lean `formal/`. The frontend lowers to typed IR, and the Core IR checker independently verifies it. The row oracle evaluates the IR directly. SQL planning and the batch VM consume the same representation. The authored frontend maps checker failures to source spans. Live jobs and authored offline fixtures use the same batch executor. Fast paths must preserve logical semantics, including source admission and failure behavior. The [guarantee ledger](GUARANTEE-LEDGER.md) tracks tested parity and remaining gaps.
+This is the implementation contract for the shared wire IR in Rust `crates/dana-core/src/ir/` and Lean `formal/`. The frontend lowers to typed IR, and the Core IR checker independently verifies it. The row oracle evaluates the IR directly. SQL planning and the batch VM consume the same representation. The authored frontend maps checker failures to source spans. Live jobs and authored offline fixtures use the same batch executor. Fast paths must preserve logical semantics, including source admission and failure behavior. The [guarantee ledger](GUARANTEE-LEDGER.md) tracks tested parity and remaining gaps.
 
 ## Canonical encoding
 
@@ -132,7 +132,7 @@ Write Γ ⊢ P : T for successful independent checking under fixed policy, `sche
 
 | Lean theorem | Scope in the current model |
 |---|---|
-| [`schema_soundness`](../formal/DanaCore/Soundness.lean) | Typed evaluated bags, specified rejection and conforming successful intents under a successful check, compatible test count and successful source preparation. |
+| [`schema_soundness`](../formal/DanaCore/Soundness.lean) | Typed evaluated bags, specified rejection and conforming successful intents under a successful check, compatible test count and successful source preparation. `ExtraColumns` is encoded/parsed on Wire 2.1 only and is not modeled in Lean evaluation or theorems. |
 | [`confidentiality`](../formal/DanaCore/Confidentiality.lean), [`released_observer_noninterference`](../formal/DanaCore/Confidentiality.lean) | Relations between observations and authorized release views, including termination-insensitive non-interference for `observeReleased` over `.ok` runs using per-sink `sinkResidualOutcome` and requiring `ctx.exportEnabled` whenever `jobOutcome` is protected (keeping errors withheld under `jobOutcome`). Premises include prepared sources, low-equivalent inputs and fixed MAC inputs. The deterministic branch — including `released_observer_noninterference` — covers deterministic (non-shuffled) releases under `noShuffleOrderClear`, equal permutations, matching test count, and equal release traces. Unified `suppress_small_groups(drop) \|> shuffle() \|> public_file` confidentiality waits for Phase 3; shuffle statements currently specify their own schedule and `noNewlyVisibleRelease` premises. |
 | [`integrity`](../formal/DanaCore/Integrity.lean) | Safety of modeled executions, including integrity discharge for non-null `validate-token` and non-null `try-parse-*` (discharging the full `Option<T>` domain including parse-failure `none` via generalized `Payload` validation events in `exprValidations`, while nullable `Text?` inputs preserve `Untrusted`). Equality of interpreting behavior assumes trusted control, conforming DB inputs, and matching constraint, validation and plan traces, in addition to the paired-input premises. |
 | [`grain_soundness`](../formal/DanaCore/Grain.lean) | Evaluated key uniqueness and singleton bounds, valid contributor history and bounds for checked reductions on live and offline evaluated prefixes with the stated preparation premises. |
@@ -156,10 +156,9 @@ snapshot. The filter, join or reduction inside the pushed statement cannot
 substitute for source admission.
 
 The Parquet source reader decodes each declared column incrementally page-by-page
-via `ColumnChunkCursor` in `O(cols × 1 page)` memory and sends every row through
+via `ColumnChunkCursor` in `O(cols × 1 page)` memory (plus per-column dictionaries when present) and sends every declared row through
 admission before projecting the accepted output. Live scans apply predicates in
-the VM. The lower-level format reader can use row-group statistics only with an
-explicit type-defined column order. Catalog verification and Parquet metadata
+the VM and do not currently wire row-group statistics pruning into live reads. Catalog verification and Parquet metadata
 checks alone do not establish that the values are admissible.
 
 Parameterized SQL pushdown omits `ROW_NUMBER()` and `AS MATERIALIZED` barriers on
@@ -173,11 +172,9 @@ In the VM, exact `Float` `sum`, `mean`, and `rolling_mean` use a fixed-size
 288-byte Kulisch superaccumulator (`[u64; 36]`) with single nearest-even rounding
 matching `Numbers.lean`. Aggregate and window state store the accumulator in
 a `Box`. Eligible single-consumer
-joins build the right index first and stream the left input in `O(right)` memory;
+joins build the right index first in memory and stream the left input in `O(right)` memory;
 and `Limit` cancels upstream streaming early (`PushFlow::Done`) only when provably
-sound (no fallible expression upstream of `Limit`, no `.bad` consumer on that
-source, no unverified file `key(...)` uniqueness check, and DB admission already
-satisfied).
+sound (disabled on all file sources and on first SQLite scans; on eligible PostgreSQL queries, `PushFlow::Done` skips Rust decoding while still draining remaining `DataRow` frames to `ReadyForQuery`).
 
 PostgreSQL `bpchar` (`char(n)`) is rejected. PostgreSQL `db_upsert` rejects
 physical column types that can silently narrow Dana domains (`integer`,
@@ -203,8 +200,8 @@ arguments carry both node counts and payload byte sizes, charging the cost of
 constructing and copying expression nodes and payloads before allocation. The
 expression budget is 16,384 nodes and 1 MiB of payload bytes, and the shared
 lowering budget is 262,144 nodes and 8 MiB of payload bytes, including work on
-discarded arguments and template checks. Both syntactic and expanded expression
-depth are bounded at 40. The formatter writes expressions in O(N) streaming
+discarded arguments and template checks. Syntactic expression parse depth is bounded at 32 (`MAX_PARSE_DEPTH`, with
+iterative `let`/`if` parsing), and expanded expression depth is bounded at 40 (`MAX_EXPR_DEPTH`). The formatter writes expressions in O(N) streaming
 order, and the live VM collapses unary pipelines iteratively with a depth-32
 materialization boundary for nested branching consumers.
 

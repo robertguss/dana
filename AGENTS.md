@@ -10,7 +10,7 @@ Authority, highest first (specialized rules refine the reference):
 4. [Single typed IR](docs/CORE-IR.md)
 5. [Roadmap](docs/ROADMAP.md)
 
-Plans are historical. Resolve conflicts before implementation. Wait for adversarial review and human approval at each phase or release boundary.
+The code is always the source of truth; resolve spec/code drift before building on top of it. Wait for adversarial review and human approval at each phase or release boundary.
 
 - Prefer the smallest complete change. Avoid speculative abstractions. At most 800 lines per file. Zero code comments. Put rationale and safety evidence in Markdown.
 - Keep `crates/dana-core` strictly zero-crate and `#![forbid(unsafe_code)]`. Keep `crates/dana-exec` unsafe code confined to minimal audited `crates/dana-exec/src/ffi/` shims, gate any future `crates/dana-exec` runtime dependencies on explicit `cargo-vet` review, preserve zero external crates unless vetted, and respect the charter's native allowlist. No package registry.
