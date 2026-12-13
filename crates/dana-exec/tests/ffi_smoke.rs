@@ -11,19 +11,34 @@ use std::io::{Cursor, Read, Write};
 fn sqlite_ffi_version_authorizer_and_nofollow() -> Result<(), Box<dyn std::error::Error>> {
     assert!(SqliteConn::libversion().starts_with("3.54."));
     let conn = SqliteConn::open_in_memory()?;
-    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, v TEXT NOT NULL);")?;
+    conn.execute_batch(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, v TEXT NOT NULL, b BLOB NOT NULL);",
+    )?;
+    assert!(conn.execute_batch("SELECT 1;\0SELECT 2;").is_err());
     {
-        let mut ins = conn.prepare("INSERT INTO t (id, v) VALUES (?, ?)")?;
+        let mut ins = conn.prepare("INSERT INTO t (id, v, b) VALUES (?, ?, ?)")?;
         ins.bind_int64(1, 42)?;
         ins.bind_text(2, "hello")?;
+        ins.bind_blob(3, &[0xde, 0xad, 0xbe, 0xef])?;
+        assert_eq!(ins.step()?, StepResult::Done);
+        ins.reset()?;
+        ins.clear_bindings()?;
+        ins.bind_int64(1, 43)?;
+        ins.bind_text(2, "")?;
+        ins.bind_blob(3, &[])?;
         assert_eq!(ins.step()?, StepResult::Done);
     }
     conn.set_read_authorizer(true)?;
     {
-        let mut sel = conn.prepare("SELECT id, v FROM t")?;
+        let mut sel = conn.prepare("SELECT id, v, b FROM t ORDER BY id")?;
         assert_eq!(sel.step()?, StepResult::Row);
         assert_eq!(sel.column_int64(0), 42);
         assert_eq!(sel.column_text(1)?, "hello");
+        assert_eq!(sel.column_blob(2)?, vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(sel.step()?, StepResult::Row);
+        assert_eq!(sel.column_int64(0), 43);
+        assert_eq!(sel.column_text(1)?, "");
+        assert_eq!(sel.column_blob(2)?, Vec::<u8>::new());
         assert_eq!(sel.step()?, StepResult::Done);
     }
     let blocked = conn.prepare("DELETE FROM t");

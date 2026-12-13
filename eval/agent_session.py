@@ -358,7 +358,7 @@ def classify(grade):
         return "plan"
     if grade.outputs_ok is None:
         return "grader_unavailable"
-    if grade.note == "outputs: execution failed":
+    if grade.note.startswith("outputs: execution failed"):
         return "execution"
     return "output_mismatch"
 

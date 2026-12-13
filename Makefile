@@ -10,7 +10,17 @@ grammar:
 clean:
 	rm -rf build/grammar build/truth.ir build/fmt1.dana build/fmt2.dana
 
-.PHONY: lean-bin formal oracle frontend check-phase1 check-phase2 check-phase3 check-phase4 check-phase5
+.PHONY: lean-bin formal check-env oracle frontend check-phase1 check-phase2 check-phase3 check-phase4 check-phase5 check-all-strict
+check-env:
+	@if [ "$${DANA_REQUIRE_BISON:-0}" != "1" ] && [ ! -x build/grammar/parse ]; then \
+		echo "WARNING: build/grammar/parse missing and DANA_REQUIRE_BISON!=1 (Bison parity test will skip)"; \
+	fi
+	@if [ "$${DANA_REQUIRE_POSTGRES:-0}" != "1" ] && ! command -v initdb >/dev/null 2>&1 && ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then \
+		echo "WARNING: initdb missing and DANA_REQUIRE_POSTGRES!=1 (PostgreSQL tests will skip silently)"; \
+	fi
+	@if [ "$${DANA_REQUIRE_PARQUET_INTEROP:-0}" != "1" ] && { ! command -v duckdb >/dev/null 2>&1 || ! python3 -c "import pyarrow" >/dev/null 2>&1; }; then \
+		echo "WARNING: duckdb or pyarrow missing and DANA_REQUIRE_PARQUET_INTEROP!=1 (external Parquet interop tests will skip silently)"; \
+	fi
 lean-bin:
 	cd formal && lake build DanaCore danacore
 
@@ -24,7 +34,7 @@ formal: lean-bin
 	formal/.lake/build/bin/danacore fmt build/truth.ir | cmp build/truth.ir -
 	python3 -B tests/audit_formal.py
 
-oracle: lean-bin
+oracle: lean-bin check-env
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -49,7 +59,7 @@ check-phase1: grammar formal oracle
 
 check-phase2: grammar formal oracle frontend
 
-check-phase3: lean-bin
+check-phase3: lean-bin check-env
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -61,7 +71,7 @@ check-phase3: lean-bin
 	cargo test --locked -p dana-exec --test run_e2e
 	python3 -B tests/bench_streaming.py
 
-check-phase4: lean-bin
+check-phase4: lean-bin check-env
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings
@@ -87,3 +97,6 @@ check-phase5: lean-bin
 	python3 -B eval/test_agent_heldout.py
 	python3 -B eval/test_agent_destinations.py
 	python3 -B eval/test_agent_contracts.py
+
+check-all-strict:
+	DANA_REQUIRE_BISON=1 DANA_REQUIRE_POSTGRES=1 DANA_REQUIRE_PARQUET_INTEROP=1 $(MAKE) grammar formal oracle frontend check-phase3 check-phase4 check-phase5

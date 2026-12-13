@@ -48,6 +48,11 @@ struct X509VerifyParam {
     _opaque: [u8; 0],
 }
 
+#[repr(C)]
+struct X509 {
+    _opaque: [u8; 0],
+}
+
 unsafe extern "C" {
     fn TLS_client_method() -> *const SslMethod;
 
@@ -70,6 +75,8 @@ unsafe extern "C" {
     fn SSL_set1_host(ssl: *mut Ssl, hostname: *const c_char) -> c_int;
     fn SSL_get0_param(ssl: *mut Ssl) -> *mut X509VerifyParam;
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509VerifyParam, ipasc: *const c_char) -> c_int;
+    fn SSL_get1_peer_certificate(ssl: *const Ssl) -> *mut X509;
+    fn X509_free(cert: *mut X509);
     fn SSL_get_verify_result(ssl: *const Ssl) -> c_long;
 
     fn SSL_connect(ssl: *mut Ssl) -> c_int;
@@ -392,6 +399,12 @@ impl TlsStream {
             }
 
             if config.verify_peer {
+                let peer_cert = unsafe { SSL_get1_peer_certificate(ssl) };
+                if peer_cert.is_null() {
+                    unsafe { SSL_free(ssl) };
+                    return Err(io::Error::other("TLS peer presented no certificate"));
+                }
+                unsafe { X509_free(peer_cert) };
                 let verify_rc = unsafe { SSL_get_verify_result(ssl) };
                 if verify_rc != X509_V_OK {
                     unsafe { SSL_free(ssl) };

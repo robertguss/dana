@@ -112,6 +112,23 @@ def stdout_difference(actual, expected):
     return "cells"
 
 
+def classify_execution_failure(returncode, stderr_bytes):
+    text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    first = " ".join(text.splitlines()[0].split())[:160] if text else f"exit={returncode}"
+    low = first.lower()
+    if "duplicate key" in low:
+        kind = "duplicate_key"
+    elif "export denied" in low or "--allow-export" in low:
+        kind = "export_denied"
+    elif "decode" in low or "parquet" in low:
+        kind = "decode_error"
+    elif "constraint" in low:
+        kind = "constraint_error"
+    else:
+        kind = "runtime_error"
+    return f"{kind}: {first}"
+
+
 def check_outputs(dana, task_id, tmp, source, policy, lock, timeout):
     fixture = FIXTURES[task_id]
     root = tmp / "data"
@@ -131,7 +148,8 @@ def check_outputs(dana, task_id, tmp, source, policy, lock, timeout):
             env["DANA_SECRET_pseudo_key"] = secrets.token_hex(32)
         run = subprocess.run(args, cwd=tmp, capture_output=True, timeout=timeout, env=env)
         if run.returncode or run.stderr:
-            return "execution failed", None
+            detail = classify_execution_failure(run.returncode, run.stderr)
+            return f"execution failed ({detail})", None
         if fixture.stdout:
             sections = re.split(rb"(?m)^== [a-zA-Z_][a-zA-Z_0-9]* ==\n", run.stdout)
             expected = [s.encode() for s in fixture.stdout]
