@@ -63,6 +63,7 @@ jobs:
       - run: python3 -B eval/test_agent_limits.py
       - run: python3 -B eval/test_agent_heldout.py
       - run: python3 -B eval/test_agent_destinations.py
+      - run: python3 -B eval/test_agent_contracts.py
   macos:
     runs-on: macos-15
     env:

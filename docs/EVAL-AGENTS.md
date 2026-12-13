@@ -6,7 +6,38 @@ The [held-out study](AGENT-HELDOUT.md) measures completion and repair on twelve 
 
 ## Specify what must be delivered
 
-For each output, state the destination, exact ordered column names, types and optionality, row order and tie rule. Distinguish the main output from any quarantine output. Keep permissions in the host policy. A model should know the requested interface without seeing a grading row. For example, a public inventory assignment might say “Emit one stdout table with the exact header `item,available`. Sort by item ascending. Emit rejected rows separately with the exact header `line,column,error_kind` in source order.”
+For each output, state the destination, exact ordered column names, types and optionality, row order and tie rule. State which rows to include or exclude and how to handle boundary values. For example, “exclude negative balances and include zero” makes the row rule explicit. Distinguish the main output from any quarantine output. Keep permissions in the host policy. A model should know the requested interface without seeing a grading row. For example, a public inventory assignment might say “Emit one stdout table with the exact header `item,available`. Sort by item ascending. Emit rejected rows separately with the exact header `line,column,error_kind` in source order.”
+
+### Rehearse an explicit output contract
+
+The [contract suite](AGENT-CONTRACTS.md) uses eight synthetic jobs (T25–T32). Run either representation through the same evaluator with a fresh output file. Omit `--task` to exercise all eight. These commands use a scripted author and require the same debug binary, Python and grader prerequisites as the rehearsal below.
+
+```sh
+python3 -B eval/agent_eval.py --simulate --contracts structured --task T25 --out-json build/structured.json
+python3 -B eval/agent_eval.py --simulate --contracts prose --task T25 --out-json build/prose.json
+```
+
+With `--contracts structured`, the first model message has an `output_contract` array beside `request`, `policy` and `lock`. For example, an assignment for a public inventory report could specify the following output.
+
+```json
+{
+  "output_contract": [
+    {
+      "role": "inventory",
+      "destination": {"kind": "stdout"},
+      "row_order": "item ascending",
+      "columns": [
+        {"name": "item", "type": "Text"},
+        {"name": "available", "type": "Int?"}
+      ]
+    }
+  ]
+}
+```
+
+A private report uses a destination such as `{"kind":"file","path":"reports/stock.parquet","private":true}`. The contract grants no access. Policy, lock and export controls still apply. With `--contracts prose`, the same specification appears in the task text. Leaving out the option preserves the original suite. The two contract variants use a separate report protocol and never enter the original baseline.
+
+The [contract checker](../eval/output_contract.py) compares outputs with `explain --json` after the session. It matches destinations and ordered column signatures, including optionality and duplicate sink counts. Mismatches appear as `contract_destination`, `contract_columns` or `contract_types`. These labels describe the first failing check. Role and row order are request text. Independent execution compares actual ordered results with the expected fixture. The checker never turns role or order text into executable code.
 
 ## Run the offline rehearsal
 
@@ -19,6 +50,7 @@ python3 -B eval/test_agent_eval.py
 python3 -B eval/test_agent_limits.py
 python3 -B eval/test_agent_heldout.py
 python3 -B eval/test_agent_destinations.py
+python3 -B eval/test_agent_contracts.py
 ```
 
 The scripted agent inspects the catalog, writes an invalid program, receives E0002, substitutes the reference solution, checks and tests it, then submits. Each task should have a verified draft at turn three and a verified submission at turn four. These are test expectations. Never use scripted runs to estimate model performance. CI exercises all 12 public tasks without a model service. It also checks the 12 held-out references, deliberately incorrect alternatives and published traces offline.

@@ -1,12 +1,13 @@
 import argparse
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 import json
 from pathlib import Path
 import statistics
 
 from agent_session import Budget, adapter_turn, evaluate
+from contract_tasks import CASES as CONTRACT_CASES
 from phase5_guide_eval import TASKS, capture_guide
 
 PROTOCOL = "agent-iterations-v1"
@@ -104,7 +105,9 @@ def main():
     mode.add_argument("--adapter", type=Path)
     mode.add_argument("--simulate", action="store_true")
     parser.add_argument("--model", action="append")
-    parser.add_argument("--task", action="append", choices=[t.task_id for t in TASKS])
+    parser.add_argument("--contracts", choices=("structured", "prose"),
+                        help="use the output contract suite with the selected request format")
+    parser.add_argument("--task", action="append")
     parser.add_argument("--repeats", type=positive, default=1)
     parser.add_argument("--max-turns", type=positive, default=Budget.turns)
     parser.add_argument("--max-tools", type=positive, default=Budget.tools)
@@ -127,10 +130,17 @@ def main():
     if args.adapter and not args.adapter.is_file():
         parser.error("adapter does not exist")
     budget = Budget(args.max_turns, args.max_tools, args.seconds)
+    suite = TASKS
+    if args.contracts:
+        suite = [replace(t, structured=args.contracts == "structured") for t, _ in CONTRACT_CASES]
+    if args.task and not set(args.task) <= {t.task_id for t in suite}:
+        parser.error("choose tasks from " + ", ".join(t.task_id for t in suite))
+    tasks = [t for t in suite if not args.task or t.task_id in args.task]
     guide, digest = capture_guide(args.dana_bin)
-    tasks = [t for t in TASKS if not args.task or t.task_id in args.task]
     report = dict(protocol=PROTOCOL, simulated=args.simulate, guide_sha256=digest,
                   budget=asdict(budget), repeats=args.repeats, repeat_feedback=args.repeat_feedback, models={})
+    if args.contracts:
+        report.update(protocol="agent-contract-sessions-v1", contracts=args.contracts)
     if args.stdout_feedback:
         report["stdout_feedback"] = True
     if args.max_output_tokens is not None:

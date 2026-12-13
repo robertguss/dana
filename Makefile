@@ -86,3 +86,4 @@ check-phase5: lean-bin
 	python3 -B eval/test_agent_limits.py
 	python3 -B eval/test_agent_heldout.py
 	python3 -B eval/test_agent_destinations.py
+	python3 -B eval/test_agent_contracts.py
