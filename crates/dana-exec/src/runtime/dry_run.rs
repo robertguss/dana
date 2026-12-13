@@ -14,18 +14,20 @@ use crate::runtime::loader::load_entry_workspace;
 use crate::runtime::preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
-use crate::runtime::{build_operator_secret_rules, redact_operator_error_with};
+use crate::runtime::{
+    build_operator_secret_rules, redact_operator_diagnostic_with, redact_operator_error_with,
+};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
 use dana_core::discover::catalog::entry_tags_within_grant;
 use dana_core::frontend::{SourceBundle, check_bundle};
-use dana_core::host::lock::{EntryLock, SchemaLock};
+use dana_core::host::lock::{ColLock, EntryLock, SchemaLock};
 use dana_core::ir::integrity::job_outcome;
 use dana_core::ir::{
     Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
-    Value, Wire,
+    Trust, Value, Wire,
 };
 use render::{
     HumanUpsertDiff, MAX_DIFF_SAMPLES, MAX_PREVIEW_ROWS, UpsertSample, render_human_sink_preview,
@@ -61,7 +63,9 @@ pub fn dry_run_with_preview(cfg: &RunConfig, preview: PreviewMode) -> Result<Str
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
     }
-    let bundle = load_entry_workspace(&cfg.file)?;
+    let secret_rules = build_operator_secret_rules(cfg);
+    let bundle = load_entry_workspace(&cfg.file)
+        .map_err(|e| redact_operator_error_with(&e, &secret_rules))?;
     dry_run_bundle_with_preview(&bundle, cfg, preview)
 }
 
@@ -88,10 +92,10 @@ pub fn dry_run_bundle_with_preview(
     if cfg.allow_export {
         return Err("--allow-export is not permitted on dry-run".into());
     }
-    let unit = check_bundle(bundle, &cfg.params, &cfg.policy, cfg.lock.as_ref())
-        .map_err(|d| d.render())?;
-
     let secret_rules = build_operator_secret_rules(cfg);
+    let unit = check_bundle(bundle, &cfg.params, &cfg.policy, cfg.lock.as_ref())
+        .map_err(|d| redact_operator_diagnostic_with(&d.render(), &secret_rules))?;
+
     validate_supported_adapters(&unit.program, cfg)
         .map_err(|m| redact_operator_error_with(&m, &secret_rules))?;
     let is_protected =
@@ -109,12 +113,37 @@ pub fn dry_run_bundle_with_preview(
     }
 }
 
-fn program_touches_secret(program: &Program) -> bool {
-    job_outcome(program).tags.iter().any(|t| t == "secret")
+fn entry_has_secret(entry: &EntryLock) -> bool {
+    entry.row.iter().any(|t| t == "secret")
+        || entry.order.iter().any(|t| t == "secret")
+        || entry
+            .columns
+            .iter()
+            .any(|c| c.tags.iter().any(|t| t == "secret"))
+}
+
+fn program_touches_secret(program: &Program, lock: Option<&SchemaLock>) -> bool {
+    if job_outcome(program).tags.iter().any(|t| t == "secret")
         || program
             .sources
             .iter()
             .any(|s| s.ty.1.all().tags.iter().any(|t| t == "secret"))
+    {
+        return true;
+    }
+    let Some(lock) = lock else {
+        return false;
+    };
+    program.sources.iter().any(|s| match &s.ty.0 {
+        Adapter::Db(conn, table) => lock.lookup_db(conn, table).is_some_and(entry_has_secret),
+        Adapter::File(path, _) => lock.files.get(path).is_some_and(entry_has_secret),
+    }) || program.sinks.iter().any(|s| match &s.ty.0 {
+        Destination::DbUpsert(conn, table, _) => {
+            lock.lookup_db(conn, table).is_some_and(entry_has_secret)
+        }
+        Destination::File(path, ..) => lock.files.get(path).is_some_and(entry_has_secret),
+        Destination::Stdout => false,
+    })
 }
 
 fn format_secret_dry_run_vm_err(err: VmError) -> String {
@@ -345,7 +374,7 @@ fn execute_dry_run_live(
     ctx: &Context,
     preview: PreviewMode,
 ) -> Result<String, String> {
-    let has_secret_data = program_touches_secret(program);
+    let has_secret_data = program_touches_secret(program, host.lock);
     execute_live_program(program, host, DEFAULT_BATCH_SIZE).map_err(|err| {
         if has_secret_data {
             format_secret_dry_run_vm_err(err)
@@ -538,6 +567,15 @@ fn compute_readonly_upsert_diff(
         }
     }
 
+    let before_trust: Vec<Trust> = fields
+        .iter()
+        .map(|f| {
+            lock.col(&f.name)
+                .map_or(Trust::Untrusted, ColLock::effective_trust)
+                .max(f.label.trust)
+        })
+        .collect();
+
     Ok(HumanUpsertDiff {
         summary: DryRunUpsertDiff {
             inserts,
@@ -545,6 +583,7 @@ fn compute_readonly_upsert_diff(
             unchanged,
         },
         samples,
+        before_trust,
     })
 }
 

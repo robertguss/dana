@@ -286,7 +286,17 @@ fn check_db_upsert_lock(
         ));
     }
 
-    let ctrl = if crate::ir::integrity::control_trusted(program) {
+    let secondary_key_untrusted = dest_lock.keys.iter().any(|lk| {
+        lk.iter().any(|col| {
+            input
+                .field(col)
+                .is_ok_and(|f| f.label.trust == Trust::Untrusted)
+                || dest_lock
+                    .col(col)
+                    .is_none_or(|c| c.effective_trust() == Trust::Untrusted)
+        })
+    });
+    let ctrl = if crate::ir::integrity::control_trusted(program) && !secondary_key_untrusted {
         Trust::Trusted
     } else {
         Trust::Untrusted
@@ -377,18 +387,12 @@ fn check_locked_file_sink(
 ) -> Result<(), Diagnostic> {
     let input = &sink.ty.1;
     let plan_idx = sink.plan;
-    let mut all_lock_row = dest_lock.row.clone();
-    let mut all_lock_order = dest_lock.order.clone();
-    for c in &dest_lock.columns {
-        all_lock_row.extend(c.tags.iter().cloned());
-        all_lock_order.extend(c.tags.iter().cloned());
-    }
     let ctrl = if crate::ir::integrity::control_trusted(program) {
         Trust::Trusted
     } else {
         Trust::Untrusted
     };
-    if !input.membership.join(outcome).within(&all_lock_row) {
+    if !input.membership.join(outcome).within(&dest_lock.row) {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -406,7 +410,7 @@ fn check_locked_file_sink(
             ),
         ));
     }
-    if !input.order.join(outcome).within(&all_lock_order) {
+    if !input.order.join(outcome).within(&dest_lock.order) {
         return Err(Diagnostic::new(
             "E0203",
             span,

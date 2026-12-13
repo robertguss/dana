@@ -31,7 +31,12 @@ fn sqlite_ffi_version_authorizer_and_nofollow() -> Result<(), Box<dyn std::error
     conn.set_read_authorizer(true)?;
     {
         let mut sel = conn.prepare("SELECT id, v, b FROM t ORDER BY id")?;
+        assert!(sel.column_text(1).is_err());
+        assert!(sel.column_blob(2).is_err());
+        assert_eq!(sel.column_int64(0), 0);
         assert_eq!(sel.step()?, StepResult::Row);
+        assert!(sel.column_text(99).is_err());
+        assert!(sel.column_blob(99).is_err());
         assert_eq!(sel.column_int64(0), 42);
         assert_eq!(sel.column_text(1)?, "hello");
         assert_eq!(sel.column_blob(2)?, vec![0xde, 0xad, 0xbe, 0xef]);
@@ -40,6 +45,8 @@ fn sqlite_ffi_version_authorizer_and_nofollow() -> Result<(), Box<dyn std::error
         assert_eq!(sel.column_text(1)?, "");
         assert_eq!(sel.column_blob(2)?, Vec::<u8>::new());
         assert_eq!(sel.step()?, StepResult::Done);
+        assert!(sel.column_text(1).is_err());
+        assert!(sel.column_blob(2).is_err());
     }
     let blocked = conn.prepare("DELETE FROM t");
     assert_eq!(blocked.err().map(|e| e.code), Some(SQLITE_AUTH));

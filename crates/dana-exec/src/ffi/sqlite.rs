@@ -299,6 +299,7 @@ impl SqliteConn {
         Ok(SqliteStmt {
             conn: StatementConnection::Borrowed(self),
             stmt: self.prepare_raw(sql)?,
+            in_row: false,
         })
     }
 
@@ -307,6 +308,7 @@ impl SqliteConn {
         Ok(SqliteStmt {
             conn: StatementConnection::Owned(self),
             stmt,
+            in_row: false,
         })
     }
 
@@ -359,6 +361,7 @@ impl SqliteConn {
                 let mut stmt = SqliteStmt {
                     conn: StatementConnection::Borrowed(self),
                     stmt: stmt_ptr,
+                    in_row: false,
                 };
                 while stmt.step()? == StepResult::Row {}
             }
@@ -414,6 +417,7 @@ impl Drop for SqliteConn {
 pub struct SqliteStmt<'conn> {
     conn: StatementConnection<'conn>,
     stmt: *mut Sqlite3Stmt,
+    in_row: bool,
 }
 
 enum StatementConnection<'conn> {
@@ -494,13 +498,23 @@ impl SqliteStmt<'_> {
 
     pub fn step(&mut self) -> Result<StepResult, SqliteFfiError> {
         match unsafe { sqlite3_step(self.stmt) } {
-            SQLITE_ROW => Ok(StepResult::Row),
-            SQLITE_DONE => Ok(StepResult::Done),
-            other => Err(self.connection().last_error(other)),
+            SQLITE_ROW => {
+                self.in_row = true;
+                Ok(StepResult::Row)
+            }
+            SQLITE_DONE => {
+                self.in_row = false;
+                Ok(StepResult::Done)
+            }
+            other => {
+                self.in_row = false;
+                Err(self.connection().last_error(other))
+            }
         }
     }
 
     pub fn reset(&mut self) -> Result<(), SqliteFfiError> {
+        self.in_row = false;
         let rc = unsafe { sqlite3_reset(self.stmt) };
         if rc != SQLITE_OK {
             return Err(self.connection().last_error(rc));
@@ -538,6 +552,9 @@ impl SqliteStmt<'_> {
 
     #[must_use]
     pub fn column_type(&self, col: usize) -> SqliteValueType {
+        if !self.in_row || col >= self.column_count() {
+            return SqliteValueType::Null;
+        }
         let Ok(idx) = c_int::try_from(col) else {
             return SqliteValueType::Null;
         };
@@ -553,6 +570,9 @@ impl SqliteStmt<'_> {
 
     #[must_use]
     pub fn column_int64(&self, col: usize) -> i64 {
+        if !self.in_row || col >= self.column_count() {
+            return 0;
+        }
         let Ok(idx) = c_int::try_from(col) else {
             return 0;
         };
@@ -561,6 +581,9 @@ impl SqliteStmt<'_> {
 
     #[must_use]
     pub fn column_double(&self, col: usize) -> f64 {
+        if !self.in_row || col >= self.column_count() {
+            return 0.0;
+        }
         let Ok(idx) = c_int::try_from(col) else {
             return 0.0;
         };
@@ -568,6 +591,15 @@ impl SqliteStmt<'_> {
     }
 
     pub fn column_text(&self, col: usize) -> Result<String, SqliteFfiError> {
+        if !self.in_row {
+            return Err(SqliteFfiError::new(
+                -1,
+                "column read requires an active SQLite row",
+            ));
+        }
+        if col >= self.column_count() {
+            return Err(SqliteFfiError::new(-1, "column index out of range"));
+        }
         let idx = c_int::try_from(col)
             .map_err(|_| SqliteFfiError::new(-1, "column index out of range"))?;
         let ptr = unsafe { sqlite3_column_text(self.stmt, idx) };
@@ -579,7 +611,8 @@ impl SqliteStmt<'_> {
             return Ok(String::new());
         }
         let n_bytes = unsafe { sqlite3_column_bytes(self.stmt, idx) };
-        let len = usize::try_from(n_bytes).unwrap_or(0);
+        let len = usize::try_from(n_bytes)
+            .map_err(|_| SqliteFfiError::new(-1, "SQLite returned negative text byte length"))?;
         if len == 0 {
             return Ok(String::new());
         }
@@ -590,6 +623,15 @@ impl SqliteStmt<'_> {
     }
 
     pub fn column_blob(&self, col: usize) -> Result<Vec<u8>, SqliteFfiError> {
+        if !self.in_row {
+            return Err(SqliteFfiError::new(
+                -1,
+                "column read requires an active SQLite row",
+            ));
+        }
+        if col >= self.column_count() {
+            return Err(SqliteFfiError::new(-1, "column index out of range"));
+        }
         let idx = c_int::try_from(col)
             .map_err(|_| SqliteFfiError::new(-1, "column index out of range"))?;
         let ptr = unsafe { sqlite3_column_blob(self.stmt, idx) };
@@ -601,7 +643,8 @@ impl SqliteStmt<'_> {
             return Ok(Vec::new());
         }
         let n_bytes = unsafe { sqlite3_column_bytes(self.stmt, idx) };
-        let len = usize::try_from(n_bytes).unwrap_or(0);
+        let len = usize::try_from(n_bytes)
+            .map_err(|_| SqliteFfiError::new(-1, "SQLite returned negative blob byte length"))?;
         if len == 0 {
             return Ok(Vec::new());
         }

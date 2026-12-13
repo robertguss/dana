@@ -54,6 +54,7 @@ pub(super) fn precheck_source_grants(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<(), Diagnostic> {
+    let mut seen_targets: BTreeSet<Target> = BTreeSet::new();
     for s in source_decls {
         let (target, label) = source_target_and_label(s);
         let Some(grant_tags) = policy.read.get(&target) else {
@@ -64,6 +65,13 @@ pub(super) fn precheck_source_grants(
             && !entry_tags_within_grant(entry, grant_tags)
         {
             return Err(read_denied_diag(s.span, &label));
+        }
+        if !seen_targets.insert(target) {
+            return Err(Diagnostic::new(
+                "E0203",
+                Some(s.span),
+                format!("duplicate source target {label}; declare one source and reuse it"),
+            ));
         }
     }
     Ok(())
@@ -575,13 +583,21 @@ pub(super) fn build_source(
         t.outcome = t.all();
         t
     } else {
-        let all_cols = fields.iter().fold(
+        let mut all_cols = fields.iter().fold(
             Label {
                 tags: Vec::new(),
                 trust: Trust::Trusted,
             },
             |acc, f| acc.join(&f.label),
         );
+        for c in &lock.columns {
+            let mut tags = c.tags.clone();
+            sort_wire_set(&mut tags);
+            all_cols = all_cols.join(&Label {
+                tags,
+                trust: c.effective_trust(),
+            });
+        }
         let mem = row_floor.join(&all_cols);
         let ord = order_floor.join(&all_cols);
         let mut t = TableTy {

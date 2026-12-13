@@ -63,7 +63,9 @@ pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
 }
 
 pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
-    let bundle = load_entry_workspace(&cfg.file)?;
+    let secret_rules = build_operator_secret_rules(cfg);
+    let bundle = load_entry_workspace(&cfg.file)
+        .map_err(|e| redact_operator_error_with(&e, &secret_rules))?;
     let unit = check_bundle_with_export(
         &bundle,
         &cfg.params,
@@ -71,7 +73,7 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
         cfg.lock.as_ref(),
         cfg.allow_export,
     )
-    .map_err(|d| d.render())?;
+    .map_err(|d| redact_operator_diagnostic_with(&d.render(), &secret_rules))?;
 
     let requires_export =
         !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
@@ -86,7 +88,6 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
     if requires_export && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
-    let secret_rules = build_operator_secret_rules(cfg);
     validate_supported_adapters(&unit.program, cfg).map_err(|m| {
         let clean = redact_operator_error_with(&m, &secret_rules);
         if requires_export {
@@ -159,14 +160,24 @@ fn add_db_secret_to_rules(rules: &mut FirewallRules<SecretBuf>, spec: &str) {
 }
 
 fn add_env_secrets_to_rules(rules: &mut FirewallRules<SecretBuf>) {
-    for (k, v) in std::env::vars() {
-        if k.starts_with("DANA_SECRET_") {
-            let mut bytes = v.into_bytes();
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        if key.starts_with("DANA_SECRET_") {
+            let mut bytes = v.to_string_lossy().into_owned().into_bytes();
             rules.add_secret_value_with(&bytes, SecretBuf::new);
             cleanse(&mut bytes);
-        } else if k.starts_with("DANA_DB_") {
-            add_db_secret_to_rules(rules, &v);
-        } else if k == "DANA_ROOT" && !v.trim().is_empty() {
+        } else if key.starts_with("DANA_DB_") {
+            let spec = v.to_string_lossy();
+            add_db_secret_to_rules(rules, &spec);
+        } else if key == "DANA_ROOT" && !v.is_empty() {
+            add_host_path_to_rules(rules, std::path::Path::new(&v));
+        } else if key == "DANA_POLICY" && !v.is_empty() {
+            for p in std::env::split_paths(&v) {
+                if !p.as_os_str().is_empty() {
+                    add_host_path_to_rules(rules, &p);
+                }
+            }
+        } else if key == "DANA_LOCK" && !v.is_empty() {
             add_host_path_to_rules(rules, std::path::Path::new(&v));
         }
     }
@@ -190,6 +201,13 @@ pub(crate) fn build_operator_secret_rules(cfg: &RunConfig) -> FirewallRules<Secr
 pub(crate) fn redact_operator_error_with(msg: &str, rules: &FirewallRules<SecretBuf>) -> String {
     let text = rules.scrub_error(msg);
     sanitize_display(&redact_uri_credentials(&text))
+}
+
+pub(crate) fn redact_operator_diagnostic_with(
+    msg: &str,
+    rules: &FirewallRules<SecretBuf>,
+) -> String {
+    rules.scrub_text(msg, true)
 }
 
 enum RunFailure {

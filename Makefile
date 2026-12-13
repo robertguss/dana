@@ -15,11 +15,24 @@ check-env:
 	@if [ "$${DANA_REQUIRE_BISON:-0}" != "1" ] && [ ! -x build/grammar/parse ]; then \
 		echo "WARNING: build/grammar/parse missing and DANA_REQUIRE_BISON!=1 (Bison parity test will skip)"; \
 	fi
-	@if [ "$${DANA_REQUIRE_POSTGRES:-0}" != "1" ] && ! command -v initdb >/dev/null 2>&1 && ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then \
-		echo "WARNING: initdb missing and DANA_REQUIRE_POSTGRES!=1 (PostgreSQL tests will skip silently)"; \
+	@if [ "$${DANA_REQUIRE_POSTGRES:-0}" != "1" ]; then \
+		pg_found=0; \
+		if command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1 && command -v postgres >/dev/null 2>&1; then \
+			pg_found=1; \
+		else \
+			for d in /usr/lib/postgresql/*/bin /opt/homebrew/opt/postgresql*/bin /usr/local/opt/postgresql*/bin; do \
+				if [ -x "$$d/initdb" ] && [ -x "$$d/pg_ctl" ] && [ -x "$$d/postgres" ]; then \
+					pg_found=1; \
+					break; \
+				fi; \
+			done; \
+		fi; \
+		if [ "$$pg_found" != "1" ]; then \
+			echo "WARNING: PostgreSQL server binaries (initdb/pg_ctl/postgres) missing and DANA_REQUIRE_POSTGRES!=1 (PostgreSQL tests will skip silently)"; \
+		fi; \
 	fi
-	@if [ "$${DANA_REQUIRE_PARQUET_INTEROP:-0}" != "1" ] && { ! command -v duckdb >/dev/null 2>&1 || ! python3 -c "import pyarrow" >/dev/null 2>&1; }; then \
-		echo "WARNING: duckdb or pyarrow missing and DANA_REQUIRE_PARQUET_INTEROP!=1 (external Parquet interop tests will skip silently)"; \
+	@if [ "$${DANA_REQUIRE_PARQUET_INTEROP:-0}" != "1" ] && { ! command -v duckdb >/dev/null 2>&1 || ! python3 -c "import pyarrow.parquet" >/dev/null 2>&1; }; then \
+		echo "WARNING: duckdb or pyarrow.parquet missing and DANA_REQUIRE_PARQUET_INTEROP!=1 (external Parquet interop tests will skip silently)"; \
 	fi
 lean-bin:
 	cd formal && lake build DanaCore danacore
@@ -82,7 +95,7 @@ check-phase4: lean-bin check-env
 	cargo test --locked -p dana-exec --test schema_tools
 	cargo test --locked -p dana-exec --test preview_leaks
 
-check-phase5: lean-bin
+check-phase5: lean-bin check-env
 	python3 -B tests/audit_sources.py
 	cargo fmt --all -- --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings

@@ -43,6 +43,12 @@ pub(crate) fn grant_identity(g: &Grant) -> Grant {
         Grant::AllowSecret(_) => g.clone(),
     }
 }
+fn source_target(s: &Source) -> Target {
+    match &s.ty.0 {
+        Adapter::Db(db, table) => Target::Db(db.clone(), table.clone()),
+        Adapter::File(path, _) => Target::File(path.clone()),
+    }
+}
 pub(crate) fn check_header(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
     require(
         ["ferpa", "financial", "health", "pii", "secret"]
@@ -50,7 +56,11 @@ pub(crate) fn check_header(p: &Program, ctx: Option<&Context>) -> Parsed<()> {
             .all(|t| p.tags.iter().any(|n| n == t))
             && p.tags.iter().all(|n| identifier(n) && n != "untrusted"),
     )?;
-    require(unique(p.sources.iter().map(|s| &s.name)) && unique(p.sinks.iter().map(|s| &s.name)))?;
+    require(
+        unique(p.sources.iter().map(|s| &s.name))
+            && unique(p.sources.iter().map(source_target))
+            && unique(p.sinks.iter().map(|s| &s.name)),
+    )?;
     if let Some(c) = ctx {
         require(
             c.minimum >= 5

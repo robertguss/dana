@@ -331,3 +331,126 @@ file \"stage.parquet\" {
     }
     Ok(())
 }
+
+#[test]
+fn persisted_file_and_secondary_key_soundness_rejects_laundering() -> Result<(), String> {
+    let pol = parse_policy(
+        b"
+allow read file \"in.csv\" [secret]
+allow write file \"stage.parquet\" [secret]
+allow read file \"stage.csv\" [secret]
+allow write file \"pub.csv\" []
+allow read db Store \"src\" []
+allow write db Store \"dst_trusted\" []
+allow write db Store \"dst_untrusted\" []
+",
+    )
+    .map_err(|e| e.to_string())?;
+    let lock = parse_lock(
+        b"
+database Store sqlite
+table \"dst_trusted\" {
+  row []
+  order []
+  id: bigint []
+  note: text [untrusted]
+  key(.id)
+  key(.note)
+}
+table \"dst_untrusted\" {
+  row [untrusted]
+  order [untrusted]
+  id: bigint []
+  note: text [untrusted]
+  key(.id)
+  key(.note)
+}
+table \"src\" {
+  row []
+  order []
+  id: bigint []
+  note: text [untrusted]
+  key(.id)
+}
+file \"in.csv\" {
+  row [secret]
+  order [secret]
+  id: bigint []
+  sec: bigint [secret]
+}
+file \"pub.csv\" {
+  row []
+  order []
+  id: bigint []
+}
+file \"stage.csv\" {
+  row []
+  order []
+  id: bigint []
+  hidden: text [secret, untrusted]
+}
+file \"stage.parquet\" {
+  row []
+  order []
+  id: bigint []
+  sec: bigint [secret]
+}
+",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let launder_file = br#"
+schema In { id: Int sec: Int [secret] }
+source s = file("in.csv") as In
+pipeline f = s.ok |> where(.sec == 1)
+sink out = file("stage.parquet", private: true, allows: [secret]) from f
+"#;
+    let Err(err1) = dana_core::frontend::check_source(launder_file, &pol, Some(&lock)) else {
+        return Err("file sink must not inflate row floor from column tags".into());
+    };
+    assert_eq!(err1.code, "E0203");
+
+    let ignore_extra = br#"
+schema IdOnly { id: Int }
+source s = file("stage.csv", extra_columns: ignore) as IdOnly
+sink out = file("pub.csv") from s.ok
+"#;
+    let Err(err2) = dana_core::frontend::check_source(ignore_extra, &pol, Some(&lock)) else {
+        return Err(
+            "extra_columns: ignore must preserve unprojected file secret/trust floors".into(),
+        );
+    };
+    assert!(matches!(err2.code, "E0201" | "E0202" | "E0203"));
+
+    let ignore_check = br#"
+schema IdOnly { id: Int }
+source s = file("stage.csv", extra_columns: ignore) as IdOnly
+sink out = stdout from s.ok
+"#;
+    let unit = dana_core::frontend::check_source(ignore_check, &pol, Some(&lock))
+        .map_err(|d| d.render(None))?;
+    let src_ty = &unit.program.sources[0].ty.1;
+    assert!(src_ty.membership.tags.iter().any(|t| t == "secret"));
+    assert_eq!(src_ty.membership.trust, Trust::Untrusted);
+    assert!(src_ty.order.tags.iter().any(|t| t == "secret"));
+    assert_eq!(src_ty.order.trust, Trust::Untrusted);
+
+    let sec_key_trusted = br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+sink out = db_upsert(Store, "dst_trusted", key: .id, allows: []) from s
+"#;
+    let Err(err3) = dana_core::frontend::check_source(sec_key_trusted, &pol, Some(&lock)) else {
+        return Err("secondary untrusted unique key must reject trusted DB row/order floor".into());
+    };
+    assert_eq!(err3.code, "E0203");
+
+    let sec_key_untrusted = br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+sink out = db_upsert(Store, "dst_untrusted", key: .id, allows: []) from s
+"#;
+    dana_core::frontend::check_source(sec_key_untrusted, &pol, Some(&lock))
+        .map_err(|d| d.render(None))?;
+    Ok(())
+}

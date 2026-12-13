@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{assert_three_way_err, assert_three_way_ok};
+use crate::{FailureStage, assert_three_way_err, assert_three_way_ok};
 use dana_core::frontend::check_source;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
@@ -250,11 +250,11 @@ pub(crate) fn test_examples_three_way(lean_bin: &Path) -> Result<(), Box<dyn Err
 pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<dyn Error>> {
     let mut r_invalid = base_request();
     r_invalid.live.inputs.clear();
-    assert_three_way_err(lean_bin, &r_invalid, Code::Invalid)?;
+    assert_three_way_err(lean_bin, &r_invalid, FailureStage::Check, Code::Invalid)?;
 
     let mut r_denied = base_request();
     r_denied.context.grants.clear();
-    assert_three_way_err(lean_bin, &r_denied, Code::Denied)?;
+    assert_three_way_err(lean_bin, &r_denied, FailureStage::Check, Code::Denied)?;
 
     let mut r_shape = base_request();
     r_shape.program.sources[0].ty.2 = None;
@@ -267,14 +267,14 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
         0,
         vec![Record::Invalid(String::new(), "shape".into())],
     )];
-    assert_three_way_err(lean_bin, &r_shape, Code::Shape)?;
+    assert_three_way_err(lean_bin, &r_shape, FailureStage::Admission, Code::Shape)?;
 
     let mut r_decode = r_shape.clone();
     r_decode.live.inputs = vec![Input::RowsInput(
         0,
         vec![Record::Invalid("x".into(), "decode".into())],
     )];
-    assert_three_way_err(lean_bin, &r_decode, Code::Decode)?;
+    assert_three_way_err(lean_bin, &r_decode, FailureStage::Admission, Code::Decode)?;
 
     let mut r_constraint = r_shape.clone();
     let ty = ScalarTy::required(Base::Int);
@@ -299,7 +299,12 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
         0,
         vec![Record::Row(vec![Value(ty, Payload::Int(-1))])],
     )];
-    assert_three_way_err(lean_bin, &r_constraint, Code::Constraint)?;
+    assert_three_way_err(
+        lean_bin,
+        &r_constraint,
+        FailureStage::Admission,
+        Code::Constraint,
+    )?;
 
     let mut r_dup = base_request();
     r_dup.program.sources[0].keys = vec![vec!["x".into()]];
@@ -320,7 +325,7 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
             Record::Row(vec![Value(ty, Payload::Int(7))]),
         ],
     )];
-    assert_three_way_err(lean_bin, &r_dup, Code::Duplicate)?;
+    assert_three_way_err(lean_bin, &r_dup, FailureStage::Admission, Code::Duplicate)?;
 
     let mut r_arith = base_request();
     let mut div_zero = dana_core::frontend::types::make_expr(
@@ -345,7 +350,7 @@ pub(crate) fn test_all_error_codes_three_way(lean_bin: &Path) -> Result<(), Box<
     let limit_op = Op::Limit(1, 1);
     let limit_t = plan::infer(&r_arith.program, 2, &limit_op).map_err(|c| format!("{c:?}"))?;
     r_arith.program.plans.push(Plan(limit_t, limit_op));
-    assert_three_way_err(lean_bin, &r_arith, Code::Arithmetic)?;
+    assert_three_way_err(lean_bin, &r_arith, FailureStage::Vm, Code::Arithmetic)?;
 
     test_remaining_error_codes_and_dec_min_three_way(lean_bin)
 }
@@ -394,6 +399,7 @@ sink o = stdout from p
     assert_three_way_err(
         lean_bin,
         &u_val.to_request(val_env, u_val.context.export_enabled),
+        FailureStage::Vm,
         Code::Validation,
     )?;
 
@@ -429,6 +435,7 @@ sink o = stdout from p
     assert_three_way_err(
         lean_bin,
         &u_dec.to_request(dec_env, u_dec.context.export_enabled),
+        FailureStage::Vm,
         Code::Arithmetic,
     )?;
 
@@ -489,6 +496,7 @@ test "failing_assertion" {
             },
             u_ass.context.export_enabled,
         ),
+        FailureStage::Vm,
         Code::Assertion,
     )?;
     Ok(())
@@ -761,6 +769,7 @@ sink g_out = stdout from grp_masked
     assert_three_way_err(
         lean_bin,
         &unit.to_request(pivot_err_env, unit.context.export_enabled),
+        FailureStage::Vm,
         Code::Pivot,
     )?;
     Ok(())

@@ -7,16 +7,16 @@ mod worker;
 
 pub use worker::mcp_worker_cli;
 
-use crate::db::is_postgres_uri;
 use crate::formats::fs_safe::{FileIdentity, HostFs, host_file_identity};
-use crate::mcp::firewall::{FirewallContext, extract_pg_uri_file_paths};
+use crate::mcp::firewall::FirewallContext;
 use crate::runtime::args::effective_metadata_paths;
 use crate::runtime::loader::{has_multiple_hardlinks, is_forbidden_host_id, load_mcp_workspace};
 use crate::runtime::read_host_policy_and_lock;
+use dana_core::firewall::FirewallRules;
 use dana_core::frontend::SourceBundle;
+use dana_core::host::is_valid_rel_path;
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
-use dana_core::host::{is_valid_rel_path, sanitize_display};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
@@ -158,20 +158,21 @@ fn parse_mcp_config(
     rest: &[String],
     mut worker: Option<worker::CompileWorker>,
 ) -> Result<McpConfig, String> {
-    for (k, _) in env::vars() {
-        if k.starts_with("DANA_SECRET_") {
+    for (k, _) in env::vars_os() {
+        let key = k.to_string_lossy();
+        if key.starts_with("DANA_SECRET_") {
             return Err(
                 "DANA_SECRET_* environment variables are forbidden on 'dana mcp' (zero live secret access)"
                     .into(),
             );
         }
-        if k.starts_with("DANA_DB_") {
+        if key.starts_with("DANA_DB_") {
             return Err(
                 "DANA_DB_* environment variables are forbidden on 'dana mcp' (zero live data access)"
                     .into(),
             );
         }
-        if k == "DANA_ROOT" {
+        if key == "DANA_ROOT" {
             return Err(
                 "DANA_ROOT environment variable is forbidden on 'dana mcp' (zero live data access)"
                     .into(),
@@ -244,7 +245,7 @@ fn parse_mcp_config(
             arg => {
                 return Err(format!(
                     "unknown argument '{}' for dana mcp",
-                    sanitize_display(arg)
+                    FirewallRules::<Vec<u8>>::default().scrub_error(arg)
                 ));
             }
         }
@@ -286,26 +287,7 @@ fn collect_host_file_paths(policy_paths: &[PathBuf], lock_path: Option<&PathBuf>
     if let Some(l) = lock_path {
         paths.push(l.clone());
     }
-    for (k, v) in env::vars() {
-        if k.starts_with("DANA_DB_") {
-            push_db_host_paths(&v, &mut paths);
-        }
-    }
     paths
-}
-
-fn push_db_host_paths(spec: &str, out: &mut Vec<PathBuf>) {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if is_postgres_uri(trimmed) {
-        let (pw_files, cert_files) = extract_pg_uri_file_paths(trimmed);
-        out.extend(pw_files);
-        out.extend(cert_files);
-    } else {
-        out.push(PathBuf::from(trimmed));
-    }
 }
 
 fn path_resides_inside(candidate: &Path, dir_canon: &Path) -> bool {

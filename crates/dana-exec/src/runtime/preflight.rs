@@ -159,21 +159,65 @@ pub(super) fn prepare_resources(
     };
 
     let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    let mut source_sqlite_targets: BTreeSet<(FileIdentity, String)> = BTreeSet::new();
+    let mut source_pg_targets: BTreeSet<(String, u16, String, Option<String>, String)> =
+        BTreeSet::new();
     for index in sources {
         let src = &program.sources[index];
-        if let Adapter::File(rel, _) = &src.ty.0 {
-            let host = fs_host
-                .as_ref()
-                .ok_or_else(|| "missing --root directory for file source".to_owned())?;
-            let (path, id) = host.resolve_existing_no_symlinks(rel)?;
-            if db_file_ids.contains(&id) {
-                return Err(format!(
-                    "source file '{rel}' overlaps a host SQLite database"
-                ));
+        match &src.ty.0 {
+            Adapter::File(rel, _) => {
+                let host = fs_host
+                    .as_ref()
+                    .ok_or_else(|| "missing --root directory for file source".to_owned())?;
+                let (path, id) = host.resolve_existing_no_symlinks(rel)?;
+                if db_file_ids.contains(&id) {
+                    return Err(format!(
+                        "source file '{rel}' overlaps a host SQLite database"
+                    ));
+                }
+                if !source_file_ids.insert(id) {
+                    return Err(format!("multiple file sources alias the same file '{rel}'"));
+                }
+                read_ids.insert(id);
+                read_paths.insert(path);
             }
-            read_ids.insert(id);
-            read_paths.insert(path);
-            source_file_ids.insert(id);
+            Adapter::Db(conn, table) => {
+                if let Some((binding, maybe_id)) = db_resolved.get(conn) {
+                    match (binding, maybe_id) {
+                        (DbBinding::SqlitePath(_), Some(id)) => {
+                            if !source_sqlite_targets.insert((*id, table.clone())) {
+                                return Err(format!(
+                                    "multiple database sources alias the same SQLite table '{conn}.{table}'"
+                                ));
+                            }
+                        }
+                        (DbBinding::PostgresUri(uri), _) => {
+                            let (norm_schema, norm_name) = match split_pg_table_ref(table) {
+                                (Some(s), t) => (Some(s.to_owned()), t.to_owned()),
+                                (None, t) => (
+                                    uri.search_path
+                                        .clone()
+                                        .or_else(|| Some("public".to_owned())),
+                                    t.to_owned(),
+                                ),
+                            };
+                            let target = (
+                                uri.host.to_ascii_lowercase(),
+                                uri.port,
+                                uri.database.clone(),
+                                norm_schema,
+                                norm_name,
+                            );
+                            if !source_pg_targets.insert(target) {
+                                return Err(format!(
+                                    "multiple database sources alias the same PostgreSQL table '{table}'"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 

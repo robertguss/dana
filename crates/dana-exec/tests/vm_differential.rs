@@ -34,6 +34,15 @@ fn ensure_lean_bin() -> Result<PathBuf, Box<dyn Error>> {
     Err("missing formal/.lake/build/bin/danacore; run `make lean-bin` first".into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureStage {
+    Check,
+    Admission,
+    Vm,
+}
+
+type FixtureResult = Result<(Vec<Bag>, Vec<Intent>, Vec<bool>), (FailureStage, Code)>;
+
 fn live_fixture_result(
     Request {
         program,
@@ -42,13 +51,13 @@ fn live_fixture_result(
         tests,
     }: &Request,
     batch_size: usize,
-) -> Parsed<(Vec<Bag>, Vec<Intent>, Vec<bool>)> {
+) -> FixtureResult {
     use vm::fixtures::{
         FixtureBindings, collect_fixture_outputs, fixture_intent, observation_sink, run_fixture,
     };
-    check::check(program, Some(context))?;
+    check::check(program, Some(context)).map_err(|c| (FailureStage::Check, c))?;
     if env.inputs.len() != program.sources.len() || tests.len() != program.tests.len() {
-        return Err(Code::Invalid);
+        return Err((FailureStage::Check, Code::Invalid));
     }
 
     let inputs = program
@@ -58,11 +67,13 @@ fn live_fixture_result(
         .enumerate()
         .map(|(i, (source, Input::RowsInput(index, rows)))| {
             if i != *index {
-                return Err(Code::Invalid);
+                return Err((FailureStage::Check, Code::Invalid));
             }
-            oracle::admission::admit(source, rows.iter().cloned()).map(Some)
+            oracle::admission::admit(source, rows.iter().cloned())
+                .map(Some)
+                .map_err(|c| (FailureStage::Admission, c))
         })
-        .collect::<Parsed<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut observed = program.clone();
     observed
@@ -74,7 +85,8 @@ fn live_fixture_result(
         FixtureBindings::Replay(env),
         batch_size,
         false,
-    )?;
+    )
+    .map_err(|c| (FailureStage::Vm, c))?;
     let bags = outputs
         .split_off(program.sinks.len())
         .into_iter()
@@ -86,9 +98,10 @@ fn live_fixture_result(
         .zip(&outputs)
         .enumerate()
         .map(|(i, (s, rows))| fixture_intent(i, s, rows))
-        .collect::<Parsed<Vec<_>>>()?;
+        .collect::<Parsed<Vec<_>>>()
+        .map_err(|c| (FailureStage::Vm, c))?;
     for (test, env) in program.tests.iter().zip(tests) {
-        run_fixture(program, test, Some(env), batch_size)?;
+        run_fixture(program, test, Some(env), batch_size).map_err(|c| (FailureStage::Vm, c))?;
     }
     Ok((bags, intents, vec![true; tests.len()]))
 }
@@ -96,7 +109,7 @@ fn live_fixture_result(
 pub(crate) fn assert_three_way_outcome(
     lean_bin: &Path,
     req: &Request,
-) -> Result<Option<Code>, Box<dyn Error>> {
+) -> Result<Option<(FailureStage, Code)>, Box<dyn Error>> {
     let id = CASE_ID.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir().join(format!("dana-vm-diff-{}-{id}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
@@ -112,14 +125,24 @@ pub(crate) fn assert_three_way_outcome(
 
     let o_res = oracle::eval(req.clone());
     let o_wire = String::from_utf8(encode(&o_res))?;
-
+    let expected_exit = if matches!(o_res, dana_core::ir::Result::Error(..)) {
+        1
+    } else {
+        0
+    };
+    assert_eq!(
+        lean_out.status.code(),
+        Some(expected_exit),
+        "Lean exit status mismatch on request:\n{}",
+        req.render()
+    );
     assert_eq!(
         lean_stdout,
         o_wire,
         "Lean != Oracle on request:\n{}",
         req.render()
     );
-    let mut final_code = None;
+    let mut final_err = None;
     for batch_size in [2048, 3] {
         let outcome = live_fixture_result(req, batch_size);
         match (&o_res, outcome) {
@@ -129,9 +152,9 @@ pub(crate) fn assert_three_way_outcome(
                     o_wire.as_bytes()
                 );
             }
-            (dana_core::ir::Result::Error(expected, _), Err(actual)) => {
+            (dana_core::ir::Result::Error(expected, _), Err((stage, actual))) => {
                 assert_eq!(*expected, actual);
-                final_code = Some(*expected);
+                final_err = Some((stage, *expected));
             }
             _ => {
                 return Err(format!(
@@ -142,14 +165,14 @@ pub(crate) fn assert_three_way_outcome(
             }
         }
     }
-    Ok(final_code)
+    Ok(final_err)
 }
 
 pub(crate) fn assert_three_way_ok(lean_bin: &Path, req: &Request) -> Result<(), Box<dyn Error>> {
     match assert_three_way_outcome(lean_bin, req)? {
         None => Ok(()),
-        Some(code) => Err(format!(
-            "expected Ok from Lean/Oracle/VM, got {code:?} for {}",
+        Some((stage, code)) => Err(format!(
+            "expected Ok from Lean/Oracle/VM, got {stage:?}({code:?}) for {}",
             req.render()
         )
         .into()),
@@ -159,12 +182,13 @@ pub(crate) fn assert_three_way_ok(lean_bin: &Path, req: &Request) -> Result<(), 
 pub(crate) fn assert_three_way_err(
     lean_bin: &Path,
     req: &Request,
+    expected_stage: FailureStage,
     expected: Code,
 ) -> Result<(), Box<dyn Error>> {
     match assert_three_way_outcome(lean_bin, req)? {
-        Some(actual) if actual == expected => Ok(()),
+        Some((stage, actual)) if stage == expected_stage && actual == expected => Ok(()),
         other => Err(format!(
-            "expected Error({expected:?}) from Lean/Oracle/VM, got {other:?} for {}",
+            "expected {expected_stage:?}({expected:?}) from Lean/Oracle/VM, got {other:?} for {}",
             req.render()
         )
         .into()),
@@ -464,7 +488,7 @@ fn three_way_randomized_scalar_and_relational_plans() -> Result<(), Box<dyn Erro
 
         match assert_three_way_outcome(&lean, &req)? {
             None => ok_trials += 1,
-            Some(Code::Arithmetic) => arith_trials += 1,
+            Some((FailureStage::Vm, Code::Arithmetic)) => arith_trials += 1,
             Some(other) => {
                 return Err(format!("trial {trial} returned unexpected error {other:?}").into());
             }

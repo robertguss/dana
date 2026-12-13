@@ -152,15 +152,6 @@ impl FirewallContext {
         for p in secret_files.values() {
             ctx.add_secret_file(p);
         }
-        for (k, v) in std::env::vars() {
-            if k.starts_with("DANA_SECRET_") {
-                let mut bytes = v.into_bytes();
-                ctx.add_secret_value(&bytes);
-                cleanse(&mut bytes);
-            } else if k.starts_with("DANA_DB_") {
-                ctx.add_db_binding(&v);
-            }
-        }
         ctx
     }
 }

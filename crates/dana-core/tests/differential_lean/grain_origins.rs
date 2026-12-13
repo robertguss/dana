@@ -271,3 +271,55 @@ fn p0_table_origins_block_double_counting_and_preserve_valid_pipelines_parity() 
     assert_eq!(bags[s_jm].1[0][0].1, Payload::Int(2));
     parity(&r, res)
 }
+
+#[test]
+fn p0_duplicate_source_targets_rejected_in_lean_rust_and_frontend() -> TestResult {
+    let it = ScalarTy::required(Base::Int);
+    let (s0, t0) = db_source(
+        "a",
+        "shared",
+        0,
+        vec![("id", it, bottom())],
+        vec![vec!["id".into()]],
+    );
+    let (s1, t1) = db_source(
+        "b",
+        "shared",
+        1,
+        vec![("id", it, bottom())],
+        vec![vec!["id".into()]],
+    );
+    let mut r = base_request()?;
+    r.program.sources = vec![s0, s1];
+    r.program.plans = vec![
+        Plan(t0, Op::Read(0, Arm::Ok)),
+        Plan(t1, Op::Read(1, Arm::Ok)),
+    ];
+    r.context.grants = vec![Grant::AllowRead(
+        Target::Db("db".into(), "shared".into()),
+        vec![],
+    )];
+    r.live.inputs = vec![Input::RowsInput(0, vec![]), Input::RowsInput(1, vec![])];
+    parity(&r, Result::Error(Code::Invalid, bottom()))?;
+
+    let pol = dana_core::host::policy::parse_policy(b"allow read file \"same.csv\" []\n")
+        .map_err(|e| e.to_string())?;
+    let lock = dana_core::host::lock::parse_lock(
+        b"file \"same.csv\" {\n  row []\n  order []\n  id: bigint []\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let dup_src = br#"
+schema R { id: Int }
+source a = file("same.csv") as R
+source b = file("same.csv") as R
+pipeline ca = a.ok |> summarize(n: count())
+pipeline cb = b.ok |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink o = stdout from u
+"#;
+    let Err(err) = dana_core::frontend::check_source(dup_src, &pol, Some(&lock)) else {
+        return Err("duplicate logical source targets must be rejected".into());
+    };
+    assert_eq!(err.code, "E0203");
+    Ok(())
+}

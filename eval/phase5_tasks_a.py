@@ -277,8 +277,8 @@ TASKS_A: Tuple[EvalTask, ...] = (
         lock=(
             "database Campus postgres\n"
             'table "roster" {\n'
-            "  row [ferpa, pii]\n"
-            "  order [ferpa, pii]\n"
+            "  row [ferpa, pii, untrusted]\n"
+            "  order [ferpa, pii, untrusted]\n"
             "  person_id: bigint [pii, person_id]\n"
             "  email: text [pii, untrusted]\n"
             "  key(.person_id)\n"

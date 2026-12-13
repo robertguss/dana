@@ -114,10 +114,19 @@ def stdout_difference(actual, expected):
 
 def classify_execution_failure(returncode, stderr_bytes):
     text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    first = " ".join(text.splitlines()[0].split())[:160] if text else f"exit={returncode}"
+    raw_first = " ".join(text.splitlines()[0].split()) if text else f"exit={returncode}"
+    first = re.sub(r"/(?:tmp|var|private|home|Users|mnt)/\S+", "<path>", raw_first)[:160]
     low = first.lower()
-    if "duplicate key" in low:
+    if returncode == 0 and text:
+        kind = "unexpected_stderr"
+    elif "code=duplicate" in low or "execution error: duplicate" in low or "duplicate key" in low:
         kind = "duplicate_key"
+    elif "code=decode" in low or "execution error: decode" in low:
+        kind = "decode_error"
+    elif "code=constraint" in low or "execution error: constraint" in low:
+        kind = "constraint_error"
+    elif "code=arithmetic" in low or "execution error: arithmetic" in low:
+        kind = "arithmetic_error"
     elif "export denied" in low or "--allow-export" in low:
         kind = "export_denied"
     elif "decode" in low or "parquet" in low:

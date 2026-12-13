@@ -3,9 +3,9 @@
 use crate::db::redact_uri_credentials;
 use crate::ffi::SecretBuf;
 use crate::formats::parquet::ParquetCompression;
+use dana_core::firewall::FirewallRules;
 use dana_core::host::lock::{SchemaLock, parse_lock};
 use dana_core::host::policy::{Policy, intersect_policies, parse_policy};
-use dana_core::host::sanitize_display;
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
@@ -102,10 +102,16 @@ fn parse_kv_pair(arg: &str, flag: &str) -> Result<(String, PathBuf), String> {
     Ok((k.to_owned(), PathBuf::from(v)))
 }
 
+fn scrub_cli_token(arg: &str) -> String {
+    FirewallRules::<Vec<u8>>::default().scrub_error(arg)
+}
+
 fn collect_prefixed<T>(prefix: &str, value: impl Fn(String) -> T) -> BTreeMap<String, T> {
-    env::vars()
+    env::vars_os()
         .filter_map(|(key, raw)| {
+            let key = key.into_string().ok()?;
             let name = key.strip_prefix(prefix).filter(|name| !name.is_empty())?;
+            let raw = raw.into_string().ok()?;
             Some((name.to_owned(), value(raw)))
         })
         .collect()
@@ -235,7 +241,10 @@ fn parse_exec_args(
                     .ok_or_else(|| "missing NAME=PATH_OR_URI after --db".to_owned())?;
                 let (name, spec) = parse_kv_str(val, "--db")?;
                 if db_bindings.insert(name.clone(), spec).is_some() {
-                    return Err(format!("duplicate --db binding for '{name}'"));
+                    return Err(format!(
+                        "duplicate --db binding for '{}'",
+                        scrub_cli_token(&name)
+                    ));
                 }
             }
             "--secret-file" => {
@@ -245,7 +254,10 @@ fn parse_exec_args(
                     .ok_or_else(|| "missing KEY=PATH after --secret-file".to_owned())?;
                 let (key, path) = parse_kv_pair(val, "--secret-file")?;
                 if secret_files.insert(key.clone(), path).is_some() {
-                    return Err(format!("duplicate --secret-file binding for '{key}'"));
+                    return Err(format!(
+                        "duplicate --secret-file binding for '{}'",
+                        scrub_cli_token(&key)
+                    ));
                 }
             }
             "--param" => {
@@ -255,7 +267,10 @@ fn parse_exec_args(
                     .ok_or_else(|| "missing NAME=VALUE after --param".to_owned())?;
                 let (name, value) = parse_param_kv(val)?;
                 if params.insert(name.clone(), value).is_some() {
-                    return Err(format!("duplicate --param binding for '{name}'"));
+                    return Err(format!(
+                        "duplicate --param binding for '{}'",
+                        scrub_cli_token(&name)
+                    ));
                 }
             }
             "--allow-export" if allow_write_flags => {
@@ -274,14 +289,14 @@ fn parse_exec_args(
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for dana {cmd}",
-                    sanitize_display(arg)
+                    scrub_cli_token(arg)
                 ));
             }
             arg => {
                 if file.is_some() {
                     return Err(format!(
                         "unexpected extra argument '{}'",
-                        sanitize_display(arg)
+                        scrub_cli_token(arg)
                     ));
                 }
                 file = Some(PathBuf::from(arg));
@@ -368,10 +383,8 @@ pub(crate) fn read_host_policy_and_lock(
     let policy = if !all_policy_paths.is_empty() {
         let mut parsed_policies = Vec::with_capacity(all_policy_paths.len());
         for p in all_policy_paths {
-            let bytes =
-                fs::read(p).map_err(|e| format!("failed to read policy {}: {e}", p.display()))?;
-            let pol = parse_policy(&bytes)
-                .map_err(|e| format!("policy error in {}: {e}", p.display()))?;
+            let bytes = fs::read(p).map_err(|e| format!("failed to read policy file: {e}"))?;
+            let pol = parse_policy(&bytes).map_err(|e| format!("policy error: {e}"))?;
             parsed_policies.push(pol);
             snapshot(HostConfigKind::Policy, &bytes)?;
         }
@@ -381,10 +394,8 @@ pub(crate) fn read_host_policy_and_lock(
     };
 
     let lock = if let Some(lp) = lock_path {
-        let bytes =
-            fs::read(lp).map_err(|e| format!("failed to read lock {}: {e}", lp.display()))?;
-        let lock =
-            parse_lock(&bytes).map_err(|e| format!("lock error in {}: {e}", lp.display()))?;
+        let bytes = fs::read(lp).map_err(|e| format!("failed to read lock file: {e}"))?;
+        let lock = parse_lock(&bytes).map_err(|e| format!("lock error: {e}"))?;
         snapshot(HostConfigKind::Lock, &bytes)?;
         Some(lock)
     } else {
@@ -464,14 +475,14 @@ pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, Strin
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for dana {cmd}",
-                    sanitize_display(arg)
+                    scrub_cli_token(arg)
                 ));
             }
             arg => {
                 if file.is_some() {
                     return Err(format!(
                         "unexpected extra argument '{}'",
-                        sanitize_display(arg)
+                        scrub_cli_token(arg)
                     ));
                 }
                 file = Some(PathBuf::from(arg));

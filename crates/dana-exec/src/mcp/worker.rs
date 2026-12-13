@@ -22,6 +22,7 @@ const MAX_WORKER_PARAMS: usize = 256;
 const MAX_WORKER_OPTIONS: usize = 16;
 const MAX_WORKER_ALIASES: usize = MAX_IMPORT_FILES * 4;
 const VIRTUAL_MEMORY_KIB: usize = 512 * 1024;
+const PS_BIN: &str = "/bin/ps";
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 const POLICY: u8 = 0;
 const LOCK: u8 = 1;
@@ -193,17 +194,23 @@ fn spawn_worker_process(exe: &Path, tool_arg: &str) -> io::Result<Child> {
         .spawn()
 }
 
-fn child_rss_kib(pid: u32) -> Option<u64> {
-    let out = Command::new("ps")
+fn child_rss_kib_with(ps_bin: &Path, pid: u32) -> Result<Option<u64>, WorkerError> {
+    let out = Command::new(ps_bin)
         .args(["-o", "rss=", "-p", &pid.to_string()])
+        .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+        .map_err(|_| WorkerError::Io)?;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
-    std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+    let text = std::str::from_utf8(&out.stdout).map_err(|_| WorkerError::Io)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed.parse().map(Some).map_err(|_| WorkerError::Io)
 }
 
 fn default_rss_limit_kib() -> Option<u64> {
@@ -231,6 +238,22 @@ fn supervise_with(
     rss_limit_kib: Option<u64>,
     write_input: impl FnOnce(std::process::ChildStdin) -> io::Result<()> + Send,
 ) -> Result<Vec<u8>, WorkerError> {
+    supervise_with_ps(
+        child,
+        timeout,
+        rss_limit_kib,
+        Path::new(PS_BIN),
+        write_input,
+    )
+}
+
+fn supervise_with_ps(
+    child: &mut Child,
+    timeout: Duration,
+    rss_limit_kib: Option<u64>,
+    ps_bin: &Path,
+    write_input: impl FnOnce(std::process::ChildStdin) -> io::Result<()> + Send,
+) -> Result<Vec<u8>, WorkerError> {
     let deadline = Instant::now() + timeout;
     thread::scope(|scope| {
         let result = (|| {
@@ -249,6 +272,7 @@ fn supervise_with(
                 })
                 .map_err(|_| WorkerError::Io)?;
             let mut ticks: u32 = 0;
+            let mut rss_misses: u8 = 0;
             loop {
                 match child.try_wait().map_err(|_| WorkerError::Io)? {
                     Some(status) if status.success() => break,
@@ -257,9 +281,25 @@ fn supervise_with(
                     None => {
                         if let Some(limit) = rss_limit_kib
                             && ticks.is_multiple_of(5)
-                            && child_rss_kib(child.id()).is_some_and(|rss| rss > limit)
                         {
-                            return Err(WorkerError::MemoryLimit);
+                            match child_rss_kib_with(ps_bin, child.id())? {
+                                Some(rss) => {
+                                    rss_misses = 0;
+                                    if rss > limit {
+                                        return Err(WorkerError::MemoryLimit);
+                                    }
+                                }
+                                None => match child.try_wait().map_err(|_| WorkerError::Io)? {
+                                    Some(status) if status.success() => break,
+                                    Some(_) => return Err(WorkerError::Failed),
+                                    None => {
+                                        rss_misses = rss_misses.saturating_add(1);
+                                        if rss_misses >= 2 {
+                                            return Err(WorkerError::Io);
+                                        }
+                                    }
+                                },
+                            }
                         }
                         ticks = ticks.wrapping_add(1);
                         thread::sleep(Duration::from_millis(5));
@@ -467,6 +507,45 @@ mod tests {
             Err(WorkerError::MemoryLimit)
         ));
         assert!(mem_over.try_wait()?.is_some());
+
+        let mut missing_ps = child("exec /bin/sleep 30")?;
+        assert!(matches!(
+            supervise_with_ps(
+                &mut missing_ps,
+                TIME_LIMIT,
+                Some(1024 * 1024),
+                Path::new("/nonexistent-dana-ps-bin"),
+                |_| Ok(()),
+            ),
+            Err(WorkerError::Io)
+        ));
+        assert!(missing_ps.try_wait()?.is_some());
+
+        let mut failing_ps = child("exec /bin/sleep 30")?;
+        assert!(matches!(
+            supervise_with_ps(
+                &mut failing_ps,
+                TIME_LIMIT,
+                Some(1024 * 1024),
+                Path::new("/bin/false"),
+                |_| Ok(()),
+            ),
+            Err(WorkerError::Io)
+        ));
+        assert!(failing_ps.try_wait()?.is_some());
+
+        let mut bad_ps = child("exec /bin/sleep 30")?;
+        assert!(matches!(
+            supervise_with_ps(
+                &mut bad_ps,
+                TIME_LIMIT,
+                Some(1024 * 1024),
+                Path::new("/bin/echo"),
+                |_| Ok(()),
+            ),
+            Err(WorkerError::Io)
+        ));
+        assert!(bad_ps.try_wait()?.is_some());
 
         let mut good = child("printf ok")?;
         assert!(matches!(supervise(&mut good, TIME_LIMIT, |_| Ok(())), Ok(out) if out == b"ok"));

@@ -240,10 +240,15 @@ def checkEach (f : α → Except Code Unit) : List α → Except Code Unit
     | .error e => .error e
     | .ok () => checkEach f xs
 
+def sourceTarget (s : Source) : Target :=
+  match s.ty.adapter with
+  | .db d n => .db d n
+  | .file path _ => .file path
+
 def checkHeader (p : Program) (ctx : Option Context) : Except Code Unit := do
   require (["ferpa","financial","health","pii","secret"].all p.tags.contains &&
     p.tags.all (fun n => identifier n && n != "untrusted") &&
-    (p.sources.map Source.name).Nodup && (p.sinks.map Sink.name).Nodup)
+    (p.sources.map Source.name).Nodup && (p.sources.map sourceTarget).Nodup && (p.sinks.map Sink.name).Nodup)
   if let some c := ctx then
     require ((c.grants.map grantIdentity).Nodup && c.minimum ≥ 5 && (c.approvals.map Prod.fst).Nodup && (c.coarser.map Prod.fst).Nodup)
     require (c.approvals.all fun a => (p.plans[a.1]?.bind fun q => releasePoint q.op).isSome)
