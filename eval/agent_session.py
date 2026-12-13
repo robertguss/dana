@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 
+from output_contract import author_request
 from phase5_guide_eval import grade_source
 
 TOOLS = ("check", "explain", "test", "lock_catalog", "column_lineage", "quarantine_stub", "guide")
@@ -224,7 +225,7 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
     tools = mcp(binary, root, deadline)
     if sorted(t["name"] for t in tools) != sorted(TOOLS):
         raise Stop("tool_unavailable")
-    context = dict(task=task.task_id, request=task.prompt, policy=task.policy,
+    context = dict(task=task.task_id, **author_request(task), policy=task.policy,
                    lock=task.lock, tools=tools, guide=guide)
     instructions = INSTRUCTIONS + ("\n" + BATCH_INSTRUCTIONS if batch_guidance else "")
     messages = [message("system", instructions)]
@@ -343,6 +344,8 @@ def converse(binary, task, guide, agent, budget, root, trace, drafts, *, repeat_
 def classify(grade):
     if grade.passed and grade.outputs_ok is True:
         return "verified"
+    if grade.note == "contract grader unavailable":
+        return "grader_unavailable"
     if grade.note.startswith(("check: timeout", "format timeout", "test: timeout", "explain: timeout")):
         return "grader_unavailable"
     if not grade.check_ok:

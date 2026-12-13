@@ -13,6 +13,7 @@ from typing import List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from output_contract import plan_failure
 from phase5_fixtures import FIXTURES
 from phase5_mutations import replace_once, wrong_answers
 from phase5_outputs import check_outputs
@@ -156,6 +157,21 @@ def grade_source(
                 if len(sinks) != expected:
                     plan_failures.append("extra_sink" if len(sinks) > expected else "missing_sink")
                     missing.append(f"exactly {expected} sinks (got {len(sinks)})")
+                if task.outputs:
+                    plan = run_dana(
+                        [str(resolved_bin), "explain", str(src_path), "--policy", str(pol_path),
+                         "--lock", str(lock_path), "--json"], tmp, timeout_s,
+                    )
+                    try:
+                        if plan.returncode:
+                            raise ValueError
+                        failure = plan_failure(task.outputs, json.loads(plan.stdout))
+                    except (KeyError, TypeError, ValueError):
+                        return GradeResult(task.task_id, True, fmt_ok, test_ok, False, False,
+                                           "contract grader unavailable")
+                    if failure:
+                        plan_failures.append(failure)
+                        missing.append(failure)
                 ir_ok = len(missing) == 0
                 if not ir_ok:
                     ir_note = "missing IR: " + ", ".join(missing)

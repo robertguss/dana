@@ -196,4 +196,42 @@ FIXTURES = {
         {"parts.csv": "batch,code,qty\n8,BB:0,2\n3,AC:09,9\n1,BC,5\n3,D:12:L,1\n4,R:-2,6\n5,X:3,4\n"},
         stdout=("batch,part,qty\n8,0,2\n3,12,1\n5,3,4\n",),
     ),
+    "T25": Fixture(
+        {"visits.csv": "machine,visited,hours\n3,2026-02-06,9\n1,2026-02-02,8\n3,2026-02-01,4\n3,2026-02-06,6\n"},
+        stdout=("machine,visited,hours,next_visit\n3,2026-02-06,9,2026-02-06\n1,2026-02-02,8,\n"
+                "3,2026-02-01,4,2026-02-06\n3,2026-02-06,6,\n",),
+    ),
+    "T26": Fixture(
+        {"coolers.csv": "zone,reading\nY,8\nA,\nY,-1\nB,9\nY,10\nB,11\n"},
+        stdout=("zone,lowest,hot\nY,-1,1\nA,,0\nB,9,2\n",),
+    ),
+    "T27": Fixture(
+        {"dispatch.csv": "route,crate,issued\n8,1,5\n7,4,5\n8,3,1\n9,3,4\n2,1,5\n",
+         "fees.csv": "crate,fee\n1,2\n3,4\n"},
+        stdout=("route,deposit\n9,16\n2,10\n8,10\n8,4\n",),
+    ),
+    "T28": Fixture(
+        {"weights.csv": "barcode,grams,tare\n Xb ,22,4\nA,0,\nB,err,\nbC,12,\nD,9,11\n"},
+        stdout=("code,net_grams\nXB,18\nBC,12\nD,-2\n", "line,column,error_kind\n2,grams,constraint\n3,grams,decode\n"),
+    ),
+    "T29": Fixture(
+        {"times.csv": "runner,heat,elapsed\n4,2,19\n8,1,25\n1,2,19\n2,2,22\n9,1,23\n"},
+        report="standings.parquet",
+        parquet=(("heat", "runner", "place"), (1, 9, 1), (1, 8, 2), (2, 1, 1), (2, 4, 1), (2, 2, 3)),
+    ),
+    "T30": Fixture(
+        {"moves.csv": "origin,depot,boxes\nB,A,3\nA,A,9\nC,A,0\nA,B,8\nC,A,4\nD,A,-4\nB,C,err\n"},
+        stdout=("depot,origin,shipments,boxes_sent\nA,B,1,3\nA,C,2,4\nB,A,1,8\n",
+                "line,column,error_kind\n6,boxes,constraint\n7,boxes,decode\n"),
+    ),
+    "T31": Fixture(
+        {"local.csv": "section,label,priority\n4, Pine ,5\n1,Desk,3\n",
+         "remote.csv": "section,label,priority\n4,Ash,5\n3,Elm,1\n1, Oak,7\n"},
+        stdout=("section,title\n1,Oak\n3,Elm\n4,Pine\n",),
+    ),
+    "T32": Fixture(
+        {"leave.csv": "worker,earned,used,carried\n9,4,5,1\n3,9,4,\n1,4,6,\n5,1,2,3\n"},
+        report="leave.jsonl",
+        records=(dict(worker=3, days_left=5), dict(worker=5, days_left=2), dict(worker=9, days_left=0)),
+    ),
 }

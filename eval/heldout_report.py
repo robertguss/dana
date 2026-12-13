@@ -6,6 +6,7 @@ import re
 from statistics import median
 
 from phase5_outputs import STDOUT_DIFFERENCES
+from output_contract import FAILURES as CONTRACT_FAILURES
 from agent_baseline import unchanged_errors, validate_run
 from agent_checks import metrics, unavailable
 from agent_heldout import BUDGET, FREEZE, MODELS, digest, schedule
@@ -53,7 +54,7 @@ def validate_draft(draft):
                 "Unexpected parser error")
     require(isinstance(draft.get("plan_failures", []), list), "Invalid plan failures")
     for code in draft.get("plan_failures", []):
-        require(re.fullmatch("requirement_[0-9]+|extra_sink|missing_sink|missing_stdout|explain_failed", code),
+        require(code in CONTRACT_FAILURES or re.fullmatch("requirement_[0-9]+|extra_sink|missing_sink|missing_stdout|explain_failed", code),
                 "Unexpected plan failure")
     require(draft["result"] != "plan" or draft.get("plan_failures"), "Missing plan failures")
 

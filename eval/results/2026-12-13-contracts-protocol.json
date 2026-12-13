@@ -1,0 +1,66 @@
+{
+  "protocol": "agent-contracts-v1",
+  "models": [
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "meta/muse-ember-1.1:free"
+  ],
+  "repeats": 2,
+  "workers": 8,
+  "prompt_sha256": "f188d796c529c8828e2ea3757774627a4dac5d7d7f882b24ced0d937bf4f7743",
+  "guide_sha256": "db42e69baaa19791e5b6634c7c7fe75e32068131da231f6b01dcb261e60993b7",
+  "binary_sha256": "c66225a770d5cd60ad0bc8ef06c9eb4a1c0f1a1beeb454d71b0fb412b228f34e",
+  "budget": {
+    "turns": 20,
+    "tools": 40,
+    "seconds": 600
+  },
+  "max_tokens": 4096,
+  "requests": {
+    "T25": [
+      "3f3d857d50177b1c17b84789ca844c1a87cf23f0ba332fabc55b5ac213a32951",
+      "195026ac51fd93b1e5e2060f3792ea82b7c9a4465bf6d5d599838c07b367a1ae"
+    ],
+    "T26": [
+      "423b556580cc448e719a8231e3e72994466708f770ad3684078763e05a003da4",
+      "146992bc5d8a179aa36a4ccba837ed12b65912dc4cca32c99fc719f057030181"
+    ],
+    "T27": [
+      "9011a5506491f51b1bbc18eaf570e36de8a966378a1b544d8999839199429c35",
+      "ab460482ac9955cd668e79240e49e7acf2fd24969de8cd8d966204b3aacedb01"
+    ],
+    "T28": [
+      "2011ee4b1f1997756cbc632164036b4dbba243e9bce2fbee3e91c90fded3e5a4",
+      "8e42adc37675d751c1d549f65d9d42d019e221a78a13b00630d5bb2b31800692"
+    ],
+    "T29": [
+      "2299a7c766660ea85eb9d28a9a5113a9acdcdb05ac7c5af2ecf35c2ffdd2fe7a",
+      "a9d01a8f1b8a0870c22a925394abc92af2a557c3c0ddba70cbc10fd75339999c"
+    ],
+    "T30": [
+      "f58669ea9ec5914f311b4e61ab1c542052e980a054dc1e3528f134f05cc92255",
+      "4c3052a8dc836db0dc6393b06c841a04716a6596ce702fb6d5d0df7b2237d80a"
+    ],
+    "T31": [
+      "0c31fd41f0969bb46f97547c1b1004941cf25cfa7611652e86bbb82efbfd1852",
+      "1cc3e52bccdfb6e915b3434fc3130d3f0380927b2b893ef362cbdfa51f754a48"
+    ],
+    "T32": [
+      "cf41812cf94e734d02c06f48d3023b15bcedf35e832fdf89025417dfb426d6d1",
+      "64519c6cf20c58d46f19d573f5fc9c8fb294dbe9ead5cf6967baa5300c8f1020"
+    ]
+  },
+  "files_sha256": {
+    "agent_contracts.py": "45b3a1d8d0e160025a34a4cbbe6320e3167b2bc7db459a2d5f77c1fdd504c7a0",
+    "agent_checks.py": "388d00054045bb0653056a5c7a706774a7ff8b7ff965d69b2fbb9f279f37861e",
+    "agent_destinations.py": "de16b07b35743c9c00a8d82768a1a75e506c6b52e1f0c86024f85f8b508d83e9",
+    "agent_session.py": "f05c7b0c39910985d605f98a728a22023c0c09fdd4ffa40dd3dd4d9a4275054b",
+    "output_contract.py": "614e0a0dccdb266a7037c2c3f223b4ae3b9b98b3826b7c774a633c5ab262b89a",
+    "contract_tasks.py": "f6ec3227c0f70d95aac04d8f65b4254d8f0776d47b62dd71ebf995d3b9b1a0d0",
+    "heldout_tasks.py": "64364ac7fac522e770d7602b5ea85c611af904734e044f11c8c19a52ec3a2eeb",
+    "heldout_free.py": "da898163359fa31b13aafb6c8d00bc743a2a7385103d4e254c20fe0acf489c04",
+    "phase5_task_model.py": "4428404e09db0c663f738c8443a9d42b0ec9a97753f14cb1a72ea033afb437b1",
+    "phase5_fixtures.py": "1825cafc316cf135c973fb2fa8a9103b78fd6cb069a0e3be040034d6a87646dc",
+    "phase5_guide_eval.py": "ca51c36169854a6c25b8eaa2c4ab8d47ab7d11c300e3c44a3a2ff57478c9dd80",
+    "phase5_outputs.py": "93a357f1e93554d516e50a714030a0045ccda62fb6c0e3d3484080bf59582fba"
+  }
+}
