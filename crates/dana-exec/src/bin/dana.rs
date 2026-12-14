@@ -19,7 +19,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            let _ = writeln!(io::stderr(), "{msg}");
+            let clean =
+                dana_core::firewall::FirewallRules::<Vec<u8>>::default().scrub_text(&msg, true);
+            let _ = writeln!(io::stderr(), "{clean}");
             ExitCode::FAILURE
         }
     }

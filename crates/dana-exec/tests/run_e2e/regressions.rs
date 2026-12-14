@@ -566,6 +566,40 @@ sink out = stdout from p
         "expected redacted marker in parquet compression error: {bc_err}"
     );
 
+    let uri_fixture = "postgres://test:REDACTION_FIXTURE@localhost/example";
+    for args in [
+        vec![
+            "infer-schema",
+            "--policy",
+            "bt.policy",
+            "--lock",
+            "bt.lock",
+            "file",
+            uri_fixture,
+        ],
+        vec![
+            "check",
+            "--param",
+            "postgres://test:REDACTION_FIXTURE@localhost/example=a",
+            "--param",
+            "postgres://test:REDACTION_FIXTURE@localhost/example=b",
+            "bt.dana",
+        ],
+        vec!["explain", uri_fixture],
+    ] {
+        let out = super::run_cmd(&args, &dir.path, &[])?;
+        assert!(!out.status.success(), "args={args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.to_ascii_lowercase().contains("redaction_fixture"),
+            "CLI leaked URI credentials for args={args:?}: {err}"
+        );
+        assert!(
+            err.contains("[REDACTED:secret]"),
+            "expected redacted marker for args={args:?}: {err}"
+        );
+    }
+
     let extra_uk_db = dir.path.join("extra_uk.db");
     {
         let conn = dana_exec::ffi::SqliteConn::open_nofollow(
@@ -614,5 +648,92 @@ sink out = db_upsert(Store, "dst", key: .id, allows: []) from s
         uk_err.contains("unique constraint (note) absent from schema.lock"),
         "extra live SQLite UNIQUE constraint must fail upsert lock verification: {uk_err}"
     );
+
+    let view_alias_db = dir.path.join("view_alias.db");
+    {
+        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+            view_alias_db.to_str().ok_or("utf8")?,
+            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL);
+             INSERT INTO t (id) VALUES (1);
+             CREATE VIEW v AS SELECT id FROM t;
+             CREATE TABLE t2 (id INTEGER PRIMARY KEY NOT NULL);
+             INSERT INTO t2 (id) VALUES (2);
+             CREATE VIEW v2 AS SELECT id FROM t2;",
+        )?;
+    }
+    std::fs::write(
+        dir.path.join("va.policy"),
+        "allow read db Store \"t\" []\nallow read db Store \"t2\" []\nallow read db Store \"v\" []\nallow read db Store \"v2\" []\n",
+    )?;
+    std::fs::write(
+        dir.path.join("va.lock"),
+        "database Store sqlite\ntable \"t\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\ntable \"t2\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\ntable \"v\" {\n  row []\n  order []\n  id: bigint? []\n}\ntable \"v2\" {\n  row []\n  order []\n  id: bigint? []\n}\n",
+    )?;
+    std::fs::write(
+        dir.path.join("va_bad.dana"),
+        br#"
+schema R { id: Int }
+schema V { id: Int? }
+source a = db(Store, "t") as R
+source b = db(Store, "v") as V
+pipeline ca = a |> summarize(n: count())
+pipeline cb = b |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+    )?;
+    let va_bad = super::run_cmd(
+        &[
+            "run",
+            "--policy",
+            "va.policy",
+            "--lock",
+            "va.lock",
+            "--db",
+            &format!("Store={}", view_alias_db.display()),
+            "va_bad.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!va_bad.status.success());
+    let va_err = String::from_utf8_lossy(&va_bad.stderr);
+    assert!(
+        va_err.contains("alias the same SQLite table"),
+        "SQLite view + base table overlap must fail: {va_err}"
+    );
+
+    std::fs::write(
+        dir.path.join("va_ok.dana"),
+        br#"
+schema R { id: Int }
+schema V { id: Int? }
+source a = db(Store, "t") as R
+source b = db(Store, "v2") as V
+pipeline ca = a |> summarize(n: count())
+pipeline cb = b |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+    )?;
+    let va_ok = super::run_cmd(
+        &[
+            "run",
+            "--policy",
+            "va.policy",
+            "--lock",
+            "va.lock",
+            "--db",
+            &format!("Store={}", view_alias_db.display()),
+            "va_ok.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    let va_out = super::assert_ok(&va_ok, "disjoint SQLite table + view")?;
+    assert!(va_out.contains("2"), "expected tot=2, got: {va_out}");
     Ok(())
 }

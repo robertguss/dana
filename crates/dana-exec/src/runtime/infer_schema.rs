@@ -6,10 +6,10 @@ use dana_core::firewall::FirewallRules;
 use dana_core::frontend::format_source;
 use dana_core::frontend::lexer::{TokenKind, lex};
 use dana_core::frontend::resolve::BUILTIN_TAGS;
+use dana_core::host::is_ident;
 use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::host::lock_fmt::format_dana_string;
 use dana_core::host::policy::Policy;
-use dana_core::host::{is_ident, sanitize_display};
 use dana_core::ir::{Base, Target, Trust, quote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -127,6 +127,10 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
     })
 }
 
+fn scrub_token(s: &str) -> String {
+    FirewallRules::<Vec<u8>>::default().scrub_error(s)
+}
+
 pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
     let (entry, default_name) = match &cfg.target {
         InferTarget::Db { conn, table } => {
@@ -134,15 +138,15 @@ pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
             let grant = cfg.policy.read.get(&target).ok_or_else(|| {
                 format!(
                     "denied: policy lacks read grant for db {} \"{}\"",
-                    sanitize_display(conn),
-                    sanitize_display(table)
+                    scrub_token(conn),
+                    scrub_token(table)
                 )
             })?;
             let entry = cfg.lock.lookup_db(conn, table).ok_or_else(|| {
                 format!(
                     "denied: schema.lock missing entry for db {} \"{}\"",
-                    sanitize_display(conn),
-                    sanitize_display(table)
+                    scrub_token(conn),
+                    scrub_token(table)
                 )
             })?;
             if !entry_tags_within_grant(entry, grant) {
@@ -157,13 +161,13 @@ pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
             let grant = cfg.policy.read.get(&target).ok_or_else(|| {
                 format!(
                     "denied: policy lacks read grant for file \"{}\"",
-                    sanitize_display(path)
+                    scrub_token(path)
                 )
             })?;
             let entry = cfg.lock.lookup_file(path).ok_or_else(|| {
                 format!(
                     "denied: schema.lock missing entry for file \"{}\"",
-                    sanitize_display(path)
+                    scrub_token(path)
                 )
             })?;
             if !entry_tags_within_grant(entry, grant) {
@@ -179,15 +183,12 @@ pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
     let name = match &cfg.schema_name {
         Some(explicit) => {
             if !is_valid_schema_ident(explicit) {
-                return Err(format!(
-                    "invalid schema name '{}'",
-                    sanitize_display(explicit)
-                ));
+                return Err(format!("invalid schema name '{}'", scrub_token(explicit)));
             }
             if custom_tags.iter().any(|t| t == explicit) {
                 return Err(format!(
                     "schema name '{}' collides with custom tag declaration",
-                    sanitize_display(explicit)
+                    scrub_token(explicit)
                 ));
             }
             explicit.clone()

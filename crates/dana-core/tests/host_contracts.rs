@@ -349,12 +349,45 @@ allow write file \"pub_stage_u.parquet\" []
 allow read db Store \"src\" []
 allow write db Store \"dst_trusted\" []
 allow write db Store \"dst_untrusted\" []
+allow read db Store \"src_int\" []
+allow write db Store \"dst_sec_row\" [secret]
+allow export db Store \"dst_sec_row\" [secret]
+allow write db Store \"dst_sec_row_order_pub\" [secret]
+allow export db Store \"dst_sec_row_order_pub\" [secret]
+allow write db Store \"dst_untrusted_row\" []
+allow write db Store \"dst_sec_col\" [secret]
+allow export db Store \"dst_sec_col\" [secret]
+allow write file \"copy_pub.csv\" []
 ",
     )
     .map_err(|e| e.to_string())?;
     let lock = parse_lock(
         b"
 database Store sqlite
+table \"dst_sec_col\" {
+  row []
+  order []
+  id: bigint []
+  note: bigint [secret]
+  key(.id)
+  key(.note)
+}
+table \"dst_sec_row\" {
+  row [secret]
+  order [secret]
+  id: bigint []
+  note: bigint []
+  key(.id)
+  key(.note)
+}
+table \"dst_sec_row_order_pub\" {
+  row [secret]
+  order []
+  id: bigint []
+  note: bigint []
+  key(.id)
+  key(.note)
+}
 table \"dst_trusted\" {
   row []
   order []
@@ -371,11 +404,26 @@ table \"dst_untrusted\" {
   key(.id)
   key(.note)
 }
+table \"dst_untrusted_row\" {
+  row [untrusted]
+  order [untrusted]
+  id: bigint []
+  note: bigint []
+  key(.id)
+  key(.note)
+}
 table \"src\" {
   row []
   order []
   id: bigint []
   note: text [untrusted]
+  key(.id)
+}
+table \"src_int\" {
+  row []
+  order []
+  id: bigint []
+  note: bigint []
   key(.id)
 }
 file \"in.csv\" {
@@ -546,5 +594,114 @@ sink copy = file("pub_text.csv", sanitize_formulas: true) from labels
 "#;
     dana_core::frontend::check_source(sec_key_sibling_csv_ok, &pol, Some(&lock))
         .map_err(|d| d.render(None))?;
+
+    let existing_sec_row_ok = br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "src_int") as R
+sink up = db_upsert(Store, "dst_sec_row", key: .id, allows: [secret]) from s
+"#;
+    dana_core::frontend::check_source_with_export(existing_sec_row_ok, &pol, Some(&lock), true)
+        .map_err(|d| d.render(None))?;
+
+    let existing_sec_row = br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "src_int") as R
+pipeline labels = s |> select(.id) |> derive(lbl: "ok")
+sink up = db_upsert(Store, "dst_sec_row", key: .id, allows: [secret]) from s
+sink copy = file("copy_pub.csv") from labels
+"#;
+    let Err(err6) =
+        dana_core::frontend::check_source_with_export(existing_sec_row, &pol, Some(&lock), true)
+    else {
+        return Err("existing secret destination row must block public sibling file".into());
+    };
+    assert_eq!(err6.code, "E0201");
+    assert!(
+        err6.message.contains("sink 'copy'"),
+        "expected copy sink failure, got: {}",
+        err6.message
+    );
+
+    let existing_sec_row_no_export = br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "src_int") as R
+sink up = db_upsert(Store, "dst_sec_row_order_pub", key: .id, allows: []) from s
+"#;
+    let Err(err7) = dana_core::frontend::check_source_with_export(
+        existing_sec_row_no_export,
+        &pol,
+        Some(&lock),
+        false,
+    ) else {
+        return Err("existing secret destination row conflict must require --allow-export".into());
+    };
+    assert_eq!(err7.code, "E0203");
+    assert!(
+        err7.message.contains("--allow-export"),
+        "err={}",
+        err7.message
+    );
+
+    let existing_untrusted_row = br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "src_int") as R
+pipeline labels = s |> select(.id) |> derive(lbl: "ok")
+sink up = db_upsert(Store, "dst_untrusted_row", key: .id, allows: []) from s
+sink copy = file("copy_pub.csv") from labels
+"#;
+    let Err(err8) = dana_core::frontend::check_source(existing_untrusted_row, &pol, Some(&lock))
+    else {
+        return Err("existing untrusted destination row must taint unsanitized sibling CSV".into());
+    };
+    assert_eq!(err8.code, "E0202");
+    assert!(
+        err8.message.contains("unsanitized delimited sink"),
+        "err={}",
+        err8.message
+    );
+
+    let existing_untrusted_row_ok = br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "src_int") as R
+pipeline labels = s |> select(.id) |> derive(lbl: "ok")
+sink up = db_upsert(Store, "dst_untrusted_row", key: .id, allows: []) from s
+sink copy = file("copy_pub.csv", sanitize_formulas: true) from labels
+"#;
+    dana_core::frontend::check_source(existing_untrusted_row_ok, &pol, Some(&lock))
+        .map_err(|d| d.render(None))?;
+
+    let existing_sec_col_sibling = br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "src_int") as R
+pipeline labels = s |> select(.id) |> derive(lbl: "ok")
+sink copy = file("copy_pub.csv") from labels
+sink up = db_upsert(Store, "dst_sec_col", key: .id, allows: [secret]) from s
+"#;
+    let Err(err9) = dana_core::frontend::check_source_with_export(
+        existing_sec_col_sibling,
+        &pol,
+        Some(&lock),
+        true,
+    ) else {
+        return Err("existing secret secondary key column must block public sibling file".into());
+    };
+    assert_eq!(err9.code, "E0201");
+    assert!(err9.message.contains("sink 'copy'"), "err={}", err9.message);
+
+    let existing_sec_col_floor = br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "src_int") as R
+sink up = db_upsert(Store, "dst_sec_col", key: .id, allows: [secret]) from s
+"#;
+    let Err(err10) = dana_core::frontend::check_source_with_export(
+        existing_sec_col_floor,
+        &pol,
+        Some(&lock),
+        true,
+    ) else {
+        return Err("existing secret secondary key column must fail public row floor".into());
+    };
+    assert_eq!(err10.code, "E0203");
+    assert!(err10.message.contains("row floor"), "err={}", err10.message);
     Ok(())
 }

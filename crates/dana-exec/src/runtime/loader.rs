@@ -36,15 +36,13 @@ struct LoaderCtx<'a> {
 }
 
 pub fn load_entry_workspace(entry_path: &Path) -> Result<SourceBundle, String> {
-    let entry_file = fs::File::open(entry_path).map_err(|e| {
-        sanitize_display(&format!(
-            "failed to read file {}: {e}",
-            entry_path.display()
-        ))
-    })?;
+    let scrub =
+        |s: String| dana_core::firewall::FirewallRules::<Vec<u8>>::default().scrub_error(&s);
+    let entry_file = fs::File::open(entry_path)
+        .map_err(|e| scrub(format!("failed to read file {}: {e}", entry_path.display())))?;
     let entry_id = file_handle_identity(&entry_file);
     let entry_bytes = read_bounded(entry_file, MAX_WORKSPACE_FILE_BYTES, "entry .dana file")
-        .map_err(|e| sanitize_display(&format!("{}: {e}", entry_path.display())))?;
+        .map_err(|e| scrub(format!("{}: {e}", entry_path.display())))?;
     let entry_name = entry_path
         .file_name()
         .and_then(|s| s.to_str())

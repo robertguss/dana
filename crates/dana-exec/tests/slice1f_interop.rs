@@ -162,16 +162,9 @@ allow write db App "active_items" []
   name: Text
   key(.id)
 }
-schema ViewRow {
-  id: Int?
-  name: Text?
-}
 source wide = db(App, "wide_src") as PartialRow
-source act = db(App, "active_items") as ViewRow
 pipeline p_wide = wide |> where(.id >= 2)
-pipeline p_view = act |> sort(asc(.id))
 sink out_wide = stdout from p_wide
-sink out_view = stdout from p_view
 sink write_ok = db_upsert(App, "dst_ok", key: .id, allows: []) from p_wide
 "#,
     )?;
@@ -190,7 +183,27 @@ sink write_ok = db_upsert(App, "dst_ok", key: .id, allows: []) from p_wide
     let vm = run_with_config_opts(&cfg, false)?;
     assert_eq!(pushed, vm);
     assert!(pushed.contains("beta") && pushed.contains("gamma"));
-    assert!(pushed.contains("alpha"));
+
+    let view_read_job = dir.0.join("view_read.dana");
+    fs::write(
+        &view_read_job,
+        r#"schema ViewRow {
+  id: Int?
+  name: Text?
+}
+source act = db(App, "active_items") as ViewRow
+pipeline p_view = act |> sort(asc(.id))
+sink out_view = stdout from p_view
+"#,
+    )?;
+    let view_cfg = RunConfig {
+        file: view_read_job,
+        ..cfg.clone()
+    };
+    let v_pushed = run_with_config_opts(&view_cfg, true)?;
+    let v_vm = run_with_config_opts(&view_cfg, false)?;
+    assert_eq!(v_pushed, v_vm);
+    assert!(v_pushed.contains("alpha") && v_pushed.contains("gamma"));
 
     let mut stmt =
         conn.prepare("SELECT id, name, opt_col, def_col, doubled FROM dst_ok ORDER BY id")?;
@@ -542,21 +555,12 @@ const PG_LIVE_1F_JOB: &str = r#"schema WideSub {
   created_at: Timestamp
   key(.id)
 }
-schema ViewSub {
-  id: Text?
-  created_at: Timestamp?
-  n: Int?
-}
 source wide = db(Pg, "wide_events") as WideSub
-source vw = db(Pg, "active_events") as ViewSub
-source mv = db(Pg, "mat_events") as ViewSub
 pipeline p_uuid = wide
   |> where(.id == "01234567-89ab-cdef-0123-456789abcdef" or .id == "NOT-A-UUID" or .id == "01234567-89AB-CDEF-0123-456789ABCDEF")
   |> sort(asc(.id))
 pipeline p_agg = wide
   |> summarize(c: count_distinct(.id), mn: min(.id), mx: max(.created_at))
-pipeline p_vw = vw |> sort(asc(.id))
-pipeline p_mv = mv |> sort(asc(.id))
 pipeline to_write = wide
   |> derive(id_num: if .id == "01234567-89ab-cdef-0123-456789abcdef" { 1 } else { 2 })
   |> select(.id_num, .created_at)
@@ -564,9 +568,19 @@ pipeline to_write = wide
   |> dedupe_by(.id)
 sink out1 = stdout from p_uuid
 sink out2 = stdout from p_agg
-sink out3 = stdout from p_vw
-sink out4 = stdout from p_mv
 sink dst = db_upsert(Pg, "upsert_ts", key: .id, allows: []) from to_write
+"#;
+
+const PG_LIVE_1F_VIEW_JOB: &str = r#"schema ViewSub { id: Text? created_at: Timestamp? n: Int? }
+source vw = db(Pg, "active_events") as ViewSub
+pipeline p_vw = vw |> sort(asc(.id))
+sink out3 = stdout from p_vw
+"#;
+
+const PG_LIVE_1F_MATVIEW_JOB: &str = r#"schema ViewSub { id: Text? created_at: Timestamp? n: Int? }
+source mv = db(Pg, "mat_events") as ViewSub
+pipeline p_mv = mv |> sort(asc(.id))
+sink out4 = stdout from p_mv
 "#;
 
 #[test]
@@ -575,7 +589,11 @@ fn postgres_live_1f_job_checks_statically() -> Result<(), Box<dyn Error>> {
     let policy = parse_policy(PG_LIVE_1F_POLICY)?;
     let unit = check_source(PG_LIVE_1F_JOB.as_bytes(), &policy, Some(&lock))
         .map_err(|d| d.render(Some(PG_LIVE_1F_JOB)))?;
-    assert_eq!(unit.program.sinks.len(), 5);
+    assert_eq!(unit.program.sinks.len(), 3);
+    check_source(PG_LIVE_1F_VIEW_JOB.as_bytes(), &policy, Some(&lock))
+        .map_err(|d| d.render(Some(PG_LIVE_1F_VIEW_JOB)))?;
+    check_source(PG_LIVE_1F_MATVIEW_JOB.as_bytes(), &policy, Some(&lock))
+        .map_err(|d| d.render(Some(PG_LIVE_1F_MATVIEW_JOB)))?;
     Ok(())
 }
 
@@ -683,6 +701,22 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
     assert_eq!(pushed, vm);
     assert!(pushed.contains("01234567-89ab-cdef-0123-456789abcdef"));
     assert!(pushed.contains("2026-03-04T05:06:07.123456Z"));
+
+    for (name, src) in [
+        ("pg_vw.dana", PG_LIVE_1F_VIEW_JOB),
+        ("pg_mv.dana", PG_LIVE_1F_MATVIEW_JOB),
+    ] {
+        let p = dir.0.join(name);
+        fs::write(&p, src)?;
+        let vcfg = RunConfig {
+            file: p,
+            ..cfg.clone()
+        };
+        assert_eq!(
+            run_with_config_opts(&vcfg, true)?,
+            run_with_config_opts(&vcfg, false)?
+        );
+    }
 
     let view_upsert_lock = parse_lock(
         br#"database Pg postgres

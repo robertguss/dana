@@ -360,6 +360,87 @@ sink out = stdout from u
         "err={err_sp}"
     );
 
+    client.execute(
+        "CREATE TABLE part_dst (id BIGINT PRIMARY KEY NOT NULL, note BIGINT NOT NULL) PARTITION BY RANGE (id)",
+        &[],
+    )?;
+    client.execute("CREATE TABLE part_dst_p PARTITION OF part_dst DEFAULT", &[])?;
+    client.execute(
+        "CREATE UNIQUE INDEX part_dst_p_note_uk ON part_dst_p (note)",
+        &[],
+    )?;
+    client.execute("INSERT INTO part_dst VALUES (1, 10)", &[])?;
+
+    let job_part = dir.join("alias_partition.dana");
+    fs::write(
+        &job_part,
+        br#"
+schema R { id: Int key(.id) }
+source a = db(Store, "part_dst") as R
+source b = db(Store, "part_dst_p") as R
+pipeline ca = a |> summarize(n: count())
+pipeline cb = b |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+    )?;
+    let pol_part = parse_policy(
+        b"allow read db Store \"part_dst\" []\nallow read db Store \"part_dst_p\" []\nallow write db Store \"part_dst\" []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let lock_part = parse_lock(
+        b"database Store postgres\ntable \"part_dst\" {\n  row []\n  order []\n  id: bigint []\n  note: bigint []\n  key(.id)\n}\ntable \"part_dst_p\" {\n  row []\n  order []\n  id: bigint []\n  note: bigint []\n  key(.id)\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut dbs_part = BTreeMap::new();
+    dbs_part.insert("Store".to_owned(), base_uri);
+    let cfg_part = RunConfig {
+        file: job_part,
+        policy: pol_part.clone(),
+        lock: Some(lock_part.clone()),
+        root: None,
+        db_bindings: dbs_part.clone(),
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    let Err(err_part) = run_with_config(&cfg_part) else {
+        return Err("partition parent + child alias must fail".into());
+    };
+    assert!(
+        err_part.contains("alias the same PostgreSQL table"),
+        "err={err_part}"
+    );
+
+    let job_up_part = dir.join("upsert_part_uk.dana");
+    fs::write(
+        &job_up_part,
+        br#"
+schema R { id: Int note: Int key(.id) }
+source s = db(Store, "part_dst") as R
+sink out = db_upsert(Store, "part_dst", key: .id, allows: []) from s
+"#,
+    )?;
+    let cfg_up_part = RunConfig {
+        file: job_up_part,
+        policy: pol_part,
+        lock: Some(lock_part),
+        root: None,
+        db_bindings: dbs_part,
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    let Err(err_up_part) = run_with_config(&cfg_up_part) else {
+        return Err("partition-local UNIQUE(note) absent from lock must fail upsert".into());
+    };
+    assert!(
+        err_up_part.contains("unique constraint (note) absent from schema.lock"),
+        "err={err_up_part}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

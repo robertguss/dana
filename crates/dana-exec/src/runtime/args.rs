@@ -469,7 +469,10 @@ pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, Strin
                     .ok_or_else(|| "missing NAME=VALUE after --param".to_owned())?;
                 let (name, value) = parse_param_kv(val)?;
                 if params.insert(name.clone(), value).is_some() {
-                    return Err(format!("duplicate --param binding for '{name}'"));
+                    return Err(format!(
+                        "duplicate --param binding for '{}'",
+                        scrub_cli_token(&name)
+                    ));
                 }
             }
             arg if arg.starts_with('-') => {

@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use super::quote_sql_ident;
-pub use super::sqlite_lock::{verify_sqlite_table_lock, verify_sqlite_table_lock_for_upsert};
+pub use super::sqlite_lock::{
+    verify_sqlite_table_lock, verify_sqlite_table_lock_for_upsert,
+    verify_sqlite_table_lock_with_covered,
+};
 use crate::ffi::{
     SQLITE_AUTH, SqliteConn, SqliteFfiError, SqliteOpenMode, SqliteStmt, SqliteValueType,
     StepResult,

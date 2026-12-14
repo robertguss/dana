@@ -75,14 +75,20 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
     )
     .map_err(|d| redact_operator_diagnostic_with(&d.render(), &secret_rules))?;
 
-    let requires_export =
-        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
+    let upsert_conflict =
+        dana_core::frontend::policy::upsert_conflict_outcome(&unit.program, cfg.lock.as_ref());
+    let requires_export = !job_outcome(&unit.program)
+        .join(&upsert_conflict)
+        .within(&Vec::new())
+        || !unit.context.approvals.is_empty();
     let sink_withhold_stdout: Vec<bool> = unit
         .program
         .sinks
         .iter()
         .map(|s| {
-            !sink_residual_outcome(&unit.program, Some(&unit.context), s.plan).within(&Vec::new())
+            !sink_residual_outcome(&unit.program, Some(&unit.context), s.plan)
+                .join(&upsert_conflict)
+                .within(&Vec::new())
         })
         .collect();
     if requires_export && !cfg.allow_export {

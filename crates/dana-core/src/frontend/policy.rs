@@ -109,20 +109,19 @@ pub fn verify_destination_locks(
         }
     }
 
-    let any_untrusted_upsert_key = p.sinks.iter().any(|s| {
-        if let Destination::DbUpsert(conn, table, _) = &s.ty.0
-            && let Some(dest_lock) = lock.and_then(|lk| lk.lookup_db(conn, table))
-        {
-            upsert_has_untrusted_unique_key(&s.ty.1, dest_lock)
-        } else {
-            false
-        }
-    });
-    let job_ctrl = if crate::ir::integrity::control_trusted(p) && !any_untrusted_upsert_key {
+    let conflict = upsert_conflict_outcome(p, lock);
+    let job_ctrl = if crate::ir::integrity::control_trusted(p) && conflict.trust == Trust::Trusted {
         Trust::Trusted
     } else {
         Trust::Untrusted
     };
+    if !conflict.tags.is_empty() && !checked.context.export_enabled {
+        return Err(Diagnostic::new(
+            "E0203",
+            None,
+            "export denied: regulated job requires --allow-export",
+        ));
+    }
 
     for (idx, s) in p.sinks.iter().enumerate() {
         let span = checked.meta.sink_spans.get(idx).copied();
@@ -132,12 +131,34 @@ pub fn verify_destination_locks(
             .get(idx)
             .or_else(|| checked.meta.sink_spans.get(idx))
             .copied();
-        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan);
+        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan).join(&conflict);
         match &s.ty.0 {
-            Destination::DbUpsert(_, _, _) => {
+            Destination::DbUpsert(conn, table, _) => {
+                if !conflict.tags.is_empty() {
+                    let target = Target::Db(conn.clone(), table.clone());
+                    check_conflict_sink_grants(
+                        &checked.context,
+                        s,
+                        &target,
+                        true,
+                        &outcome,
+                        dest_span,
+                    )?;
+                }
                 check_db_upsert_lock(p, s, &outcome, job_ctrl, lock, span)?;
             }
-            Destination::File(path, _, sanitize) => {
+            Destination::File(path, private, sanitize) => {
+                if !conflict.tags.is_empty() {
+                    let target = Target::File(path.clone());
+                    check_conflict_sink_grants(
+                        &checked.context,
+                        s,
+                        &target,
+                        *private,
+                        &outcome,
+                        dest_span,
+                    )?;
+                }
                 if delimited(path)
                     && !*sanitize
                     && job_ctrl == Trust::Untrusted
@@ -164,17 +185,117 @@ pub fn verify_destination_locks(
     Ok(())
 }
 
-fn upsert_has_untrusted_unique_key(input: &crate::ir::TableTy, dest_lock: &EntryLock) -> bool {
-    dest_lock.keys.iter().any(|lk| {
-        lk.iter().any(|col| {
-            input
-                .field(col)
-                .is_ok_and(|f| f.label.trust == Trust::Untrusted)
-                || dest_lock
-                    .col(col)
-                    .is_none_or(|c| c.effective_trust() == Trust::Untrusted)
-        })
-    })
+fn check_conflict_sink_grants(
+    ctx: &Context,
+    sink: &crate::ir::Sink,
+    target: &Target,
+    private: bool,
+    outcome: &Label,
+    span: Option<super::Span>,
+) -> Result<(), Diagnostic> {
+    let l = sink.ty.1.all().join(outcome);
+    if !l.within(&sink.ty.2) {
+        return Err(Diagnostic::new(
+            "E0201",
+            span,
+            format!("sink '{}' output tags exceed its allows list", sink.name),
+        ));
+    }
+    if !l.tags.is_empty() && !private {
+        let path = match target {
+            Target::File(p) => p.as_str(),
+            Target::Db(_, t) => t.as_str(),
+        };
+        return Err(Diagnostic::new(
+            "E0201",
+            span,
+            format!("protected file sink '{path}' requires private: true"),
+        ));
+    }
+    if !ctx
+        .grants
+        .iter()
+        .any(|g| matches!(g, Grant::AllowWrite(x, tags) if x == target && l.within(tags)))
+    {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "missing or insufficient allow write grant for sink '{}'",
+                sink.name
+            ),
+        ));
+    }
+    if !ctx
+        .grants
+        .iter()
+        .any(|g| matches!(g, Grant::AllowExport(x, tags) if x == target && l.within(tags)))
+    {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!("missing allow export grant for sink '{}'", sink.name),
+        ));
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn upsert_conflict_outcome(program: &Program, lock: Option<&SchemaLock>) -> Label {
+    let mut out = Label {
+        tags: Vec::new(),
+        trust: Trust::Trusted,
+    };
+    let Some(lock) = lock else {
+        return out;
+    };
+    for sink in &program.sinks {
+        let Destination::DbUpsert(conn, table, keys) = &sink.ty.0 else {
+            continue;
+        };
+        let Some(dest_lock) = lock.lookup_db(conn, table) else {
+            continue;
+        };
+        let upsert_key: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut has_secondary = false;
+        for lk in &dest_lock.keys {
+            let is_upsert_key =
+                lk.len() == upsert_key.len() && lk.iter().all(|c| upsert_key.contains(c.as_str()));
+            if !is_upsert_key {
+                has_secondary = true;
+            }
+            for col in lk {
+                let col_lock = dest_lock.col(col);
+                if sink
+                    .ty
+                    .1
+                    .field(col)
+                    .is_ok_and(|f| f.label.trust == Trust::Untrusted)
+                    || col_lock.is_none_or(|c| c.effective_trust() == Trust::Untrusted)
+                {
+                    out.trust = Trust::Untrusted;
+                }
+                if !is_upsert_key {
+                    if let Some(c) = col_lock {
+                        out = out.join(&Label {
+                            tags: c.tags.clone(),
+                            trust: c.effective_trust(),
+                        });
+                    }
+                    if let Ok(f) = sink.ty.1.field(col) {
+                        out = out.join(&f.label);
+                    }
+                }
+            }
+        }
+        if has_secondary {
+            out = out.join(&Label {
+                tags: dest_lock.row.clone(),
+                trust: dest_lock.row_trust,
+            });
+        }
+    }
+    out
 }
 
 fn dest_lock_visible_to_grants(ctx: &Context, target: &Target, dest_lock: &EntryLock) -> bool {

@@ -68,7 +68,16 @@ pub fn verify_sqlite_table_lock(
     table: &str,
     lock: &EntryLock,
 ) -> Result<(), String> {
-    verify_sqlite_table_lock_inner(conn, table, lock, SqliteLockMode::Read)
+    verify_sqlite_table_lock_inner(conn, table, lock, SqliteLockMode::Read).map(|_| ())
+}
+
+pub fn verify_sqlite_table_lock_with_covered(
+    conn: &SqliteConn,
+    table: &str,
+    lock: &EntryLock,
+) -> Result<BTreeSet<String>, String> {
+    let rel_type = verify_sqlite_table_lock_inner(conn, table, lock, SqliteLockMode::Read)?;
+    resolve_sqlite_covered_tables(conn, table, &rel_type)
 }
 
 pub fn verify_sqlite_table_lock_for_upsert(
@@ -78,6 +87,57 @@ pub fn verify_sqlite_table_lock_for_upsert(
     write_cols: &[String],
 ) -> Result<(), String> {
     verify_sqlite_table_lock_inner(conn, table, lock, SqliteLockMode::Upsert { write_cols })
+        .map(|_| ())
+}
+
+fn resolve_sqlite_covered_tables(
+    conn: &SqliteConn,
+    table: &str,
+    rel_type: &str,
+) -> Result<BTreeSet<String>, String> {
+    let mut covered = BTreeSet::new();
+    covered.insert(table.to_ascii_lowercase());
+    if rel_type != "view" {
+        return Ok(covered);
+    }
+    let mut rootpage_to_tbl: BTreeMap<i64, String> = BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rootpage, tbl_name FROM main.sqlite_master \
+                 WHERE type IN ('table', 'index') AND rootpage > 0",
+            )
+            .map_err(map_sqlite_err)?;
+        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+            let rootpage = stmt.column_int64(0);
+            let tbl = stmt.column_text(1).map_err(map_sqlite_err)?;
+            rootpage_to_tbl.insert(rootpage, tbl);
+        }
+    }
+    let quoted_table = quote_sql_ident(table)?;
+    let explain = format!("EXPLAIN SELECT * FROM main.{quoted_table}");
+    let mut stmt = conn.prepare(&explain).map_err(map_sqlite_err)?;
+    while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+        let opcode = stmt.column_text(1).map_err(map_sqlite_err)?;
+        let p2 = stmt.column_int64(3);
+        let p3 = stmt.column_int64(4);
+        if opcode == "OpenRead" && p3 == 0 && p2 > 0 {
+            if p2 == 1 {
+                covered.insert("sqlite_master".to_owned());
+            } else if let Some(tbl) = rootpage_to_tbl.get(&p2) {
+                covered.insert(tbl.to_ascii_lowercase());
+            } else {
+                return Err(format!(
+                    "SQLite view '{table}' references an unmapped internal relation"
+                ));
+            }
+        } else if opcode == "VOpen" {
+            return Err(format!(
+                "SQLite view '{table}' references an unsupported virtual table"
+            ));
+        }
+    }
+    Ok(covered)
 }
 
 fn verify_sqlite_table_lock_inner(
@@ -85,7 +145,7 @@ fn verify_sqlite_table_lock_inner(
     table: &str,
     lock: &EntryLock,
     mode: SqliteLockMode<'_>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let rel_type = {
         let mut stmt = conn
             .prepare(
@@ -260,5 +320,5 @@ fn verify_sqlite_table_lock_inner(
         }
     }
 
-    Ok(())
+    Ok(rel_type)
 }

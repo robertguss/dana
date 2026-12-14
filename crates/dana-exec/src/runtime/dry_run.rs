@@ -98,8 +98,12 @@ pub fn dry_run_bundle_with_preview(
 
     validate_supported_adapters(&unit.program, cfg)
         .map_err(|m| redact_operator_error_with(&m, &secret_rules))?;
-    let is_protected =
-        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
+    let upsert_conflict =
+        dana_core::frontend::policy::upsert_conflict_outcome(&unit.program, cfg.lock.as_ref());
+    let is_protected = !job_outcome(&unit.program)
+        .join(&upsert_conflict)
+        .within(&Vec::new())
+        || !unit.context.approvals.is_empty();
     if is_protected && preview == PreviewMode::Strict {
         let _ = prepare_resources(&unit.program, cfg, true)
             .map_err(|m| redact_operator_error_with(&m, &secret_rules))?;

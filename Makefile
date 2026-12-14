@@ -17,10 +17,16 @@ check-env:
 	fi
 	@if [ "$${DANA_REQUIRE_POSTGRES:-0}" != "1" ]; then \
 		pg_found=0; \
-		if command -v initdb >/dev/null 2>&1 && command -v pg_ctl >/dev/null 2>&1 && command -v postgres >/dev/null 2>&1; then \
-			pg_found=1; \
-		else \
-			for d in /usr/lib/postgresql/*/bin /opt/homebrew/opt/postgresql*/bin /usr/local/opt/postgresql*/bin; do \
+		old_ifs="$$IFS"; IFS=:; \
+		for d in $$PATH; do \
+			if [ -x "$$d/initdb" ] && [ -x "$$d/pg_ctl" ] && [ -x "$$d/postgres" ]; then \
+				pg_found=1; \
+				break; \
+			fi; \
+		done; \
+		IFS="$$old_ifs"; \
+		if [ "$$pg_found" != "1" ]; then \
+			for d in /usr/lib/postgresql/*/bin /opt/homebrew/opt/postgresql*/bin /usr/local/opt/postgresql*/bin /Applications/Postgres.app/Contents/Versions/latest/bin; do \
 				if [ -x "$$d/initdb" ] && [ -x "$$d/pg_ctl" ] && [ -x "$$d/postgres" ]; then \
 					pg_found=1; \
 					break; \

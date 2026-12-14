@@ -160,8 +160,6 @@ pub(super) fn prepare_resources(
 
     let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
     let mut source_sqlite_targets: BTreeSet<(FileIdentity, String)> = BTreeSet::new();
-    let mut source_pg_targets: BTreeSet<(String, u16, String, Option<String>, String)> =
-        BTreeSet::new();
     for index in sources {
         let src = &program.sources[index];
         match &src.ty.0 {
@@ -182,31 +180,12 @@ pub(super) fn prepare_resources(
                 read_paths.insert(path);
             }
             Adapter::Db(conn, table) => {
-                if let Some((binding, maybe_id)) = db_resolved.get(conn) {
-                    match (binding, maybe_id) {
-                        (DbBinding::SqlitePath(_), Some(id)) => {
-                            if !source_sqlite_targets.insert((*id, table.clone())) {
-                                return Err(format!(
-                                    "multiple database sources alias the same SQLite table '{conn}.{table}'"
-                                ));
-                            }
-                        }
-                        (DbBinding::PostgresUri(uri), _) => {
-                            let target = (
-                                uri.host.to_ascii_lowercase(),
-                                uri.port,
-                                uri.database.clone(),
-                                uri.search_path.clone(),
-                                table.clone(),
-                            );
-                            if !source_pg_targets.insert(target) {
-                                return Err(format!(
-                                    "multiple database sources alias the same PostgreSQL table '{table}'"
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Some((DbBinding::SqlitePath(_), Some(id))) = db_resolved.get(conn)
+                    && !source_sqlite_targets.insert((*id, table.to_ascii_lowercase()))
+                {
+                    return Err(format!(
+                        "multiple database sources alias the same SQLite table '{conn}.{table}'"
+                    ));
                 }
             }
         }
