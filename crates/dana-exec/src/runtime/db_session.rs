@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::db::postgres::{
-    PostgresClient, admit_postgres_source_in_tx, query_postgres_source_in_tx,
+    PgTableIdentity, PostgresClient, admit_postgres_source_in_tx, query_postgres_source_in_tx,
     query_postgres_sql_group_in_tx,
 };
 use crate::db::sqlite::{
@@ -28,7 +28,7 @@ enum ReadSession {
     },
     Postgres {
         client: PostgresClient,
-        verified: BTreeSet<(String, String)>,
+        verified: BTreeMap<(String, String), PgTableIdentity>,
     },
 }
 
@@ -51,7 +51,7 @@ impl ReadSession {
                 client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
                 Ok(Self::Postgres {
                     client,
-                    verified: BTreeSet::new(),
+                    verified: BTreeMap::new(),
                 })
             }
         }
@@ -61,26 +61,35 @@ impl ReadSession {
         &mut self,
         conn_name: &str,
         locks: &[(&str, &EntryLock)],
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Option<PgTableIdentity>>, String> {
+        let mut out = Vec::with_capacity(locks.len());
         for &(table, lock) in locks {
             let key = (conn_name.to_owned(), table.to_owned());
             match self {
-                Self::Sqlite { conn, verified } if !verified.contains(&key) => {
-                    conn.set_read_authorizer(false).map_err(map_sqlite_err)?;
-                    verify_sqlite_table_lock(conn, table, lock)?;
-                    verified.insert(key);
+                Self::Sqlite { conn, verified } => {
+                    if !verified.contains(&key) {
+                        conn.set_read_authorizer(false).map_err(map_sqlite_err)?;
+                        verify_sqlite_table_lock(conn, table, lock)?;
+                        verified.insert(key);
+                    }
+                    out.push(None);
                 }
-                Self::Postgres { client, verified } if !verified.contains(&key) => {
-                    client.verify_table_lock(table, lock)?;
-                    verified.insert(key);
+                Self::Postgres { client, verified } => {
+                    let id = if let Some(existing) = verified.get(&key) {
+                        existing.clone()
+                    } else {
+                        let id = client.verify_table_lock_with_identity(table, lock)?;
+                        verified.insert(key, id.clone());
+                        id
+                    };
+                    out.push(Some(id));
                 }
-                Self::Sqlite { .. } | Self::Postgres { .. } => (),
             }
         }
         if let Self::Sqlite { conn, .. } = self {
             conn.set_read_authorizer(true).map_err(map_sqlite_err)?;
         }
-        Ok(())
+        Ok(out)
     }
 
     fn verify_upsert(
@@ -128,6 +137,7 @@ fn session<'a>(
 pub(crate) struct DbReadSessions {
     sessions: RefCell<BTreeMap<SessionKey, ReadSession>>,
     admitted: RefCell<BTreeSet<usize>>,
+    pg_source_identities: RefCell<BTreeMap<PgTableIdentity, usize>>,
 }
 
 pub(crate) struct DbTableTarget<'a> {
@@ -138,6 +148,27 @@ pub(crate) struct DbTableTarget<'a> {
 }
 
 impl DbReadSessions {
+    fn record_pg_source_identity(
+        &self,
+        id: PgTableIdentity,
+        source_idx: usize,
+        table: &str,
+    ) -> Result<(), String> {
+        let mut ids = self
+            .pg_source_identities
+            .try_borrow_mut()
+            .map_err(|_| "re-entrant database source identity borrow".to_owned())?;
+        if let Some(&prev_idx) = ids.get(&id)
+            && prev_idx != source_idx
+        {
+            return Err(format!(
+                "multiple database sources alias the same PostgreSQL table '{table}'"
+            ));
+        }
+        ids.insert(id, source_idx);
+        Ok(())
+    }
+
     pub fn read_source(
         &self,
         source_idx: usize,
@@ -150,7 +181,10 @@ impl DbReadSessions {
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, target.conn_name, target.binding)?;
-        session.ensure_verified(target.conn_name, &[(target.table, target.lock)])?;
+        let ids = session.ensure_verified(target.conn_name, &[(target.table, target.lock)])?;
+        if let Some(id) = ids.into_iter().next().flatten() {
+            self.record_pg_source_identity(id, source_idx, target.table)?;
+        }
         let already_admitted = self
             .admitted
             .try_borrow()
@@ -192,7 +226,12 @@ impl DbReadSessions {
             .try_borrow_mut()
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, conn_name, binding)?;
-        session.ensure_verified(conn_name, locks)?;
+        let ids = session.ensure_verified(conn_name, locks)?;
+        for ((table, source_idx), maybe_id) in group.tables.iter().zip(ids) {
+            if let Some(id) = maybe_id {
+                self.record_pg_source_identity(id, *source_idx, table)?;
+            }
+        }
         let mut admitted = self
             .admitted
             .try_borrow_mut()
@@ -380,4 +419,35 @@ fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn pg_source_identity_dedup_rejects_alias_and_allows_distinct_or_same_source()
+    -> Result<(), String> {
+        let sessions = DbReadSessions::default();
+        let peer = (IpAddr::V4(Ipv4Addr::LOCALHOST), 5432);
+        let id_a = PgTableIdentity {
+            peer,
+            db_oid: 16384,
+            rel_oid: 24576,
+        };
+        let id_b = PgTableIdentity {
+            peer,
+            db_oid: 16384,
+            rel_oid: 24577,
+        };
+        sessions.record_pg_source_identity(id_a.clone(), 0, "t")?;
+        sessions.record_pg_source_identity(id_a.clone(), 0, "t")?;
+        sessions.record_pg_source_identity(id_b, 1, "s2.t")?;
+        let Err(err) = sessions.record_pg_source_identity(id_a, 2, "public.t") else {
+            return Err("aliased PostgreSQL source must fail".into());
+        };
+        assert!(err.contains("alias the same PostgreSQL table"), "err={err}");
+        Ok(())
+    }
 }

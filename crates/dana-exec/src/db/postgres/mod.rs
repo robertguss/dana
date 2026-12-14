@@ -7,7 +7,7 @@ mod codec_text;
 pub mod upsert;
 pub mod wire;
 
-pub use catalog::{PgIntrospectedColumn, PgIntrospectedTable};
+pub use catalog::{PgIntrospectedColumn, PgIntrospectedTable, PgTableIdentity};
 
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
@@ -52,6 +52,11 @@ impl PostgresClient {
             client.execute(&sql, &[])?;
         }
         Ok(client)
+    }
+
+    #[must_use]
+    pub fn peer_addr(&self) -> std::net::SocketAddr {
+        self.wire.peer_addr()
     }
 
     #[must_use]

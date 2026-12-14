@@ -5,6 +5,24 @@ use crate::db::postgres::codec::{native_type_from_pg_oid, oid, oid_matches_nativ
 use crate::db::{SqlParam, split_pg_table_ref};
 use dana_core::host::lock::{EntryLock, NativeType};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PgTableIdentity {
+    pub peer: (IpAddr, u16),
+    pub db_oid: i64,
+    pub rel_oid: i64,
+}
+
+fn canonical_peer(addr: SocketAddr) -> (IpAddr, u16) {
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) if v4.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        other => other,
+    };
+    (ip, addr.port())
+}
 
 #[derive(Debug)]
 struct PgLiveCol {
@@ -43,6 +61,15 @@ pub struct PgIntrospectedTable {
 impl PostgresClient {
     pub fn verify_table_lock(&mut self, table: &str, lock: &EntryLock) -> Result<(), String> {
         self.verify_table_lock_inner(table, lock, PgLockMode::Read)
+            .map(|_| ())
+    }
+
+    pub fn verify_table_lock_with_identity(
+        &mut self,
+        table: &str,
+        lock: &EntryLock,
+    ) -> Result<PgTableIdentity, String> {
+        self.verify_table_lock_inner(table, lock, PgLockMode::Read)
     }
 
     pub fn verify_table_lock_for_upsert(
@@ -52,6 +79,7 @@ impl PostgresClient {
         write_cols: &[String],
     ) -> Result<(), String> {
         self.verify_table_lock_inner(table, lock, PgLockMode::Upsert { write_cols })
+            .map(|_| ())
     }
 
     fn verify_table_lock_inner(
@@ -59,8 +87,9 @@ impl PostgresClient {
         table: &str,
         lock: &EntryLock,
         mode: PgLockMode<'_>,
-    ) -> Result<(), String> {
-        let (table_oid, relkind) = self.resolve_table_oid_and_kind(table)?;
+    ) -> Result<PgTableIdentity, String> {
+        let (identity, relkind) = self.resolve_table_identity_and_kind(table)?;
+        let table_oid = identity.rel_oid;
         if matches!(mode, PgLockMode::Upsert { .. }) && !matches!(relkind.as_str(), "r" | "p") {
             return Err(format!(
                 "PostgreSQL db_upsert target '{table}' is a view or materialized view (read-only)"
@@ -221,7 +250,7 @@ impl PostgresClient {
                 }
             }
         }
-        Ok(())
+        Ok(identity)
     }
 
     pub fn introspect_tables(
@@ -360,13 +389,18 @@ impl PostgresClient {
         Ok(tables)
     }
 
-    fn resolve_table_oid_and_kind(&mut self, table: &str) -> Result<(i64, String), String> {
-        let mut found: Vec<(i64, String)> = Vec::new();
+    fn resolve_table_identity_and_kind(
+        &mut self,
+        table: &str,
+    ) -> Result<(PgTableIdentity, String), String> {
+        let peer = canonical_peer(self.peer_addr());
+        let mut found: Vec<(PgTableIdentity, String)> = Vec::new();
         match split_pg_table_ref(table) {
             (Some(schema), name) => {
-                let sql = "SELECT c.oid::bigint, c.relkind::text \
+                let sql = "SELECT d.oid::bigint, c.oid::bigint, c.relkind::text \
                            FROM pg_catalog.pg_class c \
                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                           JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() \
                            WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm')";
                 self.query_rows_text(
                     sql,
@@ -375,29 +409,50 @@ impl PostgresClient {
                         SqlParam::Text(name.to_owned()),
                     ],
                     |_, cells| {
-                        if cells.len() >= 2 {
-                            let oid = decode_utf8(cells[0])?
+                        if cells.len() >= 3 {
+                            let db_oid = decode_utf8(cells[0])?
+                                .parse::<i64>()
+                                .map_err(|_| "invalid database oid integer".to_owned())?;
+                            let rel_oid = decode_utf8(cells[1])?
                                 .parse::<i64>()
                                 .map_err(|_| "invalid oid integer".to_owned())?;
-                            let relkind = decode_utf8(cells[1])?;
-                            found.push((oid, relkind));
+                            let relkind = decode_utf8(cells[2])?;
+                            found.push((
+                                PgTableIdentity {
+                                    peer,
+                                    db_oid,
+                                    rel_oid,
+                                },
+                                relkind,
+                            ));
                         }
                         Ok(())
                     },
                 )?;
             }
             (None, name) => {
-                let sql = "SELECT c.oid::bigint, c.relkind::text \
+                let sql = "SELECT d.oid::bigint, c.oid::bigint, c.relkind::text \
                            FROM pg_catalog.pg_class c \
+                           JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() \
                            WHERE pg_catalog.pg_table_is_visible(c.oid) \
                              AND c.relname = $1 AND c.relkind IN ('r', 'p', 'v', 'm')";
                 self.query_rows_text(sql, &[SqlParam::Text(name.to_owned())], |_, cells| {
-                    if cells.len() >= 2 {
-                        let oid = decode_utf8(cells[0])?
+                    if cells.len() >= 3 {
+                        let db_oid = decode_utf8(cells[0])?
+                            .parse::<i64>()
+                            .map_err(|_| "invalid database oid integer".to_owned())?;
+                        let rel_oid = decode_utf8(cells[1])?
                             .parse::<i64>()
                             .map_err(|_| "invalid oid integer".to_owned())?;
-                        let relkind = decode_utf8(cells[1])?;
-                        found.push((oid, relkind));
+                        let relkind = decode_utf8(cells[2])?;
+                        found.push((
+                            PgTableIdentity {
+                                peer,
+                                db_oid,
+                                rel_oid,
+                            },
+                            relkind,
+                        ));
                     }
                     Ok(())
                 })?;

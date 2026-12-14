@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
-use dana_core::host::policy::Policy;
+mod common;
+
+use common::EphemeralPostgres;
+use dana_core::host::lock::parse_lock;
+use dana_core::host::policy::{Policy, parse_policy};
 use dana_core::ir::sha256::{hmac_sha256, sha256};
 use dana_core::ir::{Base, Payload};
+use dana_exec::db::postgres::PostgresClient;
 use dana_exec::db::postgres::auth::{
     base64_decode, base64_encode, parse_scram_server_first, scram_pbkdf2_hmac_sha256,
     verify_scram_server_final,
@@ -15,8 +20,9 @@ use dana_exec::db::postgres::wire::{
 };
 use dana_exec::db::{SslMode, parse_postgres_uri, redact_uri_credentials};
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::runtime::RunConfig;
+use dana_exec::runtime::{RunConfig, run_with_config};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
 
 #[test]
@@ -224,5 +230,136 @@ fn codec_adversarial_edge_cases() -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         parse_postgres_uri("postgres://alice@db.internal:5433/warehouse?io_timeout=abc").is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn postgres_source_aliasing_search_path_and_default_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(pg) = EphemeralPostgres::start_or_skip().map_err(std::io::Error::other)? else {
+        return Ok(());
+    };
+    let base_uri = pg.uri_verify_full();
+    let mut client = PostgresClient::connect(&parse_postgres_uri(&base_uri)?)?;
+    client.execute("CREATE SCHEMA s1", &[])?;
+    client.execute("CREATE SCHEMA s2", &[])?;
+    client.execute(
+        "CREATE TABLE public.t (id BIGINT PRIMARY KEY NOT NULL)",
+        &[],
+    )?;
+    client.execute("INSERT INTO public.t VALUES (1)", &[])?;
+    client.execute("CREATE TABLE s1.t (id BIGINT PRIMARY KEY NOT NULL)", &[])?;
+    client.execute("INSERT INTO s1.t VALUES (10)", &[])?;
+    client.execute(
+        "CREATE TABLE s2.only_s2 (id BIGINT PRIMARY KEY NOT NULL)",
+        &[],
+    )?;
+    client.execute("INSERT INTO s2.only_s2 VALUES (20)", &[])?;
+
+    let dir = std::env::temp_dir().join(format!("dana-pg-alias-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+
+    let job_def = dir.join("alias_default.dana");
+    fs::write(
+        &job_def,
+        br#"
+schema R { id: Int key(.id) }
+source a = db(Store, "t") as R
+source b = db(Store, "public.t") as R
+pipeline ca = a |> summarize(n: count())
+pipeline cb = b |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+    )?;
+    let pol_def =
+        parse_policy(b"allow read db Store \"t\" []\nallow read db Store \"public.t\" []\n")
+            .map_err(|e| e.to_string())?;
+    let lock_def = parse_lock(
+        b"database Store postgres\ntable \"public.t\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\ntable \"t\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut dbs = BTreeMap::new();
+    dbs.insert("Store".to_owned(), base_uri.clone());
+    let cfg_def = RunConfig {
+        file: job_def.clone(),
+        policy: pol_def.clone(),
+        lock: Some(lock_def.clone()),
+        root: None,
+        db_bindings: dbs,
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    let Err(err_def) = run_with_config(&cfg_def) else {
+        return Err("default search_path alias t vs public.t must fail".into());
+    };
+    assert!(
+        err_def.contains("alias the same PostgreSQL table"),
+        "err={err_def}"
+    );
+
+    let sp_s1_s2 = format!("{base_uri}&search_path=s1,s2");
+    let mut dbs_ok = BTreeMap::new();
+    dbs_ok.insert("Store".to_owned(), sp_s1_s2.clone());
+    let cfg_distinct = RunConfig {
+        file: job_def,
+        policy: pol_def,
+        lock: Some(lock_def),
+        root: None,
+        db_bindings: dbs_ok,
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    let out_distinct = run_with_config(&cfg_distinct)?;
+    assert!(out_distinct.contains("2"), "out={out_distinct}");
+
+    let job_sp = dir.join("alias_search_path.dana");
+    fs::write(
+        &job_sp,
+        br#"
+schema R { id: Int key(.id) }
+source a = db(Store, "only_s2") as R
+source b = db(Store, "s2.only_s2") as R
+pipeline ca = a |> summarize(n: count())
+pipeline cb = b |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+    )?;
+    let pol_sp = parse_policy(
+        b"allow read db Store \"only_s2\" []\nallow read db Store \"s2.only_s2\" []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let lock_sp = parse_lock(
+        b"database Store postgres\ntable \"only_s2\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\ntable \"s2.only_s2\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut dbs_sp = BTreeMap::new();
+    dbs_sp.insert("Store".to_owned(), sp_s1_s2);
+    let cfg_sp = RunConfig {
+        file: job_sp,
+        policy: pol_sp,
+        lock: Some(lock_sp),
+        root: None,
+        db_bindings: dbs_sp,
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    let Err(err_sp) = run_with_config(&cfg_sp) else {
+        return Err("multi-schema search_path alias only_s2 vs s2.only_s2 must fail".into());
+    };
+    assert!(
+        err_sp.contains("alias the same PostgreSQL table"),
+        "err={err_sp}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

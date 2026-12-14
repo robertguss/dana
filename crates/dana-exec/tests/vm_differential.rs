@@ -125,24 +125,10 @@ pub(crate) fn assert_three_way_outcome(
 
     let o_res = oracle::eval(req.clone());
     let o_wire = String::from_utf8(encode(&o_res))?;
-    let expected_exit = if matches!(o_res, dana_core::ir::Result::Error(..)) {
-        1
-    } else {
-        0
-    };
-    assert_eq!(
-        lean_out.status.code(),
-        Some(expected_exit),
-        "Lean exit status mismatch on request:\n{}",
-        req.render()
-    );
-    assert_eq!(
-        lean_stdout,
-        o_wire,
-        "Lean != Oracle on request:\n{}",
-        req.render()
-    );
-    let mut final_err = None;
+    let expected_exit = i32::from(matches!(o_res, dana_core::ir::Result::Error(..)));
+    assert_eq!(lean_out.status.code(), Some(expected_exit));
+    assert_eq!(lean_stdout, o_wire, "Lean != Oracle:\n{}", req.render());
+    let mut final_err: Option<(FailureStage, Code)> = None;
     for batch_size in [2048, 3] {
         let outcome = live_fixture_result(req, batch_size);
         match (&o_res, outcome) {
@@ -154,6 +140,9 @@ pub(crate) fn assert_three_way_outcome(
             }
             (dana_core::ir::Result::Error(expected, _), Err((stage, actual))) => {
                 assert_eq!(*expected, actual);
+                if let Some(prev) = final_err {
+                    assert_eq!(prev, (stage, *expected));
+                }
                 final_err = Some((stage, *expected));
             }
             _ => {

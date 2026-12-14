@@ -338,6 +338,9 @@ fn persisted_file_and_secondary_key_soundness_rejects_laundering() -> Result<(),
         b"
 allow read file \"in.csv\" [secret]
 allow write file \"stage.parquet\" [secret]
+allow export file \"stage.parquet\" [secret]
+allow write file \"stage_ok.parquet\" [secret]
+allow export file \"stage_ok.parquet\" [secret]
 allow read file \"stage.csv\" [secret]
 allow write file \"pub.csv\" []
 allow read db Store \"src\" []
@@ -395,6 +398,12 @@ file \"stage.parquet\" {
   id: bigint []
   sec: bigint [secret]
 }
+file \"stage_ok.parquet\" {
+  row [secret]
+  order [secret]
+  id: bigint []
+  sec: bigint [secret]
+}
 ",
     )
     .map_err(|e| e.to_string())?;
@@ -405,10 +414,26 @@ source s = file("in.csv") as In
 pipeline f = s.ok |> where(.sec == 1)
 sink out = file("stage.parquet", private: true, allows: [secret]) from f
 "#;
-    let Err(err1) = dana_core::frontend::check_source(launder_file, &pol, Some(&lock)) else {
+    let Err(err1) =
+        dana_core::frontend::check_source_with_export(launder_file, &pol, Some(&lock), true)
+    else {
         return Err("file sink must not inflate row floor from column tags".into());
     };
     assert_eq!(err1.code, "E0203");
+    assert!(
+        err1.message.contains("exceed locked file floor"),
+        "expected locked-file floor diagnostic, got: {}",
+        err1.message
+    );
+
+    let launder_file_ok = br#"
+schema In { id: Int sec: Int [secret] }
+source s = file("in.csv") as In
+pipeline f = s.ok |> where(.sec == 1)
+sink out = file("stage_ok.parquet", private: true, allows: [secret]) from f
+"#;
+    dana_core::frontend::check_source_with_export(launder_file_ok, &pol, Some(&lock), true)
+        .map_err(|d| d.render(None))?;
 
     let ignore_extra = br#"
 schema IdOnly { id: Int }

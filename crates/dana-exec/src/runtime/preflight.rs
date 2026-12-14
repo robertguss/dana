@@ -192,21 +192,12 @@ pub(super) fn prepare_resources(
                             }
                         }
                         (DbBinding::PostgresUri(uri), _) => {
-                            let (norm_schema, norm_name) = match split_pg_table_ref(table) {
-                                (Some(s), t) => (Some(s.to_owned()), t.to_owned()),
-                                (None, t) => (
-                                    uri.search_path
-                                        .clone()
-                                        .or_else(|| Some("public".to_owned())),
-                                    t.to_owned(),
-                                ),
-                            };
                             let target = (
                                 uri.host.to_ascii_lowercase(),
                                 uri.port,
                                 uri.database.clone(),
-                                norm_schema,
-                                norm_name,
+                                uri.search_path.clone(),
+                                table.clone(),
                             );
                             if !source_pg_targets.insert(target) {
                                 return Err(format!(

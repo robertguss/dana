@@ -20,8 +20,12 @@ def campus(tmp, setup, timeout):
         yield {}, None
         return
 
-    candidates = sorted(Path("/usr/lib/postgresql").glob("*/bin/initdb"), reverse=True)
-    initdb = shutil.which("initdb") or next(iter(candidates), None)
+    candidates = [
+        *sorted(Path("/usr/lib/postgresql").glob("*/bin/initdb"), reverse=True),
+        *sorted(Path("/opt/homebrew/opt").glob("postgresql*/bin/initdb"), reverse=True),
+        *sorted(Path("/usr/local/opt").glob("postgresql*/bin/initdb"), reverse=True),
+    ]
+    initdb = shutil.which("initdb") or next((p for p in candidates if p.is_file()), None)
     if not initdb:
         raise FileNotFoundError("PostgreSQL initdb is required")
     tools = Path(initdb).resolve().parent
@@ -113,11 +117,13 @@ def stdout_difference(actual, expected):
 
 
 def classify_execution_failure(returncode, stderr_bytes):
-    text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    decoded = stderr_bytes.decode("utf-8", errors="replace")
+    text = decoded.strip()
     raw_first = " ".join(text.splitlines()[0].split()) if text else f"exit={returncode}"
-    first = re.sub(r"/(?:tmp|var|private|home|Users|mnt)/\S+", "<path>", raw_first)[:160]
-    low = first.lower()
-    if returncode == 0 and text:
+    scrubbed = re.sub(r"/(?:tmp|var|private|home|Users|mnt)/\S+", "<path>", raw_first)
+    first = scrubbed[:160]
+    low = decoded.lower()
+    if returncode == 0 and stderr_bytes:
         kind = "unexpected_stderr"
     elif "code=duplicate" in low or "execution error: duplicate" in low or "duplicate key" in low:
         kind = "duplicate_key"

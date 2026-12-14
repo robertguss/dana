@@ -157,6 +157,11 @@ impl PgWire {
         Ok(())
     }
 
+    #[must_use]
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.endpoint.address
+    }
+
     pub(super) fn set_query_io_timeout(&self, uri: &PostgresUri) -> Result<(), String> {
         let timeout = uri
             .io_timeout_secs
