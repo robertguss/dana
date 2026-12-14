@@ -1,6 +1,6 @@
 # Dana Guarantee Ledger
 
-This ledger describes verified code reality on `0.9.0-alpha` (with Phase 0 remediation implemented pending adversarial review and human sign-off). Each row names observed evidence and concrete open gaps. Remediation phases are locked in [ROADMAP.md](ROADMAP.md).
+This ledger describes verified code reality on `0.9.1-alpha` (Phase 0 complete). Each row names observed evidence and concrete open gaps. Remediation phases are locked in [ROADMAP.md](ROADMAP.md).
 
 | Claim | Verified evidence | Boundary or open gap |
 |---|---|---|
