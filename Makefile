@@ -19,7 +19,7 @@ check-env:
 		pg_found=0; \
 		old_ifs="$$IFS"; IFS=:; \
 		for d in $$PATH; do \
-			if [ -x "$$d/initdb" ] && [ -x "$$d/pg_ctl" ] && [ -x "$$d/postgres" ]; then \
+			if [ -f "$$d/initdb" ] && [ -x "$$d/initdb" ] && [ -f "$$d/pg_ctl" ] && [ -x "$$d/pg_ctl" ] && [ -f "$$d/postgres" ] && [ -x "$$d/postgres" ]; then \
 				pg_found=1; \
 				break; \
 			fi; \
@@ -27,7 +27,7 @@ check-env:
 		IFS="$$old_ifs"; \
 		if [ "$$pg_found" != "1" ]; then \
 			for d in /usr/lib/postgresql/*/bin /opt/homebrew/opt/postgresql*/bin /usr/local/opt/postgresql*/bin /Applications/Postgres.app/Contents/Versions/latest/bin; do \
-				if [ -x "$$d/initdb" ] && [ -x "$$d/pg_ctl" ] && [ -x "$$d/postgres" ]; then \
+				if [ -f "$$d/initdb" ] && [ -x "$$d/initdb" ] && [ -f "$$d/pg_ctl" ] && [ -x "$$d/pg_ctl" ] && [ -f "$$d/postgres" ] && [ -x "$$d/postgres" ]; then \
 					pg_found=1; \
 					break; \
 				fi; \

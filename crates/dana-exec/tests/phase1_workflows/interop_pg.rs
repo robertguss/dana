@@ -330,7 +330,28 @@ const WF_A_POLICY: &[u8] = br#"allow read db InstPg "orders_wide" []
 allow read db InstPg "active_orders_v" []
 "#;
 
-const WF_A_JOB: &str = r#"schema OrderRow {
+const WF_A_TBL_JOB: &str = r#"schema OrderRow {
+  id: Text
+  created_at: Timestamp
+  amount: Int
+  key(.id)
+}
+source orders = db(InstPg, "orders_wide") as OrderRow
+pipeline p_tbl = orders |> where(.amount >= 100) |> sort(asc(.id))
+sink out_tbl = stdout from p_tbl
+"#;
+
+const WF_A_VIEW_JOB: &str = r#"schema ViewOrder {
+  id: Text?
+  created_at: Timestamp?
+  amount: Int?
+}
+source active_v = db(InstPg, "active_orders_v") as ViewOrder
+pipeline p_vw = active_v |> summarize(n: count(), total: sum(.amount))
+sink out_vw = stdout from p_vw
+"#;
+
+const WF_A_COMBINED_JOB: &str = r#"schema OrderRow {
   id: Text
   created_at: Timestamp
   amount: Int
@@ -353,9 +374,15 @@ sink out_vw = stdout from p_vw
 fn workflow_a_postgres_wide_tables_views_uuid_naive_timestamp() -> Result<(), Box<dyn Error>> {
     let lock = parse_lock(WF_A_LOCK)?;
     let policy = parse_policy(WF_A_POLICY)?;
-    let unit = check_source(WF_A_JOB.as_bytes(), &policy, Some(&lock))
-        .map_err(|d| d.render(Some(WF_A_JOB)))?;
-    assert_eq!(unit.program.sinks.len(), 2);
+    let tbl_unit = check_source(WF_A_TBL_JOB.as_bytes(), &policy, Some(&lock))
+        .map_err(|d| d.render(Some(WF_A_TBL_JOB)))?;
+    assert_eq!(tbl_unit.program.sinks.len(), 1);
+    let vw_unit = check_source(WF_A_VIEW_JOB.as_bytes(), &policy, Some(&lock))
+        .map_err(|d| d.render(Some(WF_A_VIEW_JOB)))?;
+    assert_eq!(vw_unit.program.sinks.len(), 1);
+    let comb_unit = check_source(WF_A_COMBINED_JOB.as_bytes(), &policy, Some(&lock))
+        .map_err(|d| d.render(Some(WF_A_COMBINED_JOB)))?;
+    assert_eq!(comb_unit.program.sinks.len(), 2);
 
     let Some(pg) = EphemeralPostgres::start_or_skip()? else {
         return Ok(());
@@ -399,10 +426,10 @@ fn workflow_a_postgres_wide_tables_views_uuid_naive_timestamp() -> Result<(), Bo
     assert!(synced_lock.lookup_db("InstPg", "active_orders_v").is_some());
 
     let dir = TempDir::new("workflow_a_pg")?;
-    let job_path = dir.0.join("wf_a.dana");
-    fs::write(&job_path, WF_A_JOB)?;
+    let tbl_path = dir.0.join("wf_a_tbl.dana");
+    fs::write(&tbl_path, WF_A_TBL_JOB)?;
     let cfg = RunConfig {
-        file: job_path,
+        file: tbl_path,
         policy,
         lock: Some(lock),
         root: None,
@@ -416,7 +443,33 @@ fn workflow_a_postgres_wide_tables_views_uuid_naive_timestamp() -> Result<(), Bo
     let vm = run_with_config_opts(&cfg, false)?;
     assert_eq!(pushed, vm);
     assert!(pushed.contains("00000000-0000-0000-0000-000000000001,2026-01-15T08:30:00.125Z,120"));
-    assert!(pushed.contains("2,400"), "{pushed}");
+
+    let vw_path = dir.0.join("wf_a_vw.dana");
+    fs::write(&vw_path, WF_A_VIEW_JOB)?;
+    let vw_cfg = RunConfig {
+        file: vw_path,
+        ..cfg.clone()
+    };
+    let vw_pushed = run_with_config_opts(&vw_cfg, true)?;
+    let vw_vm = run_with_config_opts(&vw_cfg, false)?;
+    assert_eq!(vw_pushed, vw_vm);
+    assert!(vw_pushed.contains("2,400"), "{vw_pushed}");
+
+    let comb_path = dir.0.join("wf_a_combined.dana");
+    fs::write(&comb_path, WF_A_COMBINED_JOB)?;
+    let comb_cfg = RunConfig {
+        file: comb_path,
+        ..cfg
+    };
+    for pushdown in [true, false] {
+        let err = run_with_config_opts(&comb_cfg, pushdown)
+            .err()
+            .ok_or("reading base table and view over it in one job must fail")?;
+        assert!(
+            err.contains("alias the same PostgreSQL table"),
+            "pushdown={pushdown} err={err}"
+        );
+    }
     Ok(())
 }
 

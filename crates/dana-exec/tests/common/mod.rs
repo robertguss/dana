@@ -231,25 +231,39 @@ fn escape_pg_conf(path: &Path) -> String {
     path.display().to_string().replace('\'', "''")
 }
 
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn push_pg_opt_dirs(parent: &str, dirs: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(parent) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("postgresql"))
+            .map(|e| e.path().join("bin"))
+            .collect();
+        versions.sort();
+        versions.reverse();
+        dirs.extend(versions);
+    }
+}
+
 fn locate_pg_binaries() -> Option<(PathBuf, PathBuf)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_os) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&path_os));
     }
-    for candidate in [
-        "/opt/homebrew/opt/postgresql@18/bin",
-        "/opt/homebrew/opt/postgresql@17/bin",
-        "/opt/homebrew/opt/postgresql@16/bin",
-        "/opt/homebrew/opt/postgresql@15/bin",
-        "/opt/homebrew/opt/postgresql/bin",
-        "/usr/local/opt/postgresql@18/bin",
-        "/usr/local/opt/postgresql@17/bin",
-        "/usr/local/opt/postgresql@16/bin",
-        "/usr/local/opt/postgresql/bin",
+    push_pg_opt_dirs("/opt/homebrew/opt", &mut dirs);
+    push_pg_opt_dirs("/usr/local/opt", &mut dirs);
+    dirs.push(PathBuf::from(
         "/Applications/Postgres.app/Contents/Versions/latest/bin",
-    ] {
-        dirs.push(PathBuf::from(candidate));
-    }
+    ));
     if let Ok(entries) = fs::read_dir("/usr/lib/postgresql") {
         let mut versions: Vec<PathBuf> = entries
             .filter_map(Result::ok)
@@ -263,7 +277,10 @@ fn locate_pg_binaries() -> Option<(PathBuf, PathBuf)> {
         let initdb = d.join("initdb");
         let pg_ctl = d.join("pg_ctl");
         let postgres = d.join("postgres");
-        if initdb.is_file() && pg_ctl.is_file() && postgres.is_file() {
+        if is_executable_file(&initdb)
+            && is_executable_file(&pg_ctl)
+            && is_executable_file(&postgres)
+        {
             return Some((initdb, pg_ctl));
         }
     }
