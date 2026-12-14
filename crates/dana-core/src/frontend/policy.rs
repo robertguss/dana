@@ -7,10 +7,10 @@ use crate::{
     discover::catalog::entry_tags_within_grant,
     host::lock::{DbEngine, EntryLock, SchemaLock},
     ir::{
-        Adapter, Context, Destination, Grant, Label, Program, Risk, Target, Trust, Wire,
+        Adapter, Base, Context, Destination, Grant, Label, Program, Risk, Target, Trust, Wire,
         check::{CheckErr, NodeId},
         hex,
-        integrity::sink_residual_outcome,
+        integrity::{delimited, sink_residual_outcome},
         release::is_certified_person_id,
     },
 };
@@ -39,7 +39,6 @@ pub fn verify_destination_locks(
             .get(idx)
             .or_else(|| checked.meta.sink_spans.get(idx))
             .copied();
-        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan);
         match &s.ty.0 {
             Destination::Stdout => continue,
             Destination::File(path, ..) => {
@@ -88,7 +87,6 @@ pub fn verify_destination_locks(
                         ),
                     ));
                 }
-                check_db_upsert_lock(p, s, &outcome, lock, span)?;
             }
             Destination::File(path, _, _) => {
                 if let Some(lk) = lock
@@ -105,13 +103,78 @@ pub fn verify_destination_locks(
                             ),
                         ));
                     }
-                    check_locked_file_sink(p, s, path, &outcome, dest_lock, span)?;
+                }
+            }
+            Destination::Stdout => {}
+        }
+    }
+
+    let any_untrusted_upsert_key = p.sinks.iter().any(|s| {
+        if let Destination::DbUpsert(conn, table, _) = &s.ty.0
+            && let Some(dest_lock) = lock.and_then(|lk| lk.lookup_db(conn, table))
+        {
+            upsert_has_untrusted_unique_key(&s.ty.1, dest_lock)
+        } else {
+            false
+        }
+    });
+    let job_ctrl = if crate::ir::integrity::control_trusted(p) && !any_untrusted_upsert_key {
+        Trust::Trusted
+    } else {
+        Trust::Untrusted
+    };
+
+    for (idx, s) in p.sinks.iter().enumerate() {
+        let span = checked.meta.sink_spans.get(idx).copied();
+        let dest_span = checked
+            .meta
+            .sink_dest_spans
+            .get(idx)
+            .or_else(|| checked.meta.sink_spans.get(idx))
+            .copied();
+        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan);
+        match &s.ty.0 {
+            Destination::DbUpsert(_, _, _) => {
+                check_db_upsert_lock(p, s, &outcome, job_ctrl, lock, span)?;
+            }
+            Destination::File(path, _, sanitize) => {
+                if delimited(path)
+                    && !*sanitize
+                    && job_ctrl == Trust::Untrusted
+                    && s.ty.1.fields.iter().any(|f| f.ty.base == Base::Text)
+                {
+                    return Err(Diagnostic::new(
+                        "E0202",
+                        dest_span,
+                        format!(
+                            "unsanitized delimited sink '{path}' depends on untrusted control flow or unvalidated failures"
+                        ),
+                    )
+                    .with_hint("add sanitize_formulas: true on the delimited file sink"));
+                }
+                if let Some(lk) = lock
+                    && let Some(dest_lock) = lk.lookup_file(path)
+                {
+                    check_locked_file_sink(p, s, path, &outcome, job_ctrl, dest_lock, span)?;
                 }
             }
             Destination::Stdout => {}
         }
     }
     Ok(())
+}
+
+fn upsert_has_untrusted_unique_key(input: &crate::ir::TableTy, dest_lock: &EntryLock) -> bool {
+    dest_lock.keys.iter().any(|lk| {
+        lk.iter().any(|col| {
+            input
+                .field(col)
+                .is_ok_and(|f| f.label.trust == Trust::Untrusted)
+                || dest_lock
+                    .col(col)
+                    .is_none_or(|c| c.effective_trust() == Trust::Untrusted)
+        })
+    })
 }
 
 fn dest_lock_visible_to_grants(ctx: &Context, target: &Target, dest_lock: &EntryLock) -> bool {
@@ -241,6 +304,7 @@ fn check_db_upsert_lock(
     program: &Program,
     sink: &crate::ir::Sink,
     outcome: &Label,
+    ctrl: Trust,
     lock: Option<&SchemaLock>,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
@@ -286,21 +350,6 @@ fn check_db_upsert_lock(
         ));
     }
 
-    let secondary_key_untrusted = dest_lock.keys.iter().any(|lk| {
-        lk.iter().any(|col| {
-            input
-                .field(col)
-                .is_ok_and(|f| f.label.trust == Trust::Untrusted)
-                || dest_lock
-                    .col(col)
-                    .is_none_or(|c| c.effective_trust() == Trust::Untrusted)
-        })
-    });
-    let ctrl = if crate::ir::integrity::control_trusted(program) && !secondary_key_untrusted {
-        Trust::Trusted
-    } else {
-        Trust::Untrusted
-    };
     if !input.membership.join(outcome).within(&dest_lock.row) {
         return Err(Diagnostic::new(
             "E0203",
@@ -382,16 +431,12 @@ fn check_locked_file_sink(
     sink: &crate::ir::Sink,
     path: &str,
     outcome: &Label,
+    ctrl: Trust,
     dest_lock: &EntryLock,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
     let input = &sink.ty.1;
     let plan_idx = sink.plan;
-    let ctrl = if crate::ir::integrity::control_trusted(program) {
-        Trust::Trusted
-    } else {
-        Trust::Untrusted
-    };
     if !input.membership.join(outcome).within(&dest_lock.row) {
         return Err(Diagnostic::new(
             "E0203",

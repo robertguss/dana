@@ -544,5 +544,75 @@ sink out = stdout from p
         !mp_err.contains("hidden_host_dir_999"),
         "missing policy error leaked host path: {mp_err}"
     );
+
+    let bad_codec = super::run_cmd(
+        &[
+            "run",
+            "--parquet-compression",
+            "postgres://test:REDACTION_FIXTURE@localhost/example",
+            "bt.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!bad_codec.status.success());
+    let bc_err = String::from_utf8_lossy(&bad_codec.stderr);
+    assert!(
+        !bc_err.to_ascii_lowercase().contains("redaction_fixture"),
+        "parquet compression error leaked URI credentials: {bc_err}"
+    );
+    assert!(
+        bc_err.contains("[REDACTED:secret]"),
+        "expected redacted marker in parquet compression error: {bc_err}"
+    );
+
+    let extra_uk_db = dir.path.join("extra_uk.db");
+    {
+        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+            extra_uk_db.to_str().ok_or("utf8")?,
+            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE src (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);
+             INSERT INTO src (id, note) VALUES (1, 'a');
+             CREATE TABLE dst (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL UNIQUE);",
+        )?;
+    }
+    std::fs::write(
+        dir.path.join("uk.policy"),
+        "allow read db Store \"src\" []\nallow write db Store \"dst\" []\n",
+    )?;
+    std::fs::write(
+        dir.path.join("uk.lock"),
+        "database Store sqlite\ntable \"dst\" {\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}\ntable \"src\" {\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}\n",
+    )?;
+    std::fs::write(
+        dir.path.join("uk.dana"),
+        br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+sink out = db_upsert(Store, "dst", key: .id, allows: []) from s
+"#,
+    )?;
+    let uk_run = super::run_cmd(
+        &[
+            "run",
+            "--policy",
+            "uk.policy",
+            "--lock",
+            "uk.lock",
+            "--db",
+            &format!("Store={}", extra_uk_db.display()),
+            "uk.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!uk_run.status.success());
+    let uk_err = String::from_utf8_lossy(&uk_run.stderr);
+    assert!(
+        uk_err.contains("unique constraint (note) absent from schema.lock"),
+        "extra live SQLite UNIQUE constraint must fail upsert lock verification: {uk_err}"
+    );
     Ok(())
 }

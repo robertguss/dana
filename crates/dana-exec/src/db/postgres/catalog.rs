@@ -5,23 +5,18 @@ use crate::db::postgres::codec::{native_type_from_pg_oid, oid, oid_matches_nativ
 use crate::db::{SqlParam, split_pg_table_ref};
 use dana_core::host::lock::{EntryLock, NativeType};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PgClusterId {
+    SystemIdentifier(String),
+    Unknown,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PgTableIdentity {
-    pub peer: (IpAddr, u16),
+    pub cluster: PgClusterId,
     pub db_oid: i64,
     pub rel_oid: i64,
-}
-
-fn canonical_peer(addr: SocketAddr) -> (IpAddr, u16) {
-    let ip = match addr.ip() {
-        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        IpAddr::V4(v4) if v4.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        other => other,
-    };
-    (ip, addr.port())
 }
 
 #[derive(Debug)]
@@ -191,19 +186,23 @@ impl PostgresClient {
             }
         }
 
-        if !lock.keys.is_empty() {
+        let is_upsert = matches!(mode, PgLockMode::Upsert { .. });
+        if !lock.keys.is_empty() || is_upsert {
+            let locked_sets: Vec<BTreeSet<String>> = lock
+                .keys
+                .iter()
+                .map(|k| k.iter().cloned().collect())
+                .collect();
             let mut unique_sets: Vec<BTreeSet<String>> = Vec::new();
-            let idx_sql = "SELECT i.indkey::text, i.indnkeyatts \
+            let idx_sql = "SELECT i.indkey::text, i.indnkeyatts, i.indimmediate, \
+                                  (i.indpred IS NOT NULL), (i.indexprs IS NOT NULL) \
                            FROM pg_catalog.pg_index i \
                            WHERE i.indrelid = $1::oid \
                              AND i.indisunique \
                              AND i.indisvalid \
-                             AND i.indisready \
-                             AND i.indimmediate \
-                             AND i.indpred IS NULL \
-                             AND i.indexprs IS NULL";
+                             AND i.indisready";
             self.query_rows_text(idx_sql, &[SqlParam::Int(table_oid)], |_, cells| {
-                if cells.len() >= 2
+                if cells.len() >= 5
                     && let Some(raw) = cells[0]
                     && let Some(raw_nkey) = cells[1]
                 {
@@ -213,6 +212,9 @@ impl PostgresClient {
                         .map_err(|_| "invalid UTF-8 in pg_index.indnkeyatts".to_owned())?
                         .parse::<usize>()
                         .map_err(|_| "invalid pg_index.indnkeyatts".to_owned())?;
+                    let immediate = matches!(decode_utf8(cells[2])?.as_str(), "t" | "true");
+                    let has_pred = matches!(decode_utf8(cells[3])?.as_str(), "t" | "true");
+                    let has_expr = matches!(decode_utf8(cells[4])?.as_str(), "t" | "true");
                     let mut cols = BTreeSet::new();
                     let mut valid = nkey > 0;
                     let mut seen_toks = 0usize;
@@ -233,8 +235,20 @@ impl PostgresClient {
                             break;
                         }
                     }
-                    if valid && seen_toks == nkey && cols.len() == nkey {
+                    let modelable =
+                        immediate && !has_pred && !has_expr && valid && seen_toks == nkey && cols.len() == nkey;
+                    if modelable {
+                        if is_upsert && !locked_sets.contains(&cols) {
+                            let names = cols.iter().cloned().collect::<Vec<_>>().join(", ");
+                            return Err(format!(
+                                "PostgreSQL db_upsert target '{table}' has unique constraint ({names}) absent from schema.lock"
+                            ));
+                        }
                         unique_sets.push(cols);
+                    } else if is_upsert {
+                        return Err(format!(
+                            "PostgreSQL db_upsert target '{table}' has an unmodelled unique constraint absent from schema.lock"
+                        ));
                     }
                 }
                 Ok(())
@@ -393,7 +407,7 @@ impl PostgresClient {
         &mut self,
         table: &str,
     ) -> Result<(PgTableIdentity, String), String> {
-        let peer = canonical_peer(self.peer_addr());
+        let cluster = self.cluster_id().clone();
         let mut found: Vec<(PgTableIdentity, String)> = Vec::new();
         match split_pg_table_ref(table) {
             (Some(schema), name) => {
@@ -419,7 +433,7 @@ impl PostgresClient {
                             let relkind = decode_utf8(cells[2])?;
                             found.push((
                                 PgTableIdentity {
-                                    peer,
+                                    cluster: cluster.clone(),
                                     db_oid,
                                     rel_oid,
                                 },
@@ -447,7 +461,7 @@ impl PostgresClient {
                         let relkind = decode_utf8(cells[2])?;
                         found.push((
                             PgTableIdentity {
-                                peer,
+                                cluster: cluster.clone(),
                                 db_oid,
                                 rel_oid,
                             },

@@ -2,6 +2,7 @@
 
 use crate::runtime::args::load_host_policy_and_lock;
 use dana_core::discover::catalog::entry_tags_within_grant;
+use dana_core::firewall::FirewallRules;
 use dana_core::frontend::format_source;
 use dana_core::frontend::lexer::{TokenKind, lex};
 use dana_core::frontend::resolve::BUILTIN_TAGS;
@@ -72,14 +73,17 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
                     return Err("duplicate --name flag".into());
                 }
                 if !is_valid_schema_ident(val) {
-                    return Err(format!("invalid schema name '{}'", sanitize_display(val)));
+                    return Err(format!(
+                        "invalid schema name '{}'",
+                        FirewallRules::<Vec<u8>>::default().scrub_error(val)
+                    ));
                 }
                 schema_name = Some(val.clone());
             }
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for dana infer-schema",
-                    sanitize_display(arg)
+                    FirewallRules::<Vec<u8>>::default().scrub_error(arg)
                 ));
             }
             arg => positionals.push(arg.to_owned()),
@@ -92,7 +96,7 @@ pub fn parse_infer_schema_args(rest: &[String]) -> Result<InferSchemaConfig, Str
             if !is_ident(conn) {
                 return Err(format!(
                     "invalid database identifier '{}'",
-                    sanitize_display(conn)
+                    FirewallRules::<Vec<u8>>::default().scrub_error(conn)
                 ));
             }
             InferTarget::Db {

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::db::postgres::{
-    PgTableIdentity, PostgresClient, admit_postgres_source_in_tx, query_postgres_source_in_tx,
-    query_postgres_sql_group_in_tx,
+    PgClusterId, PgTableIdentity, PostgresClient, admit_postgres_source_in_tx,
+    query_postgres_source_in_tx, query_postgres_sql_group_in_tx,
 };
 use crate::db::sqlite::{
     admit_sqlite_source_in_tx, decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
@@ -27,7 +27,7 @@ enum ReadSession {
         verified: BTreeSet<(String, String)>,
     },
     Postgres {
-        client: PostgresClient,
+        client: Box<PostgresClient>,
         verified: BTreeMap<(String, String), PgTableIdentity>,
     },
 }
@@ -48,9 +48,10 @@ impl ReadSession {
             }
             DbBinding::PostgresUri(uri) => {
                 let mut client = PostgresClient::connect(uri)?;
+                client.init_cluster_id();
                 client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &[])?;
                 Ok(Self::Postgres {
-                    client,
+                    client: Box::new(client),
                     verified: BTreeMap::new(),
                 })
             }
@@ -137,7 +138,17 @@ fn session<'a>(
 pub(crate) struct DbReadSessions {
     sessions: RefCell<BTreeMap<SessionKey, ReadSession>>,
     admitted: RefCell<BTreeSet<usize>>,
-    pg_source_identities: RefCell<BTreeMap<PgTableIdentity, usize>>,
+    pg_source_identities: RefCell<Vec<(PgTableIdentity, usize)>>,
+}
+
+fn pg_identities_may_alias(a: &PgTableIdentity, b: &PgTableIdentity) -> bool {
+    if a.db_oid != b.db_oid || a.rel_oid != b.rel_oid {
+        return false;
+    }
+    match (&a.cluster, &b.cluster) {
+        (PgClusterId::SystemIdentifier(sa), PgClusterId::SystemIdentifier(sb)) => sa == sb,
+        _ => true,
+    }
 }
 
 pub(crate) struct DbTableTarget<'a> {
@@ -158,14 +169,19 @@ impl DbReadSessions {
             .pg_source_identities
             .try_borrow_mut()
             .map_err(|_| "re-entrant database source identity borrow".to_owned())?;
-        if let Some(&prev_idx) = ids.get(&id)
-            && prev_idx != source_idx
-        {
-            return Err(format!(
-                "multiple database sources alias the same PostgreSQL table '{table}'"
-            ));
+        for (existing, prev_idx) in ids.iter() {
+            if *prev_idx != source_idx && pg_identities_may_alias(existing, &id) {
+                return Err(format!(
+                    "multiple database sources alias the same PostgreSQL table '{table}'"
+                ));
+            }
         }
-        ids.insert(id, source_idx);
+        if !ids
+            .iter()
+            .any(|(existing, prev_idx)| *prev_idx == source_idx && *existing == id)
+        {
+            ids.push((id, source_idx));
+        }
         Ok(())
     }
 
@@ -424,30 +440,46 @@ fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn pg_source_identity_dedup_rejects_alias_and_allows_distinct_or_same_source()
     -> Result<(), String> {
         let sessions = DbReadSessions::default();
-        let peer = (IpAddr::V4(Ipv4Addr::LOCALHOST), 5432);
         let id_a = PgTableIdentity {
-            peer,
+            cluster: PgClusterId::SystemIdentifier("7123456789012345678".into()),
             db_oid: 16384,
             rel_oid: 24576,
         };
         let id_b = PgTableIdentity {
-            peer,
+            cluster: PgClusterId::SystemIdentifier("7123456789012345678".into()),
             db_oid: 16384,
             rel_oid: 24577,
+        };
+        let id_other_cluster = PgTableIdentity {
+            cluster: PgClusterId::SystemIdentifier("9876543210987654321".into()),
+            db_oid: 16384,
+            rel_oid: 24576,
+        };
+        let id_unknown = PgTableIdentity {
+            cluster: PgClusterId::Unknown,
+            db_oid: 16384,
+            rel_oid: 24576,
         };
         sessions.record_pg_source_identity(id_a.clone(), 0, "t")?;
         sessions.record_pg_source_identity(id_a.clone(), 0, "t")?;
         sessions.record_pg_source_identity(id_b, 1, "s2.t")?;
-        let Err(err) = sessions.record_pg_source_identity(id_a, 2, "public.t") else {
+        sessions.record_pg_source_identity(id_other_cluster, 2, "other.t")?;
+        let Err(err) = sessions.record_pg_source_identity(id_a, 3, "public.t") else {
             return Err("aliased PostgreSQL source must fail".into());
         };
         assert!(err.contains("alias the same PostgreSQL table"), "err={err}");
+        let Err(err_unk) = sessions.record_pg_source_identity(id_unknown, 4, "ambig.t") else {
+            return Err("unknown-cluster matching OIDs must fail conservatively".into());
+        };
+        assert!(
+            err_unk.contains("alias the same PostgreSQL table"),
+            "err={err_unk}"
+        );
         Ok(())
     }
 }

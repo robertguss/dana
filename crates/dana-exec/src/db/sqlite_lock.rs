@@ -175,7 +175,13 @@ fn verify_sqlite_table_lock_inner(
         }
     }
 
-    if !lock.keys.is_empty() {
+    let is_upsert = matches!(mode, SqliteLockMode::Upsert { .. });
+    if !lock.keys.is_empty() || is_upsert {
+        let locked_sets: Vec<BTreeSet<String>> = lock
+            .keys
+            .iter()
+            .map(|k| k.iter().cloned().collect())
+            .collect();
         let mut unique_sets: Vec<BTreeSet<String>> = Vec::new();
         let pk_cols: BTreeSet<String> = live_cols
             .iter()
@@ -183,6 +189,12 @@ fn verify_sqlite_table_lock_inner(
             .map(|c| c.name.clone())
             .collect();
         if !pk_cols.is_empty() {
+            if is_upsert && !locked_sets.contains(&pk_cols) {
+                let names = pk_cols.iter().cloned().collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "SQLite db_upsert target '{table}' has PRIMARY KEY ({names}) absent from schema.lock"
+                ));
+            }
             unique_sets.push(pk_cols);
         }
 
@@ -194,8 +206,16 @@ fn verify_sqlite_table_lock_inner(
                 let idx_name = stmt.column_text(1).map_err(map_sqlite_err)?;
                 let unique = stmt.column_int64(2) != 0;
                 let partial = stmt.column_int64(4) != 0;
-                if unique && !partial {
-                    idx_names.push(idx_name);
+                if unique {
+                    if partial {
+                        if is_upsert {
+                            return Err(format!(
+                                "SQLite db_upsert target '{table}' has partial unique index '{idx_name}' absent from schema.lock"
+                            ));
+                        }
+                    } else {
+                        idx_names.push(idx_name);
+                    }
                 }
             }
         }
@@ -215,7 +235,17 @@ fn verify_sqlite_table_lock_inner(
                 cols.insert(col_name);
             }
             if valid && !cols.is_empty() {
+                if is_upsert && !locked_sets.contains(&cols) {
+                    let names = cols.iter().cloned().collect::<Vec<_>>().join(", ");
+                    return Err(format!(
+                        "SQLite db_upsert target '{table}' has unique constraint ({names}) absent from schema.lock"
+                    ));
+                }
                 unique_sets.push(cols);
+            } else if is_upsert {
+                return Err(format!(
+                    "SQLite db_upsert target '{table}' has an unmodelled unique index '{idx_name}' absent from schema.lock"
+                ));
             }
         }
 

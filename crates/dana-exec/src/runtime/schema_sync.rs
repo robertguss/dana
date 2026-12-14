@@ -106,7 +106,8 @@ pub fn parse_schema_sync_args(rest: &[String]) -> Result<SchemaSyncConfig, Strin
                 }
             }
             arg => {
-                let clean = sanitize_display(&redact_uri_credentials(arg));
+                let clean =
+                    dana_core::firewall::FirewallRules::<Vec<u8>>::default().scrub_error(arg);
                 return Err(format!(
                     "unexpected argument '{clean}' for dana schema-sync\nusage: dana schema-sync --db NAME=PATH_OR_URI... [--lock PATH] [--policy PATH]... [--schema NAME]..."
                 ));

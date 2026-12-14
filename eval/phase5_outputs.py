@@ -20,12 +20,19 @@ def campus(tmp, setup, timeout):
         yield {}, None
         return
 
+    def pg_bin_dir_complete(initdb_path):
+        tools = Path(initdb_path).resolve().parent
+        return all((tools / tool).is_file() and os.access(tools / tool, os.X_OK)
+                   for tool in ("initdb", "pg_ctl", "postgres", "psql"))
+
+    path_initdb = shutil.which("initdb")
     candidates = [
+        *([Path(path_initdb)] if path_initdb else []),
         *sorted(Path("/usr/lib/postgresql").glob("*/bin/initdb"), reverse=True),
         *sorted(Path("/opt/homebrew/opt").glob("postgresql*/bin/initdb"), reverse=True),
         *sorted(Path("/usr/local/opt").glob("postgresql*/bin/initdb"), reverse=True),
     ]
-    initdb = shutil.which("initdb") or next((p for p in candidates if p.is_file()), None)
+    initdb = next((p for p in candidates if pg_bin_dir_complete(p)), None)
     if not initdb:
         raise FileNotFoundError("PostgreSQL initdb is required")
     tools = Path(initdb).resolve().parent

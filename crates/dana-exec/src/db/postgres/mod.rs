@@ -7,7 +7,7 @@ mod codec_text;
 pub mod upsert;
 pub mod wire;
 
-pub use catalog::{PgIntrospectedColumn, PgIntrospectedTable, PgTableIdentity};
+pub use catalog::{PgClusterId, PgIntrospectedColumn, PgIntrospectedTable, PgTableIdentity};
 
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
@@ -27,6 +27,7 @@ use wire::{
 #[derive(Debug)]
 pub struct PostgresClient {
     wire: PgWire,
+    cluster_id: PgClusterId,
 }
 
 impl PostgresClient {
@@ -35,7 +36,10 @@ impl PostgresClient {
         wire.send_startup(uri)?;
         complete_auth(&mut wire, uri)?;
         wire.set_query_io_timeout(uri)?;
-        let mut client = Self { wire };
+        let mut client = Self {
+            wire,
+            cluster_id: PgClusterId::Unknown,
+        };
         if let Some(ref sp) = uri.search_path {
             let mut parts = Vec::new();
             for raw_seg in sp.split(',') {
@@ -54,9 +58,29 @@ impl PostgresClient {
         Ok(client)
     }
 
+    pub fn init_cluster_id(&mut self) {
+        let mut found: Option<String> = None;
+        let sql = "SELECT system_identifier::text FROM pg_catalog.pg_control_system()";
+        if self
+            .query_rows_text(sql, &[], |_, cells| {
+                if let Some(Some(bytes)) = cells.first()
+                    && let Ok(s) = std::str::from_utf8(bytes)
+                    && !s.is_empty()
+                {
+                    found = Some(s.to_owned());
+                }
+                Ok(())
+            })
+            .is_ok()
+            && let Some(id) = found
+        {
+            self.cluster_id = PgClusterId::SystemIdentifier(id);
+        }
+    }
+
     #[must_use]
-    pub fn peer_addr(&self) -> std::net::SocketAddr {
-        self.wire.peer_addr()
+    pub fn cluster_id(&self) -> &PgClusterId {
+        &self.cluster_id
     }
 
     #[must_use]

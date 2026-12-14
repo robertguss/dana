@@ -316,7 +316,7 @@ sink out = stdout from u
         parquet_compression: ParquetCompression::Zstd,
     };
     let out_distinct = run_with_config(&cfg_distinct)?;
-    assert!(out_distinct.contains("2"), "out={out_distinct}");
+    assert_eq!(out_distinct, "== out ==\ntot\n2\n");
 
     let job_sp = dir.join("alias_search_path.dana");
     fs::write(

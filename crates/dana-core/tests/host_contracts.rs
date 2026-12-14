@@ -343,6 +343,9 @@ allow write file \"stage_ok.parquet\" [secret]
 allow export file \"stage_ok.parquet\" [secret]
 allow read file \"stage.csv\" [secret]
 allow write file \"pub.csv\" []
+allow write file \"pub_text.csv\" []
+allow write file \"pub_stage.parquet\" []
+allow write file \"pub_stage_u.parquet\" []
 allow read db Store \"src\" []
 allow write db Store \"dst_trusted\" []
 allow write db Store \"dst_untrusted\" []
@@ -384,6 +387,16 @@ file \"in.csv\" {
 file \"pub.csv\" {
   row []
   order []
+  id: bigint []
+}
+file \"pub_stage.parquet\" {
+  row []
+  order []
+  id: bigint []
+}
+file \"pub_stage_u.parquet\" {
+  row [untrusted]
+  order [untrusted]
   id: bigint []
 }
 file \"stage.csv\" {
@@ -476,6 +489,62 @@ source s = db(Store, "src") as R
 sink out = db_upsert(Store, "dst_untrusted", key: .id, allows: []) from s
 "#;
     dana_core::frontend::check_source(sec_key_untrusted, &pol, Some(&lock))
+        .map_err(|d| d.render(None))?;
+
+    let sec_key_sibling_trusted = br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+pipeline ids = s |> select(.id)
+sink up = db_upsert(Store, "dst_untrusted", key: .id, allows: []) from s
+sink copy = file("pub_stage.parquet", private: false, allows: []) from ids
+"#;
+    let Err(err4) = dana_core::frontend::check_source(sec_key_sibling_trusted, &pol, Some(&lock))
+    else {
+        return Err("secondary untrusted unique key must taint sibling locked file sinks".into());
+    };
+    assert_eq!(err4.code, "E0203");
+    assert!(
+        err4.message.contains("trusted locked row floor"),
+        "unexpected diagnostic: {}",
+        err4.message
+    );
+
+    let sec_key_sibling_ok = br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+pipeline ids = s |> select(.id)
+sink up = db_upsert(Store, "dst_untrusted", key: .id, allows: []) from s
+sink copy = file("pub_stage_u.parquet", private: false, allows: []) from ids
+"#;
+    dana_core::frontend::check_source(sec_key_sibling_ok, &pol, Some(&lock))
+        .map_err(|d| d.render(None))?;
+
+    let sec_key_sibling_csv = br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+pipeline labels = s |> select(.id) |> derive(lbl: "ok")
+sink up = db_upsert(Store, "dst_untrusted", key: .id, allows: []) from s
+sink copy = file("pub_text.csv") from labels
+"#;
+    let Err(err5) = dana_core::frontend::check_source(sec_key_sibling_csv, &pol, Some(&lock))
+    else {
+        return Err("secondary untrusted unique key must taint unsanitized sibling CSV".into());
+    };
+    assert_eq!(err5.code, "E0202");
+    assert!(
+        err5.message.contains("unsanitized delimited sink"),
+        "unexpected diagnostic: {}",
+        err5.message
+    );
+
+    let sec_key_sibling_csv_ok = br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+pipeline labels = s |> select(.id) |> derive(lbl: "ok")
+sink up = db_upsert(Store, "dst_untrusted", key: .id, allows: []) from s
+sink copy = file("pub_text.csv", sanitize_formulas: true) from labels
+"#;
+    dana_core::frontend::check_source(sec_key_sibling_csv_ok, &pol, Some(&lock))
         .map_err(|d| d.render(None))?;
     Ok(())
 }

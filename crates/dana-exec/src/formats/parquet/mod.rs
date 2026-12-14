@@ -48,8 +48,9 @@ impl ParquetCompression {
             "uncompressed" | "none" => Ok(Self::Uncompressed),
             "gzip" => Ok(Self::Gzip),
             "zstd" => Ok(Self::Zstd),
-            other => Err(format!(
-                "invalid --parquet-compression '{other}': expected uncompressed, gzip, or zstd"
+            _ => Err(format!(
+                "invalid --parquet-compression '{}': expected uncompressed, gzip, or zstd",
+                dana_core::firewall::FirewallRules::<Vec<u8>>::default().scrub_error(s)
             )),
         }
     }
