@@ -387,6 +387,157 @@ pub(crate) fn admit_postgres_source_in_tx(
     scan_postgres_source_in_tx(client, table, None, source, None)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PgSqlAdmissionPlan {
+    CatalogProven,
+    SqlCheck(String),
+    NeedsFullScan,
+}
+
+#[must_use]
+pub fn pg_check_proves_float_finite(
+    col: &str,
+    checks: &std::collections::BTreeSet<String>,
+) -> bool {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let bare = col.to_ascii_lowercase();
+    let quoted = format!("\"{}\"", col.replace('"', "\"\"").to_ascii_lowercase());
+    let has_col = |n: &str| n.contains(&format!("({bare}")) || n.contains(&format!("({quoted}"));
+    checks.iter().any(|def| {
+        let n = norm(def);
+        has_col(&n)
+            && n.contains("<>'nan'")
+            && n.contains("<>'infinity'")
+            && n.contains("<>'-infinity'")
+            && !n.contains("or(")
+            && !n.contains(")or")
+    })
+}
+
+pub fn plan_pg_sql_admission(
+    table: &str,
+    lock: &EntryLock,
+    identity: &PgTableIdentity,
+    source: &Source,
+) -> Result<PgSqlAdmissionPlan, String> {
+    for col in &source.columns {
+        if col.predicate.is_some() {
+            return Ok(PgSqlAdmissionPlan::NeedsFullScan);
+        }
+    }
+    for key in &source.keys {
+        let raw_cols: std::collections::BTreeSet<&str> = key
+            .iter()
+            .filter_map(|name| {
+                source
+                    .columns
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .map(|c| c.raw.as_str())
+            })
+            .collect();
+        if raw_cols.len() != key.len() {
+            return Ok(PgSqlAdmissionPlan::NeedsFullScan);
+        }
+        let covered = lock
+            .keys
+            .iter()
+            .any(|lk| lk.iter().all(|c| raw_cols.contains(c.as_str())));
+        if !covered {
+            return Ok(PgSqlAdmissionPlan::NeedsFullScan);
+        }
+    }
+
+    let mut bad_preds = Vec::new();
+    for col in &source.columns {
+        let Some(col_lock) = lock.col(&col.raw) else {
+            return Ok(PgSqlAdmissionPlan::NeedsFullScan);
+        };
+        let q = quote_sql_ident(&col.raw)?;
+        let domain_pred = match col_lock.native_type {
+            NativeType::Bigint
+            | NativeType::Integer
+            | NativeType::Smallint
+            | NativeType::Boolean
+            | NativeType::Text
+            | NativeType::TextSized(_)
+            | NativeType::Uuid
+            | NativeType::Bytea => None,
+            NativeType::DurationUs => {
+                if identity.interval_cols.contains(&col.raw) {
+                    return Ok(PgSqlAdmissionPlan::NeedsFullScan);
+                }
+                None
+            }
+            NativeType::Double | NativeType::Real => {
+                if pg_check_proves_float_finite(&col.raw, &identity.validated_checks) {
+                    None
+                } else {
+                    Some(format!(
+                        "({q} IS NOT NULL AND ({q}::float8 = 'NaN'::float8 OR {q}::float8 = 'Infinity'::float8 OR {q}::float8 = '-Infinity'::float8))"
+                    ))
+                }
+            }
+            NativeType::Numeric | NativeType::NumericSized { .. } => Some(format!(
+                "(CASE WHEN {q} IS NULL THEN FALSE WHEN {q} = 'NaN'::numeric OR {q} = 'Infinity'::numeric OR {q} = '-Infinity'::numeric THEN TRUE ELSE {q} <> trunc({q}, 18) OR abs({q}) > 170141183460469231731.687303715884105727::numeric END)"
+            )),
+            NativeType::Date => Some(format!(
+                "({q} IS NOT NULL AND ({q} = 'infinity'::date OR {q} = '-infinity'::date OR {q} < DATE '0001-01-01' OR {q} > DATE '9999-12-31'))"
+            )),
+            NativeType::Timestamptz | NativeType::TimestamptzSized(_) => Some(format!(
+                "({q} IS NOT NULL AND ({q} = 'infinity'::timestamptz OR {q} = '-infinity'::timestamptz OR {q} < TIMESTAMPTZ '0001-01-01 00:00:00+00' OR {q} > TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'))"
+            )),
+            NativeType::Timestamp | NativeType::TimestampSized(_) => Some(format!(
+                "({q} IS NOT NULL AND ({q} = 'infinity'::timestamp OR {q} = '-infinity'::timestamp OR {q} < TIMESTAMP '0001-01-01 00:00:00' OR {q} > TIMESTAMP '9999-12-31 23:59:59.999999'))"
+            )),
+            NativeType::Blob => return Ok(PgSqlAdmissionPlan::NeedsFullScan),
+        };
+        if let Some(pred) = domain_pred {
+            bad_preds.push(pred);
+        }
+    }
+
+    if bad_preds.is_empty() {
+        return Ok(PgSqlAdmissionPlan::CatalogProven);
+    }
+    let quoted_table = quote_pg_table_ref(table)?;
+    Ok(PgSqlAdmissionPlan::SqlCheck(format!(
+        "SELECT 1 FROM {quoted_table} WHERE {} LIMIT 1",
+        bad_preds.join(" OR ")
+    )))
+}
+
+pub(crate) fn admit_postgres_source_fast_in_tx(
+    client: &mut PostgresClient,
+    table: &str,
+    lock: &EntryLock,
+    identity: &PgTableIdentity,
+    source: &Source,
+) -> Result<(), String> {
+    match plan_pg_sql_admission(table, lock, identity, source)? {
+        PgSqlAdmissionPlan::CatalogProven => Ok(()),
+        PgSqlAdmissionPlan::SqlCheck(sql) => {
+            let mut found_bad = false;
+            client.query_rows_text(&sql, &[], |_, _| {
+                found_bad = true;
+                Ok(())
+            })?;
+            if found_bad {
+                return Err(format!(
+                    "PostgreSQL source '{table}' contains value out of Dana domain"
+                ));
+            }
+            Ok(())
+        }
+        PgSqlAdmissionPlan::NeedsFullScan => admit_postgres_source_in_tx(client, table, source),
+    }
+}
+
 fn scan_postgres_source_in_tx(
     client: &mut PostgresClient,
     table: &str,

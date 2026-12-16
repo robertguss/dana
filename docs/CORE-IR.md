@@ -146,14 +146,17 @@ Interpretation includes pre-bound sink targets and their interpreting arguments.
 
 ## Live source admission
 
-A live SQL group first verifies and admits every source used by the group in
-the same read transaction. Unordered DB admission validates the locked catalog,
-decoded value domains, constraints and actual keys without `ORDER BY` or full
-in-memory buffering. PostgreSQL tables whose columns are all domain-total with
-no schema `where` predicates and lock-verified keys satisfy admission via
-catalog verification. Successful admissions are reused by later groups in that
-snapshot. The filter, join or reduction inside the pushed statement cannot
-substitute for source admission.
+A live PostgreSQL SQL group first verifies and admits every source used by the group in
+the same `REPEATABLE READ READ ONLY` transaction. SQLite sources execute directly in a
+single streaming pass through the columnar VM (no SQLite SQL pushdown or split-radix workarounds).
+PostgreSQL tables whose columns are all domain-total (or backed by validated `pg_constraint`
+`CHECK` finite proofs) with no schema `where` predicates and lock-verified keys satisfy admission
+in O(1) via catalog verification. PostgreSQL tables with `numeric`, `double`/`real`, `date`,
+`timestamptz`, or `timestamp` columns (without catalog `CHECK` proofs, schema `where` predicates,
+or `interval` columns) admit via a single zero-transfer `SELECT 1 FROM <table> WHERE (<bad_domain_preds>) LIMIT 1`
+query inside the snapshot rather than transferring full table rows to Rust. Successful admissions
+are reused by later groups in that snapshot. The filter, join or reduction inside the pushed
+statement cannot substitute for source admission.
 
 The Parquet source reader decodes each declared column incrementally page-by-page
 via `ColumnChunkCursor` in `O(cols × 1 page)` memory (plus per-column dictionaries when present) and sends every declared row through

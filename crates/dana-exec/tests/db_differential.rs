@@ -218,16 +218,7 @@ sink out = stdout from p
     let unit_sq1 = check_source(case1_src.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(case1_src)))?;
     let plan_sq1 = analyze_program(&unit_sq1.program, Some(&sq_lock));
-    assert_eq!(plan_sq1.groups.len(), 1);
-    assert!(plan_sq1.groups[0].sql.contains("COLLATE BINARY"));
-    assert!(plan_sq1.groups[0].sql.contains("NULLS LAST"));
-    assert!(plan_sq1.groups[0].sql.contains(" IS "));
-    assert!(!plan_sq1.groups[0].sql.contains("alpha"));
-    assert!(
-        plan_sq1.groups[0]
-            .params
-            .contains(&SqlParam::Text("alpha".to_owned()))
-    );
+    assert!(plan_sq1.groups.is_empty());
 
     let unit_pg1 = check_source(case1_src.as_bytes(), &policy, Some(&pg_lock))
         .map_err(|d| d.render(Some(case1_src)))?;
@@ -237,6 +228,11 @@ sink out = stdout from p
     assert!(plan_pg1.groups[0].sql.contains("IS NULL"));
     assert!(!plan_pg1.groups[0].sql.contains("ROW_NUMBER()"));
     assert!(!plan_pg1.groups[0].sql.contains("alpha"));
+    assert!(
+        plan_pg1.groups[0]
+            .params
+            .contains(&SqlParam::Text("alpha".to_owned()))
+    );
 
     let oracle1 = oracle_stdout_csv(
         case1_src,
@@ -350,7 +346,11 @@ sink s_m2o = stdout from m2o_j
     let unit_sq3 = check_source(case3_src.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(case3_src)))?;
     let plan_sq3 = analyze_program(&unit_sq3.program, Some(&sq_lock));
-    assert!(plan_sq3.groups.iter().any(|g| g.sql.contains("INNER JOIN")));
+    assert!(plan_sq3.groups.is_empty());
+    let unit_pg3 = check_source(case3_src.as_bytes(), &policy, Some(&pg_lock))
+        .map_err(|d| d.render(Some(case3_src)))?;
+    let plan_pg3 = analyze_program(&unit_pg3.program, Some(&pg_lock));
+    assert!(plan_pg3.groups.iter().any(|g| g.sql.contains("INNER JOIN")));
     let oracle3 = oracle_stdout_csv(
         case3_src,
         policy_src,
@@ -512,7 +512,11 @@ sink s_glob = stdout from empty_sum
     let unit_sq4e = check_source(case4_empty_global.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(case4_empty_global)))?;
     let plan_sq4e = analyze_program(&unit_sq4e.program, Some(&sq_lock));
-    assert_eq!(plan_sq4e.groups.len(), 1);
+    assert!(plan_sq4e.groups.is_empty());
+    let unit_pg4e = check_source(case4_empty_global.as_bytes(), &policy, Some(&pg_lock))
+        .map_err(|d| d.render(Some(case4_empty_global)))?;
+    let plan_pg4e = analyze_program(&unit_pg4e.program, Some(&pg_lock));
+    assert_eq!(plan_pg4e.groups.len(), 1);
     let oracle4e = oracle_stdout_csv(
         case4_empty_global,
         policy_src,
@@ -567,27 +571,21 @@ sink s_win = stdout from windowed
     let unit_sq5 = check_source(case5_win_src.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(case5_win_src)))?;
     let plan_sq5 = analyze_program(&unit_sq5.program, Some(&sq_lock));
-    assert_eq!(plan_sq5.groups.len(), 1);
-    assert!(plan_sq5.groups[0].sql.contains("ROW_NUMBER() OVER"));
-    assert!(plan_sq5.groups[0].sql.contains("RANK() OVER"));
-    assert!(plan_sq5.groups[0].sql.contains("LAG("));
-    assert!(plan_sq5.groups[0].sql.contains("LEAD("));
-    assert!(
-        plan_sq5.groups[0]
-            .sql
-            .contains("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")
-    );
-    assert!(
-        plan_sq5.groups[0]
-            .sql
-            .contains("ROWS BETWEEN 2 PRECEDING AND CURRENT ROW")
-    );
-    assert!(!plan_sq5.groups[0].post_ops.is_empty());
+    assert!(plan_sq5.groups.is_empty());
 
     let unit_pg5 = check_source(case5_win_src.as_bytes(), &policy, Some(&pg_lock))
         .map_err(|d| d.render(Some(case5_win_src)))?;
     let plan_pg5 = analyze_program(&unit_pg5.program, Some(&pg_lock));
     assert_eq!(plan_pg5.groups.len(), 1);
+    assert!(plan_pg5.groups[0].sql.contains("ROW_NUMBER() OVER"));
+    assert!(plan_pg5.groups[0].sql.contains("RANK() OVER"));
+    assert!(plan_pg5.groups[0].sql.contains("LAG("));
+    assert!(plan_pg5.groups[0].sql.contains("LEAD("));
+    assert!(
+        plan_pg5.groups[0]
+            .sql
+            .contains("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")
+    );
     assert!(
         plan_pg5.groups[0]
             .sql

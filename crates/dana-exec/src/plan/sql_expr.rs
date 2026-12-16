@@ -41,35 +41,29 @@ impl SqlGen {
     }
 
     pub fn collate(&self) -> &'static str {
-        match self.dialect {
-            SqlDialect::Sqlite => "COLLATE BINARY",
-            SqlDialect::Postgres => "COLLATE \"C\"",
-        }
+        let SqlDialect::Postgres = self.dialect;
+        "COLLATE \"C\""
     }
 
     pub fn bind(&mut self, param: SqlParam, ty: ScalarTy, cast_pg: bool) -> String {
+        let SqlDialect::Postgres = self.dialect;
         self.params.push(param);
         let idx = self.params.len();
-        match self.dialect {
-            SqlDialect::Sqlite => format!("?{idx}"),
-            SqlDialect::Postgres => {
-                if !cast_pg {
-                    return format!("${idx}");
-                }
-                let pg_ty = match ty.base {
-                    Base::Int => "bigint",
-                    Base::Decimal => "numeric",
-                    Base::Float => "double precision",
-                    Base::Bool => "boolean",
-                    Base::Text => "text",
-                    Base::Bytes => "bytea",
-                    Base::Date => "date",
-                    Base::Timestamp => "timestamptz",
-                    Base::Duration => return format!("${idx}"),
-                };
-                format!("${idx}::{pg_ty}")
-            }
+        if !cast_pg {
+            return format!("${idx}");
         }
+        let pg_ty = match ty.base {
+            Base::Int => "bigint",
+            Base::Decimal => "numeric",
+            Base::Float => "double precision",
+            Base::Bool => "boolean",
+            Base::Text => "text",
+            Base::Bytes => "bytea",
+            Base::Date => "date",
+            Base::Timestamp => "timestamptz",
+            Base::Duration => return format!("${idx}"),
+        };
+        format!("${idx}::{pg_ty}")
     }
 
     pub fn bind_pg_typed(&mut self, param: SqlParam, pg_ty: &'static str) -> String {
@@ -237,27 +231,20 @@ impl SqlGen {
                     return Err("Duration literal stays in VM on PostgreSQL".to_owned());
                 }
                 if v.1 == Payload::None {
-                    return match self.dialect {
-                        SqlDialect::Sqlite => Ok("NULL".to_owned()),
-                        SqlDialect::Postgres => {
-                            let pg_ty = match v.0.base {
-                                Base::Int => "bigint",
-                                Base::Decimal => "numeric",
-                                Base::Float => "double precision",
-                                Base::Bool => "boolean",
-                                Base::Text => "text",
-                                Base::Bytes => "bytea",
-                                Base::Date => "date",
-                                Base::Timestamp => "timestamptz",
-                                Base::Duration => {
-                                    return Err(
-                                        "Duration literal stays in VM on PostgreSQL".to_owned()
-                                    );
-                                }
-                            };
-                            Ok(format!("CAST(NULL AS {pg_ty})"))
+                    let pg_ty = match v.0.base {
+                        Base::Int => "bigint",
+                        Base::Decimal => "numeric",
+                        Base::Float => "double precision",
+                        Base::Bool => "boolean",
+                        Base::Text => "text",
+                        Base::Bytes => "bytea",
+                        Base::Date => "date",
+                        Base::Timestamp => "timestamptz",
+                        Base::Duration => {
+                            return Err("Duration literal stays in VM on PostgreSQL".to_owned());
                         }
                     };
+                    return Ok(format!("CAST(NULL AS {pg_ty})"));
                 }
                 Ok(self.bind(SqlParam::from_payload(&v.1), v.0, true))
             }
@@ -291,25 +278,12 @@ impl SqlGen {
                     }
                     Unary::Neg if a.ty.base != Base::Duration => Ok(format!("(-({sa}))")),
                     Unary::Neg => Err("Duration negation not pushable".to_owned()),
-                    Unary::Trim => match self.dialect {
-                        SqlDialect::Sqlite => Ok(format!(
-                            "TRIM(({sa}), ' ' || char(9) || char(10) || char(13))"
-                        )),
-                        SqlDialect::Postgres => Ok(format!("BTRIM(({sa}), E' \\t\\r\\n')")),
-                    },
-                    Unary::Lower => match self.dialect {
-                        SqlDialect::Sqlite => Ok(format!("LOWER({sa})")),
-                        SqlDialect::Postgres => Ok(format!(
-                            "TRANSLATE(({sa}), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
-                        )),
-                    },
+                    Unary::Trim => Ok(format!("BTRIM(({sa}), E' \\t\\r\\n')")),
+                    Unary::Lower => Ok(format!(
+                        "TRANSLATE(({sa}), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+                    )),
                     Unary::Empty => Ok(format!("(({sa}) = '')")),
-                    Unary::Coarsen => match self.dialect {
-                        SqlDialect::Sqlite => Ok(format!("(substr(({sa}), 1, 8) || '01')")),
-                        SqlDialect::Postgres => {
-                            Ok(format!("(date_trunc('month', ({sa})::timestamp)::date)"))
-                        }
-                    },
+                    Unary::Coarsen => Ok(format!("(date_trunc('month', ({sa})::timestamp)::date)")),
                     Unary::ToDecimal => Ok(format!("(({sa})::numeric)")),
                     Unary::ValidateToken
                     | Unary::Upper
@@ -365,10 +339,7 @@ impl SqlGen {
                             return Ok(format!("(({sb}) IS NOT NULL AND ({sa}) = ({sb}))"));
                         }
                     }
-                    match self.dialect {
-                        SqlDialect::Sqlite => Ok(format!("(({sa}) IS ({sb}))")),
-                        SqlDialect::Postgres => Ok(format!("(({sa}) IS NOT DISTINCT FROM ({sb}))")),
-                    }
+                    Ok(format!("(({sa}) IS NOT DISTINCT FROM ({sb}))"))
                 }
                 Binary::Ne => {
                     if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
@@ -403,10 +374,7 @@ impl SqlGen {
                             return Ok(format!("(({sb}) IS NULL OR ({sa}) <> ({sb}))"));
                         }
                     }
-                    match self.dialect {
-                        SqlDialect::Sqlite => Ok(format!("(({sa}) IS NOT ({sb}))")),
-                        SqlDialect::Postgres => Ok(format!("(({sa}) IS DISTINCT FROM ({sb}))")),
-                    }
+                    Ok(format!("(({sa}) IS DISTINCT FROM ({sb}))"))
                 }
                 Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
                     if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
@@ -443,10 +411,7 @@ impl SqlGen {
                 Binary::Contains => {
                     let sa = self.compile_expr(a)?;
                     let sb = self.compile_expr(b)?;
-                    match self.dialect {
-                        SqlDialect::Sqlite => Ok(format!("(instr(({sa}), ({sb})) > 0)")),
-                        SqlDialect::Postgres => Ok(format!("(strpos(({sa}), ({sb})) > 0)")),
-                    }
+                    Ok(format!("(strpos(({sa}), ({sb})) > 0)"))
                 }
                 Binary::Add | Binary::Sub | Binary::Mul | Binary::Div => {
                     if !matches!(a.ty.base, Base::Int | Base::Decimal | Base::Float)

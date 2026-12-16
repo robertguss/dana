@@ -101,14 +101,6 @@ pub(crate) fn query_sqlite_source_in_tx<R: IntoPushFlow>(
     scan_sqlite_source_in_tx(conn, table, source, Some(&mut wrap))
 }
 
-pub(crate) fn admit_sqlite_source_in_tx(
-    conn: &SqliteConn,
-    table: &str,
-    source: &Source,
-) -> Result<(), String> {
-    scan_sqlite_source_in_tx(conn, table, source, None)
-}
-
 fn scan_sqlite_source_in_tx(
     conn: &SqliteConn,
     table: &str,

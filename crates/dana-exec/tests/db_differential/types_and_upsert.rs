@@ -200,7 +200,7 @@ sink o3 = stdout from p3"#;
     let unit_sq_r = check_source(date_bytes_src.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(date_bytes_src)))?;
     let plan_sq_r = analyze_program(&unit_sq_r.program, Some(&sq_lock));
-    assert!(plan_sq_r.groups.iter().any(|g| g.sql.contains("substr(")));
+    assert!(plan_sq_r.groups.is_empty());
     let unit_pg_r = check_source(date_bytes_src.as_bytes(), &policy, Some(&pg_lock))
         .map_err(|d| d.render(Some(date_bytes_src)))?;
     let plan_pg_r = analyze_program(&unit_pg_r.program, Some(&pg_lock));

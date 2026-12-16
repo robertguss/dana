@@ -18,6 +18,8 @@ pub struct PgTableIdentity {
     pub db_oid: i64,
     pub rel_oid: i64,
     pub covered_oids: BTreeSet<i64>,
+    pub interval_cols: BTreeSet<String>,
+    pub validated_checks: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -84,7 +86,7 @@ impl PostgresClient {
         lock: &EntryLock,
         mode: PgLockMode<'_>,
     ) -> Result<PgTableIdentity, String> {
-        let (identity, relkind) = self.resolve_table_identity_and_kind(table)?;
+        let (mut identity, relkind) = self.resolve_table_identity_and_kind(table)?;
         let table_oid = identity.rel_oid;
         if matches!(mode, PgLockMode::Upsert { .. }) && !matches!(relkind.as_str(), "r" | "p") {
             return Err(format!(
@@ -139,6 +141,9 @@ impl PostgresClient {
                     lk.name
                 ));
             };
+            if live.type_oid == oid::INTERVAL {
+                identity.interval_cols.insert(lk.name.clone());
+            }
             if !live.generated.is_empty() {
                 return Err(format!(
                     "PostgreSQL schema drift: generated column '{}' in '{table}' is unsupported",
@@ -320,6 +325,19 @@ impl PostgresClient {
                     ));
                 }
             }
+        }
+        if matches!(mode, PgLockMode::Read) && matches!(relkind.as_str(), "r" | "p") {
+            let chk_sql = "SELECT pg_catalog.pg_get_constraintdef(c.oid) \
+                           FROM pg_catalog.pg_constraint c \
+                           WHERE c.conrelid = $1::oid AND c.contype = 'c' AND c.convalidated";
+            self.query_rows_text(chk_sql, &[SqlParam::Int(table_oid)], |_, cells| {
+                if let Some(Some(raw)) = cells.first()
+                    && let Ok(def) = std::str::from_utf8(raw)
+                {
+                    identity.validated_checks.insert(def.to_owned());
+                }
+                Ok(())
+            })?;
         }
         Ok(identity)
     }
@@ -570,6 +588,8 @@ impl PostgresClient {
                 db_oid,
                 rel_oid,
                 covered_oids,
+                interval_cols: BTreeSet::new(),
+                validated_checks: BTreeSet::new(),
             },
             relkind,
         ))

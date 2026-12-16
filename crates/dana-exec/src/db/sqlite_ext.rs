@@ -1,16 +1,11 @@
 #![forbid(unsafe_code)]
 
-use crate::db::sqlite::{decode_sqlite_cell, map_sqlite_err};
-use crate::db::{SqlParam, quote_sql_ident};
-use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteStmt, SqliteValueType, StepResult};
+use crate::db::quote_sql_ident;
+use crate::db::sqlite::map_sqlite_err;
+use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteValueType, StepResult};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
-use crate::formats::{format_date_iso, format_decimal_canonical, format_timestamp_iso};
-use crate::plan::SqlGroup;
-use crate::plan::window_post::finalize_window_post_batch;
-use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
-use crate::vm::stream::PushFlow;
 use dana_core::host::lock::NativeType;
-use dana_core::ir::{Payload, Value, quote};
+use dana_core::ir::quote;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -186,88 +181,5 @@ pub fn map_sqlite_declared_type(declared: &str) -> Option<NativeType> {
         "DATE" => Some(NativeType::Date),
         "TIMESTAMPTZ" | "TIMESTAMP" | "DATETIME" => Some(NativeType::Timestamptz),
         _ => None,
-    }
-}
-
-pub(crate) fn query_sqlite_sql_group_in_tx(
-    conn: &SqliteConn,
-    group: &SqlGroup,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<PushFlow, String>,
-) -> Result<(), String> {
-    let mut stmt = conn.prepare(&group.sql).map_err(map_sqlite_err)?;
-    for (pi, param) in group.params.iter().enumerate() {
-        let idx =
-            i32::try_from(pi + 1).map_err(|_| "SQLite parameter index overflow".to_owned())?;
-        bind_sql_param(&mut stmt, idx, param)?;
-    }
-
-    let actual_cols = stmt.column_count();
-    if actual_cols != group.sql_col_tys.len() {
-        return Err(format!(
-            "SQLite pushdown column count mismatch: expected {}, got {actual_cols}",
-            group.sql_col_tys.len()
-        ));
-    }
-
-    let mut bb = BatchBuilder::new(group.sql_col_tys.clone(), DEFAULT_BATCH_SIZE);
-    let mut row_payloads = vec![Payload::None; group.sql_col_tys.len()];
-    let can_cancel = !group.has_fallible && group.post_ops.is_empty();
-    let mut done = false;
-
-    while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-        for (ci, &ty) in group.sql_col_tys.iter().enumerate() {
-            let cname = stmt.column_name(ci).unwrap_or_else(|| format!("col_{ci}"));
-            let payload = decode_sqlite_cell(&stmt, ci, &cname, ty)?;
-            if !Value(ty, payload.clone()).valid() {
-                return Err(format!(
-                    "SQLite pushdown column '{cname}' value out of Dana domain"
-                ));
-            }
-            row_payloads[ci] = payload;
-        }
-        bb.push_payloads(&row_payloads);
-        if bb.is_full()
-            && let Some(batch) = bb.flush()
-        {
-            let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-            if !done && on_batch(finalized)? == PushFlow::Done {
-                if can_cancel {
-                    return Ok(());
-                }
-                done = true;
-            }
-        }
-    }
-
-    if let Some(batch) = bb.flush() {
-        let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-        if !done {
-            let _ = on_batch(finalized)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn bind_sql_param(stmt: &mut SqliteStmt<'_>, idx: i32, param: &SqlParam) -> Result<(), String> {
-    match param {
-        SqlParam::Null => stmt.bind_null(idx).map_err(map_sqlite_err),
-        SqlParam::Int(v) | SqlParam::Duration(v) => {
-            stmt.bind_int64(idx, *v).map_err(map_sqlite_err)
-        }
-        SqlParam::Bool(b) => stmt.bind_int64(idx, i64::from(*b)).map_err(map_sqlite_err),
-        SqlParam::Float(bits) => stmt
-            .bind_double(idx, f64::from_bits(*bits))
-            .map_err(map_sqlite_err),
-        SqlParam::Decimal(d) => stmt
-            .bind_text(idx, &format_decimal_canonical(*d))
-            .map_err(map_sqlite_err),
-        SqlParam::Text(s) => stmt.bind_text(idx, s).map_err(map_sqlite_err),
-        SqlParam::Bytes(b) => stmt.bind_blob(idx, b).map_err(map_sqlite_err),
-        SqlParam::Date(d) => stmt
-            .bind_text(idx, &format_date_iso(*d))
-            .map_err(map_sqlite_err),
-        SqlParam::Timestamp(t) => stmt
-            .bind_text(idx, &format_timestamp_iso(*t))
-            .map_err(map_sqlite_err),
     }
 }

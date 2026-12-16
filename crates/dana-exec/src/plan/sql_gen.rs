@@ -542,10 +542,7 @@ fn compile_read(
     let Adapter::Db(_, table) = &source.ty.0 else {
         return Err("non-DB source in compile_read".to_owned());
     };
-    let quoted_table = match g.dialect {
-        SqlDialect::Sqlite => quote_sql_ident(table)?,
-        SqlDialect::Postgres => quote_pg_table_ref(table)?,
-    };
+    let quoted_table = quote_pg_table_ref(table)?;
     let mut select_parts = Vec::with_capacity(source.columns.len());
     for col in &source.columns {
         let raw_q = quote_sql_ident(&col.raw)?;

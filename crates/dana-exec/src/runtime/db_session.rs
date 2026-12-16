@@ -1,14 +1,13 @@
 #![forbid(unsafe_code)]
 
 use crate::db::postgres::{
-    PgClusterId, PgTableIdentity, PostgresClient, admit_postgres_source_in_tx,
+    PgClusterId, PgTableIdentity, PostgresClient, admit_postgres_source_fast_in_tx,
     query_postgres_source_in_tx, query_postgres_sql_group_in_tx,
 };
 use crate::db::sqlite::{
-    admit_sqlite_source_in_tx, decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
+    decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
     verify_sqlite_table_lock_for_upsert, verify_sqlite_table_lock_with_covered,
 };
-use crate::db::sqlite_ext::query_sqlite_sql_group_in_tx;
 use crate::db::{DbBinding, quote_pg_table_ref, quote_sql_ident};
 use crate::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use crate::formats::fs_safe::{FileIdentity, resolve_host_sqlite_path};
@@ -293,14 +292,14 @@ impl DbReadSessions {
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, conn_name, binding)?;
         let ids = session.ensure_verified(conn_name, locks)?;
-        for ((table, source_idx), id) in group.tables.iter().zip(ids) {
-            self.record_source_identity(id, *source_idx, table)?;
+        for ((table, source_idx), id) in group.tables.iter().zip(&ids) {
+            self.record_source_identity(id.clone(), *source_idx, table)?;
         }
         let mut admitted = self
             .admitted
             .try_borrow_mut()
             .map_err(|_| "re-entrant database admission borrow".to_owned())?;
-        for (idx, (table, source_idx)) in group.tables.iter().enumerate() {
+        for (idx, ((table, source_idx), id)) in group.tables.iter().zip(&ids).enumerate() {
             if admitted.contains(source_idx) {
                 continue;
             }
@@ -311,14 +310,15 @@ impl DbReadSessions {
                 .get(idx)
                 .map(|(_, lock)| *lock)
                 .ok_or_else(|| "SQL group missing table lock".to_owned())?;
-            match session {
-                ReadSession::Sqlite { conn, .. } => {
-                    admit_sqlite_source_in_tx(conn, table, source)?;
+            match (&mut *session, id) {
+                (ReadSession::Sqlite { .. }, _) => {
+                    return Err("SQLite SQL pushdown is not supported".to_owned());
                 }
-                ReadSession::Postgres { client, .. } => {
-                    if pg_table_needs_admission(source, lock) {
-                        admit_postgres_source_in_tx(client, table, source)?;
-                    }
+                (ReadSession::Postgres { client, .. }, DbSourceIdentity::Postgres(pg_id)) => {
+                    admit_postgres_source_fast_in_tx(client, table, lock, pg_id, source)?;
+                }
+                _ => {
+                    return Err("mismatched database session and table identity".to_owned());
                 }
             }
             admitted.insert(*source_idx);
@@ -339,9 +339,7 @@ impl DbReadSessions {
             Ok(PushFlow::Continue)
         };
         match session {
-            ReadSession::Sqlite { conn, .. } => {
-                query_sqlite_sql_group_in_tx(conn, group, &mut gated)
-            }
+            ReadSession::Sqlite { .. } => Err("SQLite SQL pushdown is not supported".to_owned()),
             ReadSession::Postgres { client, .. } => {
                 query_postgres_sql_group_in_tx(client, group, &mut gated)
             }
@@ -495,6 +493,8 @@ mod tests {
             db_oid,
             rel_oid,
             covered_oids: covered.iter().copied().collect(),
+            interval_cols: BTreeSet::new(),
+            validated_checks: BTreeSet::new(),
         }
     }
 

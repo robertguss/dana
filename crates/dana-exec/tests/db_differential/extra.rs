@@ -339,3 +339,226 @@ table "items_int4" {
     }
     Ok(())
 }
+
+#[test]
+fn slice2b_pg_sql_admission_plan_tiers_and_live_domain_rejection() -> Result<(), Box<dyn Error>> {
+    use dana_exec::db::postgres::{
+        PgClusterId, PgSqlAdmissionPlan, PgTableIdentity, plan_pg_sql_admission,
+    };
+    use std::collections::BTreeSet;
+
+    let lock = parse_lock(
+        br#"database Pg postgres
+table "domain_total" {
+  row []
+  order []
+  id: bigint []
+  name: text [trusted]
+  key(.id)
+}
+table "financial" {
+  row []
+  order []
+  id: bigint []
+  amt: numeric []
+  score: double []
+  day: date []
+  ts: timestamptz []
+  naive_ts: timestamp []
+  dur: duration_us []
+  key(.id)
+}
+"#,
+    )?;
+    let pol =
+        parse_policy(b"allow read db Pg \"domain_total\" []\nallow read db Pg \"financial\" []\n")?;
+
+    let src_total = r#"
+schema Total {
+  id: Int
+  name: Text
+  key(.id)
+}
+source s = db(Pg, "domain_total") as Total
+pipeline p = s |> where(.id > 0)
+sink out = stdout from p
+"#;
+    let u_total = check_source(src_total.as_bytes(), &pol, Some(&lock))
+        .map_err(|d| d.render(Some(src_total)))?;
+    let total_lock = lock
+        .lookup_db("Pg", "domain_total")
+        .ok_or("missing domain_total lock")?;
+    let base_id = PgTableIdentity {
+        cluster: PgClusterId::Unknown,
+        db_oid: 1,
+        rel_oid: 10,
+        covered_oids: BTreeSet::from([10]),
+        interval_cols: BTreeSet::new(),
+        validated_checks: BTreeSet::new(),
+    };
+    assert_eq!(
+        plan_pg_sql_admission(
+            "domain_total",
+            total_lock,
+            &base_id,
+            &u_total.program.sources[0]
+        )?,
+        PgSqlAdmissionPlan::CatalogProven
+    );
+
+    let src_fin = r#"
+schema Fin {
+  id: Int
+  amt: Decimal
+  score: Float
+  day: Date
+  ts: Timestamp
+  naive_ts: Timestamp
+  dur: Duration
+  key(.id)
+}
+source s = db(Pg, "financial") as Fin
+pipeline p = s |> where(.id == 1)
+sink out = stdout from p
+"#;
+    let u_fin =
+        check_source(src_fin.as_bytes(), &pol, Some(&lock)).map_err(|d| d.render(Some(src_fin)))?;
+    let fin_lock = lock
+        .lookup_db("Pg", "financial")
+        .ok_or("missing financial lock")?;
+    let PgSqlAdmissionPlan::SqlCheck(sql) =
+        plan_pg_sql_admission("financial", fin_lock, &base_id, &u_fin.program.sources[0])?
+    else {
+        return Err(
+            "expected zero-transfer SqlCheck for numeric/float/date/timestamp table".into(),
+        );
+    };
+    assert!(
+        sql.starts_with("SELECT 1 FROM \"financial\" WHERE "),
+        "{sql}"
+    );
+    assert!(sql.ends_with(" LIMIT 1"), "{sql}");
+    assert!(sql.contains("trunc(\"amt\", 18)"), "{sql}");
+    assert!(
+        sql.contains("170141183460469231731.687303715884105727"),
+        "{sql}"
+    );
+    assert!(sql.contains("'NaN'::float8"), "{sql}");
+    assert!(sql.contains("DATE '0001-01-01'"), "{sql}");
+    assert!(
+        sql.contains("TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'"),
+        "{sql}"
+    );
+    assert!(sql.contains("TIMESTAMP '0001-01-01 00:00:00'"), "{sql}");
+
+    let mut interval_id = base_id.clone();
+    interval_id.interval_cols.insert("dur".to_owned());
+    assert_eq!(
+        plan_pg_sql_admission(
+            "financial",
+            fin_lock,
+            &interval_id,
+            &u_fin.program.sources[0]
+        )?,
+        PgSqlAdmissionPlan::NeedsFullScan
+    );
+
+    let src_float_only = r#"
+schema Flt {
+  id: Int
+  score: Float
+  key(.id)
+}
+source s = db(Pg, "financial") as Flt
+pipeline p = s |> where(.id == 1)
+sink out = stdout from p
+"#;
+    let u_flt = check_source(src_float_only.as_bytes(), &pol, Some(&lock))
+        .map_err(|d| d.render(Some(src_float_only)))?;
+    let mut checked_id = base_id.clone();
+    checked_id.validated_checks.insert(
+        "CHECK (((score <> 'NaN'::double precision) AND (score <> 'Infinity'::double precision) AND (score <> '-Infinity'::double precision)))".to_owned(),
+    );
+    assert_eq!(
+        plan_pg_sql_admission(
+            "financial",
+            fin_lock,
+            &checked_id,
+            &u_flt.program.sources[0]
+        )?,
+        PgSqlAdmissionPlan::CatalogProven
+    );
+
+    let src_where = r#"
+schema FinPred {
+  id: Int where .id > 0
+  score: Float
+  key(.id)
+}
+source s = db(Pg, "financial") as FinPred
+pipeline p = s |> select(.id, .score)
+sink out = stdout from p
+"#;
+    let u_pred = check_source(src_where.as_bytes(), &pol, Some(&lock))
+        .map_err(|d| d.render(Some(src_where)))?;
+    assert_eq!(
+        plan_pg_sql_admission("financial", fin_lock, &base_id, &u_pred.program.sources[0])?,
+        PgSqlAdmissionPlan::NeedsFullScan
+    );
+
+    let Some(pg) = EphemeralPostgres::start_or_skip()? else {
+        return Ok(());
+    };
+    let mut pgc = PostgresClient::connect(&parse_postgres_uri(&pg.uri_verify_full())?)?;
+    pgc.execute(
+        "CREATE TABLE financial (\
+           id BIGINT PRIMARY KEY, \
+           amt NUMERIC NOT NULL, \
+           score DOUBLE PRECISION NOT NULL, \
+           day DATE NOT NULL, \
+           ts TIMESTAMPTZ NOT NULL, \
+           naive_ts TIMESTAMP NOT NULL, \
+           dur BIGINT NOT NULL\
+         )",
+        &[],
+    )?;
+    pgc.execute(
+        "INSERT INTO financial VALUES \
+         (1, 12.50, 1.5, '2026-01-01', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00', 5000000), \
+         (2, 1.00000000000000000000, 2.5, '2026-01-02', '2026-01-02 00:00:00+00', '2026-01-02 00:00:00', 1000000)",
+        &[],
+    )?;
+    let dir = temp_dir("pg_adm_s2b_live")?;
+    let job_path = dir.join("fin.dana");
+    fs::write(&job_path, src_fin)?;
+    let cfg = RunConfig {
+        file: job_path,
+        policy: pol.clone(),
+        lock: Some(lock.clone()),
+        root: None,
+        db_bindings: BTreeMap::from([("Pg".to_owned(), pg.uri_verify_full())]),
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    let pushed_ok = run_with_config_opts(&cfg, true)?;
+    let vm_ok = run_with_config_opts(&cfg, false)?;
+    assert_eq!(pushed_ok, vm_ok);
+    assert!(pushed_ok.contains("12.5"));
+
+    pgc.execute(
+        "INSERT INTO financial VALUES \
+         (3, 1.0000000000000000001, 3.5, '2026-01-03', '2026-01-03 00:00:00+00', '2026-01-03 00:00:00', 1000000)",
+        &[],
+    )?;
+    assert!(
+        run_with_config_opts(&cfg, true).is_err(),
+        "filtered-out scale-19 numeric row must fail pushed SQL admission"
+    );
+    assert!(
+        run_with_config_opts(&cfg, false).is_err(),
+        "filtered-out scale-19 numeric row must fail VM admission"
+    );
+    Ok(())
+}

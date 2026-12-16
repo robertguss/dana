@@ -3,28 +3,11 @@
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
 use dana_core::ir::bigint::BigInt;
 use dana_core::ir::{Base, Payload, ScalarTy};
-use dana_core::oracle::scalar::SCALE;
-
-pub const INT_SPLIT_RADIX: i128 = 1_000_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowPostOp {
-    PassThrough {
-        sql_col: usize,
-    },
-    SumIntSplit {
-        hi_col: usize,
-        lo_col: usize,
-    },
-    RollingMeanIntSplit {
-        hi_col: usize,
-        lo_col: usize,
-        count_col: usize,
-    },
-    RollingMeanNumericText {
-        sum_col: usize,
-        count_col: usize,
-    },
+    PassThrough { sql_col: usize },
+    RollingMeanNumericText { sum_col: usize, count_col: usize },
 }
 
 pub fn finalize_window_post_batch(
@@ -50,26 +33,6 @@ pub fn finalize_window_post_batch(
                     return Err("post-op pass-through column out of bounds".into());
                 }
             }
-            WindowPostOp::SumIntSplit { hi_col, lo_col } => {
-                if hi_col >= n_sql || lo_col >= n_sql {
-                    return Err("post-op sum column out of bounds".into());
-                }
-                if out_tys[oi].base != Base::Int {
-                    return Err("split sum output type mismatch".into());
-                }
-            }
-            WindowPostOp::RollingMeanIntSplit {
-                hi_col,
-                lo_col,
-                count_col,
-            } => {
-                if hi_col >= n_sql || lo_col >= n_sql || count_col >= n_sql {
-                    return Err("post-op rolling_mean column out of bounds".into());
-                }
-                if out_tys[oi].base != Base::Decimal {
-                    return Err("rolling_mean output type mismatch".into());
-                }
-            }
             WindowPostOp::RollingMeanNumericText { sum_col, count_col } => {
                 if sum_col >= n_sql || count_col >= n_sql {
                     return Err("post-op rolling_mean column out of bounds".into());
@@ -88,40 +51,6 @@ pub fn finalize_window_post_batch(
         for op in post_ops {
             let val = match *op {
                 WindowPostOp::PassThrough { sql_col } => batch.cols[sql_col].get_payload(r),
-                WindowPostOp::SumIntSplit { hi_col, lo_col } => {
-                    let hi = extract_int(&batch.cols[hi_col], r, "sum hi")?;
-                    let lo = extract_int(&batch.cols[lo_col], r, "sum lo")?;
-                    let exact = i128::from(hi)
-                        .checked_mul(INT_SPLIT_RADIX)
-                        .and_then(|v| v.checked_add(i128::from(lo)))
-                        .ok_or_else(|| "sum arithmetic overflow".to_owned())?;
-                    let exact_i64 =
-                        i64::try_from(exact).map_err(|_| "sum arithmetic overflow".to_owned())?;
-                    Payload::Int(exact_i64)
-                }
-                WindowPostOp::RollingMeanIntSplit {
-                    hi_col,
-                    lo_col,
-                    count_col,
-                } => {
-                    let count = extract_nonneg_count(&batch.cols[count_col], r)?;
-                    if count == 0 {
-                        Payload::None
-                    } else {
-                        let hi = extract_int(&batch.cols[hi_col], r, "rolling_mean hi")?;
-                        let lo = extract_int(&batch.cols[lo_col], r, "rolling_mean lo")?;
-                        let exact = BigInt::from(i128::from(hi))
-                            .mul(&BigInt::from(INT_SPLIT_RADIX))
-                            .add(&BigInt::from(i128::from(lo)));
-                        let num = exact.mul(&BigInt::from(SCALE));
-                        let den = BigInt::from(i128::from(count));
-                        let q = num
-                            .round_div(&den)
-                            .and_then(|v| v.coefficient())
-                            .map_err(|_| "rolling_mean arithmetic overflow".to_owned())?;
-                        Payload::Decimal(q)
-                    }
-                }
                 WindowPostOp::RollingMeanNumericText { sum_col, count_col } => {
                     let count = extract_nonneg_count(&batch.cols[count_col], r)?;
                     if count == 0 {
@@ -156,14 +85,6 @@ pub fn finalize_window_post_batch(
         cols: out_tys.iter().map(|&ty| Column::empty(ty)).collect(),
         len: 0,
     }))
-}
-
-fn extract_int(col: &Column, row: usize, label: &str) -> Result<i64, String> {
-    match col.get_payload(row) {
-        Payload::Int(v) => Ok(v),
-        Payload::None => Err(format!("missing {label} payload")),
-        other => Err(format!("unexpected {label} payload: {other:?}")),
-    }
 }
 
 fn extract_nonneg_count(col: &Column, row: usize) -> Result<i64, String> {

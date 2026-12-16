@@ -10,8 +10,6 @@ use dana_core::ir::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_SQLITE_ROLLING_WINDOW: usize = 999_999_999;
-
 #[derive(Clone, Debug)]
 struct Candidate {
     db_conn: String,
@@ -343,7 +341,9 @@ fn eval_read_cand(
         .get(table)
         .ok_or_else(|| format!("table '{conn}.{table}' missing from schema.lock"))?;
     let dialect = match sec.engine {
-        DbEngine::Sqlite => SqlDialect::Sqlite,
+        DbEngine::Sqlite => {
+            return Err("SQLite sources execute directly in columnar VM".to_owned());
+        }
         DbEngine::Postgres => SqlDialect::Postgres,
     };
     if source.columns.iter().any(|c| c.predicate.is_some()) {
@@ -423,12 +423,8 @@ fn find_col_base(ty: &TableTy, name: &str) -> Result<Base, String> {
 }
 
 fn check_eq_key_base(base: Base, dialect: SqlDialect, op: &str) -> Result<(), String> {
-    if dialect == SqlDialect::Sqlite && matches!(base, Base::Decimal | Base::Timestamp) {
-        return Err(format!(
-            "{op} on {base:?} stays in VM on SQLite (canonical lossless TEXT representation)"
-        ));
-    }
-    if dialect == SqlDialect::Postgres && base == Base::Duration {
+    let SqlDialect::Postgres = dialect;
+    if base == Base::Duration {
         return Err(format!(
             "{op} on Duration stays in VM on PostgreSQL (bigint/interval representation)"
         ));
@@ -437,12 +433,8 @@ fn check_eq_key_base(base: Base, dialect: SqlDialect, op: &str) -> Result<(), St
 }
 
 fn check_order_base(base: Base, dialect: SqlDialect, op: &str) -> Result<(), String> {
-    if dialect == SqlDialect::Sqlite && matches!(base, Base::Decimal | Base::Timestamp) {
-        return Err(format!(
-            "{op} on {base:?} stays in VM on SQLite (exact chronological/numeric ordering)"
-        ));
-    }
-    if dialect == SqlDialect::Postgres && base == Base::Duration {
+    let SqlDialect::Postgres = dialect;
+    if base == Base::Duration {
         return Err(format!(
             "{op} on Duration stays in VM on PostgreSQL (bigint/interval representation)"
         ));
@@ -479,14 +471,10 @@ fn check_agg_pushable(agg: &Agg, dialect: SqlDialect) -> Result<(bool, bool), St
         }
         Agg::Sum(e) => {
             check_expr_pushable(e, dialect)?;
-            match (e.ty.base, dialect) {
-                (Base::Int, SqlDialect::Sqlite) => Ok((true, true)),
-                (Base::Int, SqlDialect::Postgres) => Ok((false, true)),
-                (Base::Decimal, SqlDialect::Postgres) => Ok((true, true)),
-                (Base::Decimal, SqlDialect::Sqlite) => {
-                    Err("sum(Decimal) stays in VM on SQLite".to_owned())
-                }
-                (Base::Float, _) => Err("exact 2^1074 sum(Float) stays in VM".to_owned()),
+            match e.ty.base {
+                Base::Int => Ok((false, true)),
+                Base::Decimal => Ok((true, true)),
+                Base::Float => Err("exact 2^1074 sum(Float) stays in VM".to_owned()),
                 _ => Err("unsupported sum type for SQL pushdown".to_owned()),
             }
         }
@@ -512,13 +500,10 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
         }
         Win::RunningSum(e) => {
             check_expr_pushable(e, dialect)?;
-            match (e.ty.base, dialect) {
-                (Base::Int, _) => Ok((false, true)),
-                (Base::Decimal, SqlDialect::Postgres) => Ok((true, true)),
-                (Base::Decimal, SqlDialect::Sqlite) => {
-                    Err("running_sum(Decimal) stays in VM on SQLite".to_owned())
-                }
-                (Base::Float, _) => Err("exact 2^1074 running_sum(Float) stays in VM".to_owned()),
+            match e.ty.base {
+                Base::Int => Ok((false, true)),
+                Base::Decimal => Ok((true, true)),
+                Base::Float => Err("exact 2^1074 running_sum(Float) stays in VM".to_owned()),
                 _ => Err("unsupported running_sum type for SQL pushdown".to_owned()),
             }
         }
@@ -529,18 +514,10 @@ fn check_win_pushable(win: &Win, dialect: SqlDialect) -> Result<(bool, bool), St
             if i64::try_from(*n - 1).is_err() {
                 return Err("rolling_mean window size exceeds i64 range".to_owned());
             }
-            if dialect == SqlDialect::Sqlite && *n > MAX_SQLITE_ROLLING_WINDOW {
-                return Err(
-                    "rolling_mean window size exceeds SQLite exact split-sum bound".to_owned(),
-                );
-            }
             check_expr_pushable(e, dialect)?;
-            match (e.ty.base, dialect) {
-                (Base::Int, _) | (Base::Decimal, SqlDialect::Postgres) => Ok((true, true)),
-                (Base::Decimal, SqlDialect::Sqlite) => {
-                    Err("rolling_mean(Decimal) stays in VM on SQLite".to_owned())
-                }
-                (Base::Float, _) => Err("exact 2^1074 rolling_mean(Float) stays in VM".to_owned()),
+            match e.ty.base {
+                Base::Int | Base::Decimal => Ok((true, true)),
+                Base::Float => Err("exact 2^1074 rolling_mean(Float) stays in VM".to_owned()),
                 _ => Err("unsupported rolling_mean type for SQL pushdown".to_owned()),
             }
         }
@@ -589,21 +566,11 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
             check_expr_pushable(a, dialect)?;
             match op {
                 Unary::Not | Unary::Trim | Unary::Lower | Unary::Empty | Unary::Coarsen => Ok(()),
-                Unary::Neg => match (a.ty.base, dialect) {
-                    (Base::Int | Base::Decimal | Base::Float, SqlDialect::Postgres) => Ok(()),
-                    (Base::Float, SqlDialect::Sqlite) => Ok(()),
-                    (Base::Int, SqlDialect::Sqlite) => Err(
-                        "Int negation stays in VM on SQLite (exact i64 overflow check)".to_owned(),
-                    ),
-                    (Base::Decimal, SqlDialect::Sqlite) => {
-                        Err("Decimal negation stays in VM on SQLite".to_owned())
-                    }
+                Unary::Neg => match a.ty.base {
+                    Base::Int | Base::Decimal | Base::Float => Ok(()),
                     _ => Err("unsupported negation type".to_owned()),
                 },
-                Unary::ToDecimal => match dialect {
-                    SqlDialect::Postgres => Ok(()),
-                    SqlDialect::Sqlite => Err("to_decimal stays in VM on SQLite".to_owned()),
-                },
+                Unary::ToDecimal => Ok(()),
                 Unary::ValidateToken => Err("validate_token executes in columnar VM".to_owned()),
                 Unary::Upper
                 | Unary::Len
@@ -637,48 +604,37 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                     Err("prefix/suffix predicate executes in columnar VM".to_owned())
                 }
                 Binary::Mod => Err("remainder operator executes in columnar VM".to_owned()),
-                Binary::Add | Binary::Sub => match (a.ty.base, dialect) {
-                    (Base::Int, SqlDialect::Postgres) => Ok(()),
-                    (Base::Int, SqlDialect::Sqlite) => Err(
-                        "Int arithmetic stays in VM on SQLite (exact i64 overflow check)".to_owned(),
-                    ),
-                    (Base::Decimal, _) => {
+                Binary::Add | Binary::Sub => match a.ty.base {
+                    Base::Int => Ok(()),
+                    Base::Decimal => {
                         Err("bounded 128-bit Decimal arithmetic stays in VM".to_owned())
                     }
-                    (Base::Float, _) => Err(
+                    Base::Float => Err(
                         "Float arithmetic stays in VM (exact IEEE-754 finite/underflow semantics)"
                             .to_owned(),
                     ),
-                    (Base::Date | Base::Timestamp | Base::Duration, _) => {
+                    Base::Date | Base::Timestamp | Base::Duration => {
                         Err("temporal arithmetic executes in columnar VM".to_owned())
                     }
                     _ => Err("unsupported arithmetic type".to_owned()),
                 },
-                Binary::Mul => match (a.ty.base, dialect) {
-                    (Base::Int, SqlDialect::Postgres) => Ok(()),
-                    (Base::Int, SqlDialect::Sqlite) => Err(
-                        "Int multiplication stays in VM on SQLite (exact i64 overflow check)"
-                            .to_owned(),
-                    ),
-                    (Base::Decimal, _) => {
+                Binary::Mul => match a.ty.base {
+                    Base::Int => Ok(()),
+                    Base::Decimal => {
                         Err("exact nearest-even Decimal multiplication stays in VM".to_owned())
                     }
-                    (Base::Float, _) => Err(
+                    Base::Float => Err(
                         "Float multiplication stays in VM (exact IEEE-754 finite/underflow semantics)"
                             .to_owned(),
                     ),
                     _ => Err("unsupported multiplication type".to_owned()),
                 },
-                Binary::Div => match (a.ty.base, dialect) {
-                    (Base::Int, SqlDialect::Postgres) => Ok(()),
-                    (Base::Int, SqlDialect::Sqlite) => {
-                        Err("Int division stays in VM on SQLite (exact zero/overflow check)"
-                            .to_owned())
-                    }
-                    (Base::Decimal, _) => {
+                Binary::Div => match a.ty.base {
+                    Base::Int => Ok(()),
+                    Base::Decimal => {
                         Err("exact nearest-even Decimal division stays in VM".to_owned())
                     }
-                    (Base::Float, _) => {
+                    Base::Float => {
                         Err("Float division stays in VM (exact non-finite guard)".to_owned())
                     }
                     _ => Err("unsupported division type".to_owned()),

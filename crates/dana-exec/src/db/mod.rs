@@ -18,7 +18,6 @@ use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SqlDialect {
-    Sqlite,
     Postgres,
 }
 
@@ -26,7 +25,6 @@ impl SqlDialect {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Sqlite => "sqlite",
             Self::Postgres => "postgres",
         }
     }
