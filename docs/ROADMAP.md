@@ -1,6 +1,6 @@
 # Dana Roadmap
 
-Current baseline: **`0.9.2-alpha`**. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
+Current baseline: **`0.10.0-alpha`** *(Phase 2 implemented and verified; awaiting adversarial review and human approval before tagging `v0.10.0-alpha`)*. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
 > **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
@@ -33,16 +33,16 @@ Cut dead weight accumulated during Phase 1.5 and chronological slice delivery.
   - Consolidated live operator `stdout` (`crates/dana-exec/src/runtime/sinks.rs`), strict `dry-run` canonical-sort buffering and untrusted destination-membership diff gating (`crates/dana-exec/src/runtime/dry_run.rs`), and `dry_run_render.rs` onto `dana_core::oracle::observer` (`table_visibility`, `StructurePolicy`, `observe_cell_bytes`, `observe_cell`), and enforced untrusted-structure withholding/canonical sorting in lockstep across Rust `agent = true` and `formal/DanaCore/Visibility.lean`.
   - Reorganized all chronological `slice1*`/`remediation_*`/`phase1_*` test files across `dana-core` and `dana-exec` into domain suites (shrinking `dana-exec` from 29 to 17 domain test targets, eliminating verified duplicates in `phase1_workflows/interop_pg.rs`), and unified all test temporary directories (outside `EphemeralPostgres`'s cluster-scoped `Drop`) onto shared RAII `common/temp.rs`.
 
-### Phase 2 (`0.10.0-alpha`) — Operational Core & Adapter Architecture
+### Phase 2 (`0.10.0-alpha`) — Operational Core & Adapter Architecture *(implemented & verified; awaiting adversarial review and human approval)*
 Make regulated jobs genuinely operable and eliminate fragile NIH runtime maintenance.
 
-- **Evaluate `cargo-vet`-audited adapters in `crates/dana-exec`:** Keep `crates/dana-core` strictly zero-crate and `#![forbid(unsafe_code)]` forever. Replace the ~10.9k LOC of hand-rolled Parquet, Postgres, TLS, zlib/zstd FFI shims and 285k LOC of vendored SQLite C source with `cargo-vet`-reviewed Rust crates where that eliminates `unsafe` FFI modules and unlocks real-world Parquet (`INT8..UINT64`, `BYTE_STREAM_SPLIT`, naive timestamps) and Postgres (`bpchar`/`CHAR(n)`, mTLS, PgBouncer, channel binding) compatibility.
-- **Fix or cut SQL pushdown (`crates/dana-exec/src/plan/`):** Either eliminate mandatory full-table pre-admission scans on pushed SQL queries (via SQL-side domain checks or explicit trusted-constraint locks) so pushdown delivers real I/O savings, or delete SQLite pushdown and split-radix complexity.
-- **Operational durability and governance:**
-  - Reference host deployment with OS isolation and verified input/policy versions.
-  - Private pre-effect execution ledger (`dana.ledger`), multi-sink recovery/idempotency, and cross-run release budgets.
-  - Per-sink/per-plan release approval targeting (replacing file-wide `(digest, reason)` matching).
-  - Close the `1+1=2` suppression reconstruction hole.
+- [x] **Replace FFI and hand-rolled adapters with `cargo-vet`-tracked crates in `crates/dana-exec` (Slice 2C):** Kept `crates/dana-core` strictly zero-crate and `#![forbid(unsafe_code)]` forever. Deleted 100% of `crates/dana-exec/src/ffi/`, `crates/dana-exec/build.rs`, `third_party/sqlite/` (285k LOC C), hand-rolled Parquet low-level codecs, and hand-rolled PostgreSQL wire/auth, compiling 100% of workspace `.rs` files under `#![forbid(unsafe_code)]`. Replaced adapters with `flate2`, `zstd`, `getrandom`, `zeroize`, `rusqlite` (bundled+hooks+math functions), `postgres` + `tokio-postgres-rustls` + `rustls` (unlocking `bpchar`/`CHAR(n)`, mTLS `sslcert`/`sslkey`, `channel_binding`, and PgBouncer-safe unnamed queries), and `parquet` 60.2 without Arrow (unlocking `INT8..UINT64`, `BYTE_STREAM_SPLIT`, `DELTA_*`, `RLE_DICTIONARY`, DataPage V1/V2, and naive timestamps), gated by `cargo vet --locked` and `tests/audit_sources.py`.
+- [x] **SQL pushdown surgery (Slice 2B):** Deleted SQLite SQL pushdown (`SqlDialect::Sqlite`, `query_sqlite_sql_group_in_tx`, `admit_sqlite_source_in_tx`) and split-radix workarounds (`INT_SPLIT_RADIX`, `SumIntSplit`, `RollingMeanIntSplit`); SQLite streams directly through the columnar VM. Added two-tier PostgreSQL SQL pushdown admission (`PgTableIdentity.{interval_cols, validated_checks}`, `PgSqlAdmissionPlan`, `admit_postgres_source_fast_in_tx`) for O(1) catalog `CHECK` proofs and single-query zero-transfer SQL-side domain admission on `numeric`/`float`/`date`/`timestamp`.
+- [x] **Operational durability and governance (Slices 2A & 2D):**
+  - Closed the `1+1=2` / `1+4=5` / `1+1+1+1+1=5` complementary suppression reconstruction holes across Lean (`Relations.lean`), Rust Oracle (`suppress.rs`), and VM (`vm/agg.rs`) (`h >= 2 && S >= k + h - 1`).
+  - Replaced file-wide release grants with exact per-sink / per-plan `allow release "<digest>" sink <name> plan <idx> "<reason>"` targeting (plus shared-plan anti-piggyback guard) and added `releases` to `dana explain`.
+  - Added mandatory owner-only `dana.ledger` (`0600`/`0700`, `O_NOFOLLOW`, `nlink == 1`, exclusive `File::lock()`) on all regulated `dana run --allow-export` and `release_budget`-governed runs, with pre-effect `prepared` → `sink_committed` → `committed`/`failed` JSONL records, cross-run `release_budget` enforcement debited at `prepared` time, `--resume <run_id>` multi-sink recovery, `--idempotency-key`, `dana ledger status [--json]`, `--expected-policy-sha256`, `--expected-lock-sha256`, `--input-manifest` + post-read file TOCTOU detection, and MCP ledger isolation.
+  - Added Linux reference host deployment with OS isolation (`deploy/systemd/dana-mcp.service`, `deploy/systemd/dana-run@.service`, `deploy/host-run.sh`, [DEPLOYMENT.md](DEPLOYMENT.md)).
 
 ### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth
 Remove everyday ETL blockers and replace smoke checks with real verification.
