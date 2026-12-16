@@ -4,7 +4,7 @@ mod common;
 use common::repo_root;
 use dana_core::host::{
     lock::{DbEngine, NativeType, parse_lock},
-    policy::{Policy, ReleaseKey, ReleaseTarget, intersect_policies, parse_policy},
+    policy::{BudgetTarget, Policy, ReleaseKey, ReleaseTarget, intersect_policies, parse_policy},
 };
 use dana_core::ir::{Base, Target, Trust};
 use std::collections::BTreeSet;
@@ -709,5 +709,72 @@ sink up = db_upsert(Store, "dst_sec_col", key: .id, allows: [secret]) from s
     };
     assert_eq!(err10.code, "E0203");
     assert!(err10.message.contains("row floor"), "err={}", err10.message);
+    Ok(())
+}
+
+#[test]
+fn policy_release_budget_parsing_and_intersection() -> Result<(), String> {
+    let p1 = parse_policy(
+        b"\
+release_budget file \"reports/out.csv\" 10
+release_budget db Warehouse \"summary\" 5
+release_budget stdout 4
+",
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        p1.release_budgets.get(&BudgetTarget::Target(Target::File(
+            "reports/out.csv".into()
+        ))),
+        Some(&10)
+    );
+    assert_eq!(
+        p1.release_budgets.get(&BudgetTarget::Target(Target::Db(
+            "Warehouse".into(),
+            "summary".into()
+        ))),
+        Some(&5)
+    );
+    assert_eq!(p1.release_budgets.get(&BudgetTarget::Stdout), Some(&4));
+
+    let p2 = parse_policy(
+        b"\
+release_budget file \"reports/out.csv\" 3
+release_budget file \"reports/other.csv\" 2
+",
+    )
+    .map_err(|e| e.to_string())?;
+    let merged = intersect_policies(&[p1, p2]);
+    assert_eq!(
+        merged
+            .release_budgets
+            .get(&BudgetTarget::Target(Target::File(
+                "reports/out.csv".into()
+            ))),
+        Some(&3)
+    );
+    assert_eq!(
+        merged
+            .release_budgets
+            .get(&BudgetTarget::Target(Target::File(
+                "reports/other.csv".into()
+            ))),
+        Some(&2)
+    );
+    assert_eq!(
+        merged.release_budgets.get(&BudgetTarget::Target(Target::Db(
+            "Warehouse".into(),
+            "summary".into()
+        ))),
+        Some(&5)
+    );
+    assert_eq!(merged.release_budgets.get(&BudgetTarget::Stdout), Some(&4));
+
+    assert!(parse_policy(b"release_budget stdout 0\n").is_err());
+    assert!(
+        parse_policy(b"release_budget file \"a.csv\" 1\nrelease_budget file \"a.csv\" 2\n")
+            .is_err()
+    );
+    assert!(parse_policy(b"release_budget file \"../escape.csv\" 1\n").is_err());
     Ok(())
 }

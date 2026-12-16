@@ -28,6 +28,7 @@ pub(super) struct PreparedResources {
     pub(super) fs_host: Option<HostFs>,
     pub(super) db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     pub(super) secrets: BTreeMap<String, Rc<SecretBuf>>,
+    pub(super) file_ids: BTreeSet<FileIdentity>,
 }
 
 fn live_sources(program: &Program, active: &BTreeSet<usize>) -> BTreeSet<usize> {
@@ -190,6 +191,7 @@ pub(super) fn prepare_resources(
         }
     }
 
+    let mut file_ids: BTreeSet<FileIdentity> = read_ids.clone();
     if preview {
         if let Some(ref host) = fs_host {
             let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -206,6 +208,7 @@ pub(super) fn prepare_resources(
                     if !write_paths.insert(existing_path) || !write_ids.insert(existing_id) {
                         return Err(format!("multiple file sinks alias the same file '{rel}'"));
                     }
+                    file_ids.insert(existing_id);
                 }
             }
         }
@@ -228,10 +231,11 @@ pub(super) fn prepare_resources(
                 if !write_paths.insert(dest_path) {
                     return Err(format!("multiple file sinks target the same path '{rel}'"));
                 }
-                if let Some(id) = maybe_id
-                    && !write_ids.insert(id)
-                {
-                    return Err(format!("multiple file sinks alias the same file '{rel}'"));
+                if let Some(id) = maybe_id {
+                    if !write_ids.insert(id) {
+                        return Err(format!("multiple file sinks alias the same file '{rel}'"));
+                    }
+                    file_ids.insert(id);
                 }
             }
         }
@@ -241,6 +245,7 @@ pub(super) fn prepare_resources(
         fs_host,
         db_resolved,
         secrets,
+        file_ids,
     })
 }
 

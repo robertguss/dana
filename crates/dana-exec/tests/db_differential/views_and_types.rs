@@ -158,6 +158,7 @@ sink write_ok = db_upsert(App, "dst_ok", key: .id, allows: []) from p_wide
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let pushed = run_with_config_opts(&cfg, true)?;
     let vm = run_with_config_opts(&cfg, false)?;
@@ -254,6 +255,7 @@ sink bad = db_upsert(App, "dst_missing_req", key: .id, allows: []) from wide
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let dry_req_err = dry_run_with_config(&req_cfg)
         .err()
@@ -314,6 +316,7 @@ sink bad = db_upsert(App, "active_items", key: .id, allows: []) from wide
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let dry_view_err = dry_run_with_config(&view_cfg)
         .err()
@@ -709,6 +712,7 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let pushed = run_with_config_opts(&cfg, true)?;
     let vm = run_with_config_opts(&cfg, false)?;

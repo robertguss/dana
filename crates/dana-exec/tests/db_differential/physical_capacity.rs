@@ -259,6 +259,7 @@ sink one = db_upsert(Store, "dest", key: .id, allows: []) from s
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     assert!(matches!(run_with_config(&config), Err(e) if e.contains("same SQLite database")));
     let count = |name| -> Result<i64, Box<dyn Error>> {
@@ -360,6 +361,7 @@ fn sqlite_non_strict_invalid_cell_fails_under_pushed_count_and_vm() -> Result<()
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let pushed_err = run_with_config_opts(&cfg, true)
         .err()
@@ -438,6 +440,7 @@ fn sqlite_large_same_db_rollback_journal_upsert_does_not_deadlock() -> Result<()
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     run_with_config(&cfg)?;
     let mut cnt = conn.prepare("SELECT COUNT(*) FROM dst")?;

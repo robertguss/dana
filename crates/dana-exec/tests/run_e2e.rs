@@ -300,10 +300,18 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
     assert!(!tmp.path.join("reports/enrollment.parquet").exists());
     assert!(!tmp.path.join("reports").exists());
 
+    let ledger_dir = tmp.path.join("e2e_ledger");
+    fs::create_dir_all(&ledger_dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))?;
+    let ledger_path = ledger_dir.join("dana.ledger");
+    let ledger_str = ledger_path.to_str().ok_or("non-utf8 ledger")?;
     let ok_out = run_cmd(
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            ledger_str,
             "--root",
             tmp.path.to_str().ok_or("non-utf8")?,
             "--policy",
@@ -382,6 +390,8 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            ledger_str,
             "--root",
             tmp.path.to_str().ok_or("non-utf8")?,
             "--policy",
@@ -408,10 +418,18 @@ fn fail_closed_postgres_and_sqlite_tx_rollback() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("sec_boundaries")?;
     let root = repo_root();
 
+    let sec_ledger_dir = tmp.path.join("sec_ledger");
+    fs::create_dir_all(&sec_ledger_dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(&sec_ledger_dir, fs::Permissions::from_mode(0o700))?;
+    let sec_ledger_path = sec_ledger_dir.join("dana.ledger");
+    let sec_ledger_str = sec_ledger_path.to_str().ok_or("non-utf8 ledger")?;
     let enroll_pg = run_cmd(
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            sec_ledger_str,
             "--root",
             tmp.path.to_str().ok_or("non-utf8")?,
             "--policy",

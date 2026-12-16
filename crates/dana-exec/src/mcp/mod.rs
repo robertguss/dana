@@ -146,6 +146,12 @@ fn parse_mcp_config(
                     .into(),
             );
         }
+        if key == "DANA_LEDGER" {
+            return Err(
+                "DANA_LEDGER environment variable is forbidden on 'dana mcp' (zero ledger access)"
+                    .into(),
+            );
+        }
     }
     for arg in rest {
         for (flag, reason) in [
@@ -168,6 +174,30 @@ fn parse_mcp_config(
             (
                 "--secret-file",
                 "--secret-file is forbidden on 'dana mcp' (zero live secret access)",
+            ),
+            (
+                "--ledger",
+                "--ledger is forbidden on 'dana mcp' (zero ledger access)",
+            ),
+            (
+                "--resume",
+                "--resume is forbidden on 'dana mcp' (zero ledger access)",
+            ),
+            (
+                "--idempotency-key",
+                "--idempotency-key is forbidden on 'dana mcp' (zero ledger access)",
+            ),
+            (
+                "--expected-policy-sha256",
+                "--expected-policy-sha256 is forbidden on 'dana mcp'",
+            ),
+            (
+                "--expected-lock-sha256",
+                "--expected-lock-sha256 is forbidden on 'dana mcp'",
+            ),
+            (
+                "--input-manifest",
+                "--input-manifest is forbidden on 'dana mcp' (zero live data access)",
             ),
         ] {
             if arg == flag || arg.starts_with(&format!("{flag}=")) {

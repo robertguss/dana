@@ -123,6 +123,7 @@ fn pilot_registrar_sync_staged_jsonl_postgres_quarantine_and_zero_leaks() -> Res
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let denied = run_with_config(&cfg_no_export)
         .err()
@@ -166,8 +167,17 @@ fn pilot_registrar_sync_staged_jsonl_postgres_quarantine_and_zero_leaks() -> Res
         vec![(1001, "alice.existing@wts.edu".into(), "MDiv".into())]
     );
 
+    let ledger_dir = dir.path().join("reg_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     let mut cfg_export = cfg_no_export;
     cfg_export.allow_export = true;
+    cfg_export.durability.ledger = Some(ledger_dir.join("dana.ledger"));
     let run_out = run_with_config(&cfg_export)?;
     assert_eq!(run_out, "ok\n");
     assert_no_sentinels("run-stdout", &run_out, &sentinels);

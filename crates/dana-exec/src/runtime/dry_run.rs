@@ -334,6 +334,7 @@ fn prepare_dry_run_host<'a>(
         fs_host,
         db_resolved,
         secrets,
+        file_ids: _,
     } = prepare_resources(program, cfg, true)?;
 
     let sink_diff_allowed: Vec<bool> = program

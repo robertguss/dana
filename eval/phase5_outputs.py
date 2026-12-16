@@ -164,7 +164,9 @@ def check_outputs(dana, task_id, tmp, source, policy, lock, timeout):
         path.chmod(0o600)
     args = [dana, "run", source, "--policy", policy, "--lock", lock, "--root", root]
     if fixture.report:
-        args.append("--allow-export")
+        ledger_dir = tmp / "ledger"
+        ledger_dir.mkdir(mode=0o700)
+        args.extend(["--allow-export", "--ledger", str(ledger_dir / "dana.ledger")])
     with campus(tmp, fixture.setup, timeout) as (env, query):
         if task_id == "T09":
             env["DANA_SECRET_pseudo_key"] = secrets.token_hex(32)

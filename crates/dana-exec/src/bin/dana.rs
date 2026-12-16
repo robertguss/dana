@@ -13,7 +13,7 @@ use std::{
 
 const GUIDE_REFERENCE: &str = include_str!("../../../../docs/REFERENCE.md");
 const GUIDE_PRIVACY: &str = include_str!("../../../../docs/PRIVACY.md");
-const USAGE: &str = "usage: dana <check|format|test|guide|run|dry-run|explain|schema-sync|infer-schema|mcp> [options] [FILE]\n       dana --help | --version";
+const USAGE: &str = "usage: dana <check|format|test|guide|run|dry-run|explain|ledger|schema-sync|infer-schema|mcp> [options] [FILE]\n       dana --help | --version";
 
 fn main() -> ExitCode {
     match run() {
@@ -102,6 +102,7 @@ fn run() -> Result<(), String> {
         "run" => dana_exec::runtime::run_cli(&rest),
         "dry-run" => dana_exec::runtime::dry_run::dry_run_cli(&rest),
         "explain" => dana_exec::runtime::explain::explain_cli(&rest),
+        "ledger" => dana_exec::runtime::ledger_cli(&rest),
         "schema-sync" => dana_exec::runtime::schema_sync::schema_sync_cli(&rest),
         "infer-schema" => dana_exec::runtime::infer_schema::infer_schema_cli(&rest),
         "mcp" => dana_exec::mcp::mcp_cli(&rest),

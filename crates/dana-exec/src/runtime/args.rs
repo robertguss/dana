@@ -2,15 +2,41 @@
 
 use crate::db::redact_uri_credentials;
 use crate::formats::parquet::ParquetCompression;
+use crate::runtime::ledger::{effective_ledger_path, is_valid_run_id, validate_idempotency_key};
+use crate::runtime::versions::hash_policy_raw_snapshots;
 use crate::secret::SecretBuf;
 use dana_core::firewall::FirewallRules;
+use dana_core::host::is_valid_digest_hex;
 use dana_core::host::lock::{SchemaLock, parse_lock};
 use dana_core::host::policy::{Policy, intersect_policies, parse_policy};
+use dana_core::ir::{hex, sha256::sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default)]
+pub struct DurabilityConfig {
+    pub ledger: Option<PathBuf>,
+    pub resume_run_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub expected_policy_sha256: Option<String>,
+    pub expected_lock_sha256: Option<String>,
+    pub input_manifest: Option<PathBuf>,
+    pub policy_sha256: Option<String>,
+    pub lock_sha256: Option<String>,
+}
+
+impl DurabilityConfig {
+    #[must_use]
+    pub fn needs_versions(&self) -> bool {
+        self.ledger.is_some()
+            || self.resume_run_id.is_some()
+            || self.idempotency_key.is_some()
+            || self.input_manifest.is_some()
+    }
+}
 
 #[derive(Clone)]
 pub struct RunConfig {
@@ -23,6 +49,7 @@ pub struct RunConfig {
     pub params: BTreeMap<String, String>,
     pub allow_export: bool,
     pub parquet_compression: ParquetCompression,
+    pub durability: DurabilityConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +95,7 @@ impl fmt::Debug for RunConfig {
             .field("params", &self.params)
             .field("allow_export", &self.allow_export)
             .field("parquet_compression", &self.parquet_compression)
+            .field("durability", &self.durability)
             .finish()
     }
 }
@@ -202,6 +230,12 @@ fn parse_exec_args(
     let mut allow_export = false;
     let mut preview = PreviewMode::Strict;
     let mut parquet_compression = ParquetCompression::Zstd;
+    let mut ledger: Option<PathBuf> = None;
+    let mut resume_run_id: Option<String> = None;
+    let mut idempotency_key: Option<String> = None;
+    let mut expected_policy_sha256: Option<String> = None;
+    let mut expected_lock_sha256: Option<String> = None;
+    let mut input_manifest: Option<PathBuf> = None;
     let mut file: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -286,6 +320,80 @@ fn parse_exec_args(
                     .ok_or_else(|| "missing codec after --parquet-compression".to_owned())?;
                 parquet_compression = ParquetCompression::parse_cli(val)?;
             }
+            "--ledger" if allow_write_flags => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing path after --ledger".to_owned())?;
+                if ledger.is_some() {
+                    return Err("duplicate --ledger flag".into());
+                }
+                ledger = Some(PathBuf::from(val));
+            }
+            "--resume" if allow_write_flags => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing RUN_ID after --resume".to_owned())?;
+                if resume_run_id.is_some() {
+                    return Err("duplicate --resume flag".into());
+                }
+                if !is_valid_run_id(val) {
+                    return Err("invalid --resume RUN_ID: expected 32 lowercase hex digits".into());
+                }
+                resume_run_id = Some(val.clone());
+            }
+            "--idempotency-key" if allow_write_flags => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing KEY after --idempotency-key".to_owned())?;
+                if idempotency_key.is_some() {
+                    return Err("duplicate --idempotency-key flag".into());
+                }
+                validate_idempotency_key(val)?;
+                idempotency_key = Some(val.clone());
+            }
+            "--expected-policy-sha256" if allow_write_flags => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing HEX after --expected-policy-sha256".to_owned())?;
+                if expected_policy_sha256.is_some() {
+                    return Err("duplicate --expected-policy-sha256 flag".into());
+                }
+                if !is_valid_digest_hex(val) {
+                    return Err(
+                        "invalid --expected-policy-sha256: expected 64 lowercase hex digits".into(),
+                    );
+                }
+                expected_policy_sha256 = Some(val.clone());
+            }
+            "--expected-lock-sha256" if allow_write_flags => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing HEX after --expected-lock-sha256".to_owned())?;
+                if expected_lock_sha256.is_some() {
+                    return Err("duplicate --expected-lock-sha256 flag".into());
+                }
+                if !is_valid_digest_hex(val) {
+                    return Err(
+                        "invalid --expected-lock-sha256: expected 64 lowercase hex digits".into(),
+                    );
+                }
+                expected_lock_sha256 = Some(val.clone());
+            }
+            "--input-manifest" if allow_write_flags => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing path after --input-manifest".to_owned())?;
+                if input_manifest.is_some() {
+                    return Err("duplicate --input-manifest flag".into());
+                }
+                input_manifest = Some(PathBuf::from(val));
+            }
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for dana {cmd}",
@@ -307,16 +415,39 @@ fn parse_exec_args(
 
     let file = file.ok_or_else(|| {
         if allow_write_flags {
-            "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-export] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
+            "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-export] [--ledger PATH] [--resume RUN_ID] [--idempotency-key KEY] [--expected-policy-sha256 HEX] [--expected-lock-sha256 HEX] [--input-manifest PATH] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
         } else {
             "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-preview] FILE".to_owned()
         }
     })?;
 
-    let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    if resume_run_id.is_some() && idempotency_key.is_some() {
+        return Err("--resume and --idempotency-key cannot be combined".into());
+    }
+
+    let (all_policy_paths, eff_lock_path) = effective_metadata_paths(&policy_paths, lock_path)?;
+    let mut policy_snapshots: Vec<Vec<u8>> = Vec::new();
+    let mut lock_raw_sha256: Option<String> = None;
+    let (maybe_policy, lock) = read_host_policy_and_lock(
+        &all_policy_paths,
+        eff_lock_path.as_deref(),
+        |kind, bytes| {
+            match kind {
+                HostConfigKind::Policy => policy_snapshots.push(bytes.to_vec()),
+                HostConfigKind::Lock => lock_raw_sha256 = Some(hex(&sha256(bytes))),
+            }
+            Ok(())
+        },
+    )?;
     let policy = maybe_policy.unwrap_or_default();
+    let policy_sha256 = Some(hash_policy_raw_snapshots(&policy_snapshots));
 
     let root = effective_root(root)?;
+    let ledger = if allow_write_flags {
+        effective_ledger_path(ledger)?
+    } else {
+        None
+    };
 
     Ok((
         RunConfig {
@@ -329,6 +460,16 @@ fn parse_exec_args(
             params,
             allow_export,
             parquet_compression,
+            durability: DurabilityConfig {
+                ledger,
+                resume_run_id,
+                idempotency_key,
+                expected_policy_sha256,
+                expected_lock_sha256,
+                input_manifest,
+                policy_sha256,
+                lock_sha256: lock_raw_sha256,
+            },
         },
         preview,
     ))

@@ -486,6 +486,7 @@ fn static_preflight_errors_cli_flags_and_render_defense_in_depth()
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     assert!(dry_run_with_config(&cfg_export).is_err());
 

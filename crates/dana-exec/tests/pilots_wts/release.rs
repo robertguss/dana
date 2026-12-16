@@ -192,6 +192,14 @@ allow release \"{digest}\" sink linked_notes plan 7 \"pseudonymize\" [pii]\n"
         "888.00",
     ];
 
+    let ledger_dir = dir.path().join("release_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     let cfg = RunConfig {
         file: dana_path,
         policy: full_policy.clone(),
@@ -202,6 +210,10 @@ allow release \"{digest}\" sink linked_notes plan 7 \"pseudonymize\" [pii]\n"
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        durability: dana_exec::runtime::DurabilityConfig {
+            ledger: Some(ledger_dir.join("dana.ledger")),
+            ..Default::default()
+        },
     };
 
     let dry_cfg = RunConfig {

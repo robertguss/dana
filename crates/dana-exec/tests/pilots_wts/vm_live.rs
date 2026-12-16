@@ -188,6 +188,15 @@ allow export file \"out/declassified.csv\" [pii, ferpa, financial]\n";
 
     let rd_path = ws.join("redact_declass.dana");
     fs::write(&rd_path, redact_declassify_src).map_err(|e| e.to_string())?;
+    let ledger_dir = dir.path().join("vm_live_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let ledger_path = ledger_dir.join("dana.ledger");
     let cfg_rd = RunConfig {
         file: rd_path,
         policy: full_policy,
@@ -198,6 +207,10 @@ allow export file \"out/declassified.csv\" [pii, ferpa, financial]\n";
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        durability: dana_exec::runtime::DurabilityConfig {
+            ledger: Some(ledger_path.clone()),
+            ..Default::default()
+        },
     };
     let out_rd = run_with_config(&cfg_rd)?;
     assert_eq!(out_rd, "ok\n");
@@ -252,6 +265,10 @@ allow export file \"out/overwritten.csv\" [pii, ferpa, financial]\n";
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        durability: dana_exec::runtime::DurabilityConfig {
+            ledger: Some(ledger_path.clone()),
+            ..Default::default()
+        },
     };
     let out_ow = run_with_config(&cfg_ow)?;
     assert_eq!(out_ow, "ok\n");
@@ -298,6 +315,10 @@ allow export file \"out/overwritten_sorted.csv\" [pii, ferpa, financial]\n";
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        durability: dana_exec::runtime::DurabilityConfig {
+            ledger: Some(ledger_path),
+            ..Default::default()
+        },
     };
     let out_ows = run_with_config(&cfg_ows)?;
     assert_eq!(out_ows, "ok\n");
@@ -378,6 +399,7 @@ table "items" {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let denied = run_with_config(&cfg_no_export)
         .err()
@@ -385,8 +407,17 @@ table "items" {
     assert!(denied.contains("export denied"));
     assert!(!denied.contains("does_not_exist.sqlite"));
 
+    let ledger_dir = dir.path().join("empty_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     let mut cfg_export = cfg_no_export;
     cfg_export.allow_export = true;
+    cfg_export.durability.ledger = Some(ledger_dir.join("dana.ledger"));
     let err = run_with_config(&cfg_export)
         .err()
         .ok_or_else(|| "missing sqlite db must fail".to_owned())?;

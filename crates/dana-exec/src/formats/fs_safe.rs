@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x0004;
 #[cfg(all(
@@ -21,7 +21,7 @@ const O_NONBLOCK: i32 = 0x0004;
         target_arch = "s390x"
     )
 ))]
-const O_NOFOLLOW: i32 = 0o400000;
+pub(crate) const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(
     target_os = "linux",
     any(
@@ -31,7 +31,7 @@ const O_NOFOLLOW: i32 = 0o400000;
         target_arch = "powerpc64"
     )
 ))]
-const O_NOFOLLOW: i32 = 0o100000;
+pub(crate) const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(
     target_os = "linux",
     any(
@@ -47,7 +47,7 @@ const O_NOFOLLOW: i32 = 0o100000;
 ))]
 const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-const O_NOFOLLOW: i32 = 0;
+pub(crate) const O_NOFOLLOW: i32 = 0;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const O_NONBLOCK: i32 = 0;
 
@@ -60,7 +60,7 @@ pub struct FileIdentity {
 }
 
 #[cfg(unix)]
-fn file_identity(meta: &fs::Metadata) -> FileIdentity {
+pub(crate) fn file_identity(meta: &fs::Metadata) -> FileIdentity {
     FileIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -68,12 +68,16 @@ fn file_identity(meta: &fs::Metadata) -> FileIdentity {
 }
 
 #[cfg(not(unix))]
-fn file_identity(_meta: &fs::Metadata) -> FileIdentity {
+pub(crate) fn file_identity(_meta: &fs::Metadata) -> FileIdentity {
     FileIdentity { dev: 0, ino: 0 }
 }
 
 #[cfg(unix)]
-fn require_owner_only(meta: &fs::Metadata, path: &Path, kind: &str) -> Result<(), String> {
+pub(crate) fn require_owner_only(
+    meta: &fs::Metadata,
+    path: &Path,
+    kind: &str,
+) -> Result<(), String> {
     let mode = meta.mode() & 0o777;
     if (mode & 0o077) != 0 {
         return Err(format!(
@@ -86,11 +90,15 @@ fn require_owner_only(meta: &fs::Metadata, path: &Path, kind: &str) -> Result<()
 }
 
 #[cfg(not(unix))]
-fn require_owner_only(_meta: &fs::Metadata, _path: &Path, _kind: &str) -> Result<(), String> {
+pub(crate) fn require_owner_only(
+    _meta: &fs::Metadata,
+    _path: &Path,
+    _kind: &str,
+) -> Result<(), String> {
     Ok(())
 }
 
-fn open_readonly_nofollow(path: &Path) -> Result<File, String> {
+pub(crate) fn open_readonly_nofollow(path: &Path) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]

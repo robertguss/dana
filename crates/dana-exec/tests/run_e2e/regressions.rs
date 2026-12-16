@@ -62,10 +62,20 @@ fn protected_stdout_requires_allow_export_before_source_access() -> Result<(), B
     assert_eq!(err_zero, err_two);
     assert_eq!(no_exp_zero.stdout, no_exp_two.stdout);
 
+    let ledger_dir = tmp.path.join("reg_ledger");
+    fs::create_dir_all(&ledger_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let ledger_path = ledger_dir.join("dana.ledger");
     let with_exp = run_cmd(
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            ledger_path.to_str().ok_or("utf8")?,
             "--root",
             tmp.path.to_str().ok_or("utf8")?,
             "--policy",

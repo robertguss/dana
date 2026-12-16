@@ -1,0 +1,35 @@
+[Unit]
+Description=Dana MCP Agent Compiler Service (Zero Live Data Access)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=dana-agent
+Group=dana-agent
+UMask=0077
+ExecStart=/usr/local/bin/dana mcp --workspace /srv/dana/workspace --policy /etc/dana/public-meta/dana.policy --lock /etc/dana/public-meta/schema.lock
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=768M
+CPUQuota=100%
+ReadOnlyPaths=/srv/dana/workspace /etc/dana/public-meta
+InaccessiblePaths=/var/lib/dana /etc/dana/policy /etc/dana/secrets /etc/dana/jobs
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,28 @@
+[Unit]
+Description=Dana Regulated Host ETL Run (%i)
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dana-host
+Group=dana-host
+UMask=0077
+ExecStart=/usr/local/libexec/dana/host-run.sh %i
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=/srv/dana/workspace /etc/dana/policy /etc/dana/secrets /etc/dana/jobs
+ReadWritePaths=/var/lib/dana/data /var/lib/dana/ledger

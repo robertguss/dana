@@ -8,7 +8,7 @@ use dana_core::ir::{Code, check};
 use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::explain::{explain_source, explain_source_json};
-use dana_exec::runtime::{RunConfig, run_with_config};
+use dana_exec::runtime::{DurabilityConfig, RunConfig, run_with_config};
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -223,6 +223,15 @@ sink std_b = stdout from pb
     dbs.insert("Store".to_owned(), db_path.to_string_lossy().into_owned());
     let std_file = dir.join("std.dana");
     fs::write(&std_file, src_stdout).map_err(|e| e.to_string())?;
+    let ledger_dir = dir.join("c1_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let ledger_path = ledger_dir.join("dana.ledger");
     let cfg = RunConfig {
         file: std_file,
         policy: pol_std,
@@ -233,6 +242,10 @@ sink std_b = stdout from pb
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        durability: DurabilityConfig {
+            ledger: Some(ledger_path.clone()),
+            ..DurabilityConfig::default()
+        },
     };
     let out = run_with_config(&cfg)?;
     assert!(out.contains("101"), "released sink A missing: {out}");
@@ -296,6 +309,10 @@ test \"touches dead\" {
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        durability: DurabilityConfig {
+            ledger: Some(ledger_path),
+            ..DurabilityConfig::default()
+        },
     };
     let out_dead = run_with_config(&dead_cfg)?;
     assert_eq!(out_dead, "ok\n");

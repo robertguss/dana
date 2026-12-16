@@ -400,6 +400,12 @@ allow release \"{digest}\" sink preview plan 3 \"shuffle\" [pii]
         "explain must report protected job_outcome and visible residual_outcome:\n{explain_out}"
     );
 
+    let ledger_dir = dir.path.join("ledger");
+    fs::create_dir_all(&ledger_dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))?;
+    let ledger_path = ledger_dir.join("dana.ledger");
+    let ledger_str = ledger_path.to_string_lossy().into_owned();
     let run_out = expect_ok(
         &run_dana(
             &[
@@ -412,6 +418,8 @@ allow release \"{digest}\" sink preview plan 3 \"shuffle\" [pii]
                 "--root",
                 ".",
                 "--allow-export",
+                "--ledger",
+                &ledger_str,
             ],
             &dir.path,
         )?,
@@ -505,6 +513,8 @@ sink s_mem = stdout from part_mem
             "--lock",
             "db.lock",
             "--allow-export",
+            "--ledger",
+            &ledger_str,
         ])
         .current_dir(&dir.path);
     let part_out = expect_ok(&cmd.output()?, "partial clearance run")?;
@@ -591,6 +601,8 @@ sink s = stdout from people.ok
                 "--root",
                 ".",
                 "--allow-export",
+                "--ledger",
+                &ledger_str,
             ],
             &dir.path,
         )?,

@@ -76,6 +76,7 @@ fn uri_parsing_redaction_and_fail_closed_defaults() -> Result<(), Box<dyn std::e
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("TOPSECRET_PW"));
@@ -222,6 +223,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let Err(err_def) = run_with_config(&cfg_def) else {
         return Err("default search_path alias t vs public.t must fail".into());
@@ -244,6 +246,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let out_distinct = run_with_config(&cfg_distinct)?;
     assert_eq!(out_distinct, "== out ==\ntot\n2\n");
@@ -281,6 +284,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let Err(err_sp) = run_with_config(&cfg_sp) else {
         return Err("multi-schema search_path alias only_s2 vs s2.only_s2 must fail".into());
@@ -334,6 +338,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let Err(err_part) = run_with_config(&cfg_part) else {
         return Err("partition parent + child alias must fail".into());
@@ -362,6 +367,7 @@ sink out = db_upsert(Store, "part_dst", key: .id, allows: []) from s
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let Err(err_up_part) = run_with_config(&cfg_up_part) else {
         return Err("partition-local UNIQUE(note) absent from lock must fail upsert".into());
@@ -406,6 +412,7 @@ sink out_vw = stdout from p_vw
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     for pushdown in [true, false] {
         let err = run_with_config_opts(&cfg_view, pushdown)

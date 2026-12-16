@@ -249,6 +249,7 @@ sink out = stdout from j
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         true,
     )?;
@@ -269,6 +270,7 @@ sink out = stdout from j
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         true,
     )?;
@@ -377,6 +379,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         true,
     )
@@ -404,6 +407,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         true,
     )
@@ -479,6 +483,7 @@ sink out = stdout from p
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     for pushdown in [false, true] {
         let err = run_with_config_opts(&cfg, pushdown)

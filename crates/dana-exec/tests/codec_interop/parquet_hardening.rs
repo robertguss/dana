@@ -101,6 +101,7 @@ sink bad = stdout from s.bad
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     })?;
     assert!(out.contains("1,\"\",shape"), "{out}");
     assert!(out.contains("2,\"\",shape"), "{out}");

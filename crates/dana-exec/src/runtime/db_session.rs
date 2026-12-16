@@ -11,10 +11,11 @@ use crate::db::sqlite::{
 use crate::db::{DbBinding, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::fs_safe::{FileIdentity, resolve_host_sqlite_path};
 use crate::plan::SqlGroup;
+use crate::runtime::versions::{InputVersion, hash_sqlite_db_files};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::stream::PushFlow;
 use dana_core::host::lock::{EntryLock, NativeType};
-use dana_core::ir::{Field, Payload, ScalarTy, Source, Value};
+use dana_core::ir::{Adapter, Field, Payload, Program, ScalarTy, Source, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::PathBuf;
@@ -343,6 +344,93 @@ impl DbReadSessions {
                 query_postgres_sql_group_in_tx(client, group, &mut gated)
             }
         }
+    }
+
+    pub fn collect_input_versions(
+        &self,
+        program: &Program,
+        db_resolved: &BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
+    ) -> Result<Vec<InputVersion>, String> {
+        let ids = self
+            .source_identities
+            .try_borrow()
+            .map_err(|_| "re-entrant database source identity borrow".to_owned())?;
+        let mut sessions = self
+            .sessions
+            .try_borrow_mut()
+            .map_err(|_| "re-entrant database read session borrow".to_owned())?;
+        let mut versions = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (id, source_idx) in ids.iter() {
+            if !seen.insert(*source_idx) {
+                continue;
+            }
+            let Some(source) = program.sources.get(*source_idx) else {
+                continue;
+            };
+            let Adapter::Db(conn, table) = &source.ty.0 else {
+                continue;
+            };
+            let Some((binding, _)) = db_resolved.get(conn) else {
+                continue;
+            };
+            let sess = session(&mut sessions, conn, binding)?;
+            match (sess, id, binding) {
+                (ReadSession::Sqlite { conn: sconn, .. }, _, DbBinding::SqlitePath(db_path)) => {
+                    let file_hash = hash_sqlite_db_files(db_path)?;
+                    sconn.set_read_authorizer(false).map_err(map_sqlite_err)?;
+                    let sv_res = (|| -> Result<i64, String> {
+                        let mut stmt = sconn
+                            .prepare("PRAGMA schema_version")
+                            .map_err(map_sqlite_err)?;
+                        let mut rows = stmt.query();
+                        let row = rows
+                            .next_row()
+                            .map_err(map_sqlite_err)?
+                            .ok_or_else(|| "PRAGMA schema_version returned no row".to_owned())?;
+                        Ok(row.column_int64(0))
+                    })();
+                    let _ = sconn.set_read_authorizer(true);
+                    let schema_version = sv_res?;
+                    versions.push(InputVersion::Db {
+                        conn: conn.clone(),
+                        table: table.clone(),
+                        identity: format!("sqlite:{file_hash}"),
+                        snapshot: format!("schema_version={schema_version}"),
+                    });
+                }
+                (ReadSession::Postgres { client, .. }, DbSourceIdentity::Postgres(pg_id), _) => {
+                    let cluster = match &pg_id.cluster {
+                        PgClusterId::SystemIdentifier(s) => s.as_str(),
+                        PgClusterId::Unknown => "unknown",
+                    };
+                    let mut snap: Option<String> = None;
+                    let _ = client.query_rows_text(
+                        "SELECT pg_current_snapshot()::text",
+                        &[],
+                        |_fields, cells| {
+                            if snap.is_none()
+                                && let Some(Some(bytes)) = cells.first()
+                                && let Ok(s) = std::str::from_utf8(bytes)
+                            {
+                                snap = Some(s.to_owned());
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let snap =
+                        snap.ok_or_else(|| "failed to read pg_current_snapshot()".to_owned())?;
+                    versions.push(InputVersion::Db {
+                        conn: conn.clone(),
+                        table: table.clone(),
+                        identity: format!("pg:{cluster}:{}:{}", pg_id.db_oid, pg_id.rel_oid),
+                        snapshot: snap,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(versions)
     }
 
     pub fn verify_upsert_target(

@@ -7,7 +7,7 @@ use dana_core::ir::{Base, ColGrain, Field, Gen, Label, Risk, ScalarTy, Trust};
 use dana_exec::db::sqlite::SqliteUpsertTx;
 use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::runtime::{RunConfig, run_with_config, run_with_config_opts};
+use dana_exec::runtime::{DurabilityConfig, RunConfig, run_with_config, run_with_config_opts};
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
@@ -84,6 +84,7 @@ sink out = stdout from s
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
 
     let unapproved_err = run_with_config(&base_cfg)
@@ -92,8 +93,14 @@ sink out = stdout from s
     assert!(unapproved_err.contains("export denied"), "{unapproved_err}");
     assert!(!unapproved_err.contains("SuperSecretPgPass123"));
 
+    let pg_ledger_dir = dir.join("pg_op_ledger");
+    fs::create_dir_all(&pg_ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    fs::set_permissions(&pg_ledger_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
     let mut approved_cfg = base_cfg;
     approved_cfg.allow_export = true;
+    approved_cfg.durability.ledger = Some(pg_ledger_dir.join("dana.ledger"));
     let op_err = run_with_config(&approved_cfg)
         .err()
         .ok_or("expected operator connect failure")?;
@@ -147,6 +154,11 @@ sink out = file(\"out.csv\", private: true, sanitize_formulas: true, allows: [pi
         b"allow read file \"in.csv\" [pii]\nallow write file \"out.csv\" [pii]\nallow export file \"out.csv\" [pii]\n",
     )
     .map_err(|e| e.to_string())?;
+    let div_ledger_dir = dir.join("div_ledger");
+    fs::create_dir_all(&div_ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    fs::set_permissions(&div_ledger_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
     let div_cfg = RunConfig {
         file: div_file,
         policy: div_pol,
@@ -157,6 +169,10 @@ sink out = file(\"out.csv\", private: true, sanitize_formulas: true, allows: [pi
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        durability: DurabilityConfig {
+            ledger: Some(div_ledger_dir.join("dana.ledger")),
+            ..DurabilityConfig::default()
+        },
     };
     let exec_err = run_with_config(&div_cfg)
         .err()
@@ -205,11 +221,19 @@ fn operator_error_scrubs_loaded_literal_secrets_from_secret_file_and_env() -> Re
     fs::write(&lock_path, &lock_txt).map_err(|e| e.to_string())?;
     fs::write(&pol_path, &pol_txt).map_err(|e| e.to_string())?;
 
+    let ledger_dir = dir.join("op_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    let ledger_path = ledger_dir.join("dana.ledger");
     let mut cmd = Command::new(dana_bin());
     clean_env(&mut cmd);
     cmd.env("DANA_SECRET_EXTRA", env_secret);
     let out = cmd
-        .args(["run", "--allow-export", "--policy"])
+        .args(["run", "--allow-export", "--ledger"])
+        .arg(&ledger_path)
+        .arg("--policy")
         .arg(&pol_path)
         .arg("--lock")
         .arg(&lock_path)
@@ -249,6 +273,10 @@ fn operator_error_scrubs_loaded_literal_secrets_from_secret_file_and_env() -> Re
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        durability: DurabilityConfig {
+            ledger: Some(ledger_path),
+            ..DurabilityConfig::default()
+        },
     };
     let err_msg = run_with_config(&cfg)
         .err()
@@ -339,6 +367,7 @@ sink out = stdout from s
             params: BTreeMap::new(),
             allow_export: true,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         false,
     )
@@ -369,6 +398,7 @@ sink out = stdout from s
             params: BTreeMap::new(),
             allow_export: true,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         false,
     )
@@ -399,6 +429,7 @@ sink out = db_upsert(App, "dst_tbl", key: .id, allows: []) from s
             params: BTreeMap::new(),
             allow_export: true,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         false,
     )

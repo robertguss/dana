@@ -464,6 +464,7 @@ fn run_parquet_ignore_job(
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     Ok(run_with_config(&cfg)?)
 }

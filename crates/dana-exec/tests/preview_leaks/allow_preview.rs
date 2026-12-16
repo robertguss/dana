@@ -192,6 +192,7 @@ allow export file \"never_written.csv\" [pii]\n";
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     assert_eq!(dry_run_with_config(&sec_cfg)?, PROTECTED_DRY_RUN_ACK);
     let sec_preview = dry_run_with_preview(&sec_cfg, PreviewMode::AllowPreview)?;
@@ -311,6 +312,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -339,6 +341,7 @@ sink out = stdout from s.ok
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -374,6 +377,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -388,6 +392,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -426,6 +431,7 @@ sink out = stdout from s
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -493,6 +499,7 @@ allow write db Store "dst" []
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
 
     let strict_empty = dry_run_with_config(&cfg)?;

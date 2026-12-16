@@ -228,6 +228,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let denied = run_with_config(&cfg_enr)
         .err()
@@ -258,8 +259,17 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     let _ = db_bindings;
     assert!(!root.join("reports/enrollment.parquet").exists());
 
+    let ledger_dir = dir.path().join("enr_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     let mut cfg_enr_export = cfg_enr;
     cfg_enr_export.allow_export = true;
+    cfg_enr_export.durability.ledger = Some(ledger_dir.join("dana.ledger"));
     let run_out = run_with_config(&cfg_enr_export)?;
     assert_eq!(run_out, "ok\n");
     assert_no_sentinels("enr-run", &run_out, &sentinels);
@@ -376,6 +386,7 @@ fn pilot_expenses_e2e() -> Result<(), String> {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let exp_out = run_with_config(&cfg_exp)?;
     assert!(exp_out.contains("Travel,0.3\n"));

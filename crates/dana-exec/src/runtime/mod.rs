@@ -5,39 +5,50 @@ mod db_session;
 pub mod dry_run;
 pub mod explain;
 pub mod infer_schema;
+pub mod ledger;
+mod ledger_codec;
 pub mod loader;
 mod preflight;
+mod redact;
 pub mod schema_sync;
 pub mod sinks;
+pub mod versions;
 
 pub use args::{
-    DryRunConfig, ExplainArgs, PreviewMode, RunConfig, SourceArgs, load_host_policy_and_lock,
-    parse_dry_run_args, parse_explain_args, parse_run_args, parse_source_args,
+    DryRunConfig, DurabilityConfig, ExplainArgs, PreviewMode, RunConfig, SourceArgs,
+    load_host_policy_and_lock, parse_dry_run_args, parse_explain_args, parse_run_args,
+    parse_source_args,
 };
 pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
+pub use ledger_codec::{ledger_cli, render_ledger_status};
 pub use loader::load_entry_workspace;
+pub(crate) use redact::{
+    build_operator_secret_rules, redact_operator_diagnostic_with, redact_operator_error_with,
+};
 
-use crate::db::{DbBinding, parse_postgres_uri};
+use crate::db::DbBinding;
 use crate::formats::StreamSinks;
-use crate::formats::fs_safe::{FileIdentity, HostFs, read_private_secret_file};
+use crate::formats::fs_safe::{FileIdentity, HostFs};
 use crate::formats::parquet::ParquetCompression;
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
-use crate::secret::{SecretBuf, cleanse};
+use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
-use dana_core::firewall::{
-    FirewallRules, extract_pg_uri_file_paths, extract_raw_uri_password, is_postgres_uri,
-    redact_uri_credentials, strip_trailing_slashes,
-};
+use dana_core::firewall::FirewallRules;
 use dana_core::frontend::check_bundle_with_export;
 use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::host::sanitize_display;
 use dana_core::ir::fixtures::sink_steps;
 use dana_core::ir::integrity::{job_outcome, sink_residual_outcome};
-use dana_core::ir::{Adapter, Code, Destination, Op, Program, Source, Wire};
+use dana_core::ir::{Adapter, Code, Context, Destination, Op, Program, Source, Wire, hex};
 use db_session::{DbReadSessions, DbTableTarget};
+use ledger::{
+    IdempotencyOutcome, LedgerRecord, LedgerSession, LedgerSinkSpec, PreparedRecord,
+    collect_program_releases, collect_run_budget_targets, generate_run_id, is_valid_run_id,
+    now_utc_rfc3339, sink_target_budget, validate_idempotency_key,
+};
 use preflight::{
     PreparedResources, prepare_resources, read_file_source, validate_supported_adapters,
 };
@@ -46,6 +57,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::rc::Rc;
+use versions::{
+    FileInputPin, InputVersion, canonical_lock_fallback_sha256, canonical_policy_fallback_sha256,
+    collect_and_verify_file_pins, parse_input_manifest, verify_expected_digests,
+    verify_file_pin_unchanged,
+};
 
 pub fn run_cli(rest: &[String]) -> Result<(), String> {
     let cfg = parse_run_args(rest)?;
@@ -94,21 +110,71 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
     if requires_export && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
-    validate_supported_adapters(&unit.program, cfg).map_err(|m| {
+    let run_budget_targets = collect_run_budget_targets(&unit.program);
+    let has_governed_budget = run_budget_targets
+        .iter()
+        .any(|t| cfg.policy.release_budgets.contains_key(t));
+    if requires_export && cfg.durability.ledger.is_none() {
+        return Err("regulated run requires --ledger PATH or DANA_LEDGER".into());
+    }
+    if has_governed_budget && cfg.durability.ledger.is_none() {
+        return Err("release_budget requires --ledger PATH or DANA_LEDGER".into());
+    }
+    if cfg.durability.resume_run_id.is_some() && cfg.durability.idempotency_key.is_some() {
+        return Err("--resume and --idempotency-key cannot be combined".into());
+    }
+    if cfg.durability.resume_run_id.is_some() && cfg.durability.ledger.is_none() {
+        return Err("--resume requires --ledger PATH or DANA_LEDGER".into());
+    }
+    if cfg.durability.idempotency_key.is_some() && cfg.durability.ledger.is_none() {
+        return Err("--idempotency-key requires --ledger PATH or DANA_LEDGER".into());
+    }
+    if let Some(ref rid) = cfg.durability.resume_run_id
+        && !is_valid_run_id(rid)
+    {
+        return Err("invalid --resume RUN_ID: expected 32 lowercase hex digits".into());
+    }
+    if let Some(ref key) = cfg.durability.idempotency_key {
+        validate_idempotency_key(key)?;
+    }
+    let policy_sha256 = cfg
+        .durability
+        .policy_sha256
+        .clone()
+        .unwrap_or_else(|| canonical_policy_fallback_sha256(&cfg.policy));
+    let lock_sha256 = cfg
+        .durability
+        .lock_sha256
+        .clone()
+        .or_else(|| cfg.lock.as_ref().map(canonical_lock_fallback_sha256));
+    let preflight_err = |m: String| {
         let clean = redact_operator_error_with(&m, &secret_rules);
         if requires_export {
             format!("execution failed [stage=preflight]: {clean}")
         } else {
             clean
         }
-    })?;
-    let res = execute_checked(
-        cfg,
-        &unit.program,
+    };
+    verify_expected_digests(
+        &policy_sha256,
+        lock_sha256.as_deref(),
+        cfg.durability.expected_policy_sha256.as_deref(),
+        cfg.durability.expected_lock_sha256.as_deref(),
+    )
+    .map_err(&preflight_err)?;
+    validate_supported_adapters(&unit.program, cfg).map_err(&preflight_err)?;
+    let ctx = ExecuteCtx {
+        program: &unit.program,
+        context: &unit.context,
+        program_digest: hex(&unit.digest),
+        policy_sha256,
+        lock_sha256,
         requires_export,
-        &sink_withhold_stdout,
+        sink_withhold_stdout: &sink_withhold_stdout,
         enable_pushdown,
-    );
+        run_budget_targets,
+    };
+    let res = execute_checked(cfg, &ctx);
     match res {
         Ok(out) => Ok(out),
         Err(failure) => {
@@ -119,101 +185,6 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
             }
         }
     }
-}
-
-fn add_host_path_to_rules(rules: &mut FirewallRules<SecretBuf>, path: &std::path::Path) {
-    rules.add_raw_path(path);
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        let cs = strip_trailing_slashes(&canon.to_string_lossy());
-        if cs.len() > 1 {
-            rules.add_path_str(cs);
-        }
-    }
-}
-
-fn add_secret_file_to_rules(rules: &mut FirewallRules<SecretBuf>, path: &std::path::Path) {
-    add_host_path_to_rules(rules, path);
-    if let Ok((mut bytes, _)) = read_private_secret_file(path) {
-        rules.add_secret_value_with(&bytes, SecretBuf::new);
-        cleanse(&mut bytes);
-    }
-}
-
-fn add_db_secret_to_rules(rules: &mut FirewallRules<SecretBuf>, spec: &str) {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if !is_postgres_uri(trimmed) {
-        add_host_path_to_rules(rules, std::path::Path::new(trimmed));
-        return;
-    }
-    if let Some(raw_pw) = extract_raw_uri_password(trimmed) {
-        rules.add_secret_value_with(raw_pw.as_bytes(), SecretBuf::new);
-    }
-    let (pw_files, cert_files) = extract_pg_uri_file_paths(trimmed);
-    for path in pw_files {
-        add_secret_file_to_rules(rules, &path);
-    }
-    for path in cert_files {
-        add_host_path_to_rules(rules, &path);
-    }
-    if let Ok(uri) = parse_postgres_uri(trimmed)
-        && let Some(pw) = &uri.password
-    {
-        rules.add_secret_value_with(pw.as_bytes(), SecretBuf::new);
-    }
-}
-
-fn add_env_secrets_to_rules(rules: &mut FirewallRules<SecretBuf>) {
-    for (k, v) in std::env::vars_os() {
-        let key = k.to_string_lossy();
-        if key.starts_with("DANA_SECRET_") {
-            let mut bytes = v.to_string_lossy().into_owned().into_bytes();
-            rules.add_secret_value_with(&bytes, SecretBuf::new);
-            cleanse(&mut bytes);
-        } else if key.starts_with("DANA_DB_") {
-            let spec = v.to_string_lossy();
-            add_db_secret_to_rules(rules, &spec);
-        } else if key == "DANA_ROOT" && !v.is_empty() {
-            add_host_path_to_rules(rules, std::path::Path::new(&v));
-        } else if key == "DANA_POLICY" && !v.is_empty() {
-            for p in std::env::split_paths(&v) {
-                if !p.as_os_str().is_empty() {
-                    add_host_path_to_rules(rules, &p);
-                }
-            }
-        } else if key == "DANA_LOCK" && !v.is_empty() {
-            add_host_path_to_rules(rules, std::path::Path::new(&v));
-        }
-    }
-}
-
-pub(crate) fn build_operator_secret_rules(cfg: &RunConfig) -> FirewallRules<SecretBuf> {
-    let mut rules = FirewallRules::default();
-    if let Some(root) = &cfg.root {
-        add_host_path_to_rules(&mut rules, root);
-    }
-    for path in cfg.secret_files.values() {
-        add_secret_file_to_rules(&mut rules, path);
-    }
-    for spec in cfg.db_bindings.values() {
-        add_db_secret_to_rules(&mut rules, spec);
-    }
-    add_env_secrets_to_rules(&mut rules);
-    rules
-}
-
-pub(crate) fn redact_operator_error_with(msg: &str, rules: &FirewallRules<SecretBuf>) -> String {
-    let text = rules.scrub_error(msg);
-    sanitize_display(&redact_uri_credentials(&text))
-}
-
-pub(crate) fn redact_operator_diagnostic_with(
-    msg: &str,
-    rules: &FirewallRules<SecretBuf>,
-) -> String {
-    rules.scrub_text(msg, true)
 }
 
 enum RunFailure {
@@ -286,6 +257,18 @@ impl RunFailure {
     }
 }
 
+struct ExecuteCtx<'a> {
+    program: &'a Program,
+    context: &'a Context,
+    program_digest: String,
+    policy_sha256: String,
+    lock_sha256: Option<String>,
+    requires_export: bool,
+    sink_withhold_stdout: &'a [bool],
+    enable_pushdown: bool,
+    run_budget_targets: BTreeSet<dana_core::host::policy::BudgetTarget>,
+}
+
 struct PreflightEnv<'a> {
     program: &'a Program,
     fs_host: Option<HostFs>,
@@ -295,6 +278,8 @@ struct PreflightEnv<'a> {
     secrets: BTreeMap<String, Rc<SecretBuf>>,
     parquet_compression: ParquetCompression,
     sink_withhold_stdout: &'a [bool],
+    skip_sinks: BTreeSet<usize>,
+    file_pins: BTreeMap<String, FileInputPin>,
     plan_analysis: Option<PlanAnalysis>,
     db_sessions: DbReadSessions,
     pending: Rc<RefCell<PendingCommits>>,
@@ -302,53 +287,93 @@ struct PreflightEnv<'a> {
 
 fn prepare_runtime_env<'a>(
     cfg: &'a RunConfig,
-    program: &'a Program,
-    sink_withhold_stdout: &'a [bool],
-    enable_pushdown: bool,
+    ctx: &ExecuteCtx<'a>,
+    ledger_id: Option<FileIdentity>,
+    skip_sinks: BTreeSet<usize>,
+    need_input_versions: bool,
 ) -> Result<PreflightEnv<'a>, String> {
     let PreparedResources {
         fs_host,
         db_resolved,
         secrets,
-    } = prepare_resources(program, cfg, false)?;
+        file_ids,
+    } = prepare_resources(ctx.program, cfg, false)?;
+    if let Some(lid) = ledger_id
+        && file_ids.contains(&lid)
+    {
+        return Err("ledger file overlaps a source, sink, SQLite database, or secret file".into());
+    }
+    let manifest = match &cfg.durability.input_manifest {
+        Some(path) => Some(parse_input_manifest(path)?),
+        None => None,
+    };
+    let file_pins = if need_input_versions {
+        collect_and_verify_file_pins(ctx.program, fs_host.as_ref(), manifest.as_ref())?
+    } else {
+        BTreeMap::new()
+    };
 
     let mut sqlite_read_ids = BTreeSet::new();
-    for step in sink_steps(program) {
-        if let Op::Read(src_idx, _) = program.plans[step].1
-            && let Adapter::Db(conn, _) = &program.sources[src_idx].ty.0
+    for step in sink_steps(ctx.program) {
+        if let Op::Read(src_idx, _) = ctx.program.plans[step].1
+            && let Adapter::Db(conn, _) = &ctx.program.sources[src_idx].ty.0
             && let Some((DbBinding::SqlitePath(_), Some(id))) = db_resolved.get(conn)
         {
             sqlite_read_ids.insert(*id);
         }
     }
-    let plan_analysis = enable_pushdown.then(|| analyze_program(program, cfg.lock.as_ref()));
-    let pending = Rc::new(RefCell::new(PendingCommits::new(program.sinks.len())));
+    let plan_analysis = ctx
+        .enable_pushdown
+        .then(|| analyze_program(ctx.program, cfg.lock.as_ref()));
+    let pending = Rc::new(RefCell::new(PendingCommits::new(ctx.program.sinks.len())));
     Ok(PreflightEnv {
-        program,
+        program: ctx.program,
         fs_host,
         lock: cfg.lock.as_ref(),
         db_resolved,
         sqlite_read_ids,
         secrets,
         parquet_compression: cfg.parquet_compression,
-        sink_withhold_stdout,
+        sink_withhold_stdout: ctx.sink_withhold_stdout,
+        skip_sinks,
+        file_pins,
         plan_analysis,
         db_sessions: DbReadSessions::default(),
         pending,
     })
 }
 
-fn execute_checked(
-    cfg: &RunConfig,
-    program: &Program,
-    requires_export: bool,
-    sink_withhold_stdout: &[bool],
-    enable_pushdown: bool,
-) -> Result<String, RunFailure> {
-    let mut env = prepare_runtime_env(cfg, program, sink_withhold_stdout, enable_pushdown)
+fn execute_checked(cfg: &RunConfig, ctx: &ExecuteCtx<'_>) -> Result<String, RunFailure> {
+    let mut ledger = match &cfg.durability.ledger {
+        Some(path) => Some(LedgerSession::open_locked(path).map_err(RunFailure::Preflight)?),
+        None => None,
+    };
+    let mut skip_sinks = BTreeSet::new();
+    if let Some(ref sess) = ledger {
+        if let Some(ref rid) = cfg.durability.resume_run_id {
+            skip_sinks = sess
+                .state()
+                .check_resume_preflight(rid)
+                .map_err(RunFailure::Preflight)?;
+        } else {
+            let is_known_idem = cfg
+                .durability
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|k| sess.state().idempotency_index.contains_key(k));
+            if !is_known_idem {
+                sess.state()
+                    .check_release_budgets(&cfg.policy, &ctx.run_budget_targets)
+                    .map_err(RunFailure::Preflight)?;
+            }
+        }
+    }
+    let need_input_versions = ctx.requires_export || cfg.durability.needs_versions();
+    let ledger_id = ledger.as_ref().map(LedgerSession::identity);
+    let mut env = prepare_runtime_env(cfg, ctx, ledger_id, skip_sinks, need_input_versions)
         .map_err(RunFailure::Preflight)?;
     let pending = Rc::clone(&env.pending);
-    let exec_res = execute_live_program(program, &mut env, DEFAULT_BATCH_SIZE);
+    let exec_res = execute_live_program(ctx.program, &mut env, DEFAULT_BATCH_SIZE);
     if let Err(err) = exec_res {
         pending.borrow_mut().rollback_and_cleanup();
         let (location, inner) = err.unwrap_location();
@@ -361,20 +386,154 @@ fn execute_checked(
             },
         });
     }
+    let mut input_versions: Vec<InputVersion> = Vec::new();
+    if need_input_versions {
+        for (rel, pin) in &env.file_pins {
+            input_versions.push(InputVersion::File {
+                path: rel.clone(),
+                sha256: pin.sha256.clone(),
+                bytes: pin.bytes,
+            });
+        }
+        let db_versions = env
+            .db_sessions
+            .collect_input_versions(ctx.program, &env.db_resolved)
+            .map_err(RunFailure::Preflight)?;
+        input_versions.extend(db_versions);
+        input_versions.sort();
+    }
     let pending_owned = Rc::clone(&env.pending);
     drop(env);
-    let taken = {
+    let mut taken = {
         let mut guard = pending_owned.borrow_mut();
         let placeholder = PendingCommits::new(0);
         std::mem::replace(&mut *guard, placeholder)
     };
-    let sink_names: Vec<String> = program.sinks.iter().map(|s| s.name.clone()).collect();
-    taken
-        .commit_all(&sink_names, requires_export)
-        .map_err(|e| RunFailure::Commit {
-            sink: e.sink,
-            detail: e.detail,
+    let sink_names: Vec<String> = ctx.program.sinks.iter().map(|s| s.name.clone()).collect();
+    let Some(ref mut sess) = ledger else {
+        return taken
+            .commit_all_with_hook(&sink_names, ctx.requires_export, |_| Ok(()))
+            .map_err(|e| RunFailure::Commit {
+                sink: e.sink,
+                detail: e.detail,
+            });
+    };
+    let staged_digests = taken.staged_file_digests().map_err(RunFailure::Preflight)?;
+    let sink_specs: Vec<LedgerSinkSpec> = ctx
+        .program
+        .sinks
+        .iter()
+        .enumerate()
+        .map(|(index, sink)| LedgerSinkSpec {
+            index,
+            name: sink.name.clone(),
+            target: sink_target_budget(&sink.ty.0).canonical_key(),
+            staged_sha256: staged_digests.get(index).cloned().flatten(),
         })
+        .collect();
+    if let Some(ref key) = cfg.durability.idempotency_key {
+        match sess.state().check_idempotency(
+            key,
+            &ctx.program_digest,
+            &ctx.policy_sha256,
+            ctx.lock_sha256.as_deref(),
+            &input_versions,
+        ) {
+            Ok(IdempotencyOutcome::AlreadyCommitted) => {
+                taken.rollback_and_cleanup();
+                return Ok("ok\n".to_owned());
+            }
+            Ok(IdempotencyOutcome::Proceed) => {}
+            Err(msg) => {
+                taken.rollback_and_cleanup();
+                return Err(RunFailure::Preflight(msg));
+            }
+        }
+    }
+    let run_id = if let Some(ref rid) = cfg.durability.resume_run_id {
+        if let Err(msg) = sess.state().verify_resume_match(
+            rid,
+            &ctx.program_digest,
+            &ctx.policy_sha256,
+            ctx.lock_sha256.as_deref(),
+            &input_versions,
+            &sink_specs,
+        ) {
+            taken.rollback_and_cleanup();
+            return Err(RunFailure::Preflight(msg));
+        }
+        rid.clone()
+    } else {
+        if let Err(msg) = sess
+            .state()
+            .check_release_budgets(&cfg.policy, &ctx.run_budget_targets)
+        {
+            taken.rollback_and_cleanup();
+            return Err(RunFailure::Preflight(msg));
+        }
+        let rid = match generate_run_id() {
+            Ok(r) => r,
+            Err(msg) => {
+                taken.rollback_and_cleanup();
+                return Err(RunFailure::Preflight(msg));
+            }
+        };
+        let prep = PreparedRecord {
+            run_id: rid.clone(),
+            ts_utc: now_utc_rfc3339(),
+            idempotency_key: cfg.durability.idempotency_key.clone(),
+            program_digest: ctx.program_digest.clone(),
+            policy_sha256: ctx.policy_sha256.clone(),
+            lock_sha256: ctx.lock_sha256.clone(),
+            input_versions,
+            releases: collect_program_releases(ctx.program, ctx.context),
+            budget_targets: ctx
+                .run_budget_targets
+                .iter()
+                .map(|t| t.canonical_key())
+                .collect(),
+            sinks: sink_specs.clone(),
+        };
+        if let Err(msg) = sess.append(LedgerRecord::Prepared(prep)) {
+            taken.rollback_and_cleanup();
+            return Err(RunFailure::Preflight(msg));
+        }
+        rid
+    };
+    let commit_res = taken.commit_all_with_hook(&sink_names, ctx.requires_export, |idx| {
+        let spec = sink_specs
+            .get(idx)
+            .ok_or_else(|| "internal ledger error: missing sink spec".to_owned())?;
+        sess.append(LedgerRecord::SinkCommitted {
+            run_id: run_id.clone(),
+            ts_utc: now_utc_rfc3339(),
+            sink_index: idx,
+            sink_name: spec.name.clone(),
+            target: spec.target.clone(),
+        })
+    });
+    match commit_res {
+        Ok(out) => {
+            sess.append(LedgerRecord::Committed {
+                run_id,
+                ts_utc: now_utc_rfc3339(),
+            })
+            .map_err(|detail| RunFailure::Commit { sink: None, detail })?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = sess.append(LedgerRecord::Failed {
+                run_id: run_id.clone(),
+                ts_utc: now_utc_rfc3339(),
+                failed_sink: e.sink.clone(),
+                stage: "commit".to_owned(),
+            });
+            Err(RunFailure::Commit {
+                sink: e.sink,
+                detail: format!("{} (run_id={run_id})", e.detail),
+            })
+        }
+    }
 }
 
 impl LiveHost for PreflightEnv<'_> {
@@ -428,7 +587,14 @@ impl LiveHost for PreflightEnv<'_> {
                     .fs_host
                     .as_ref()
                     .ok_or_else(|| VmError::Host("missing --root directory".into()))?;
-                read_file_source(host, rel, source, opt, &mut sinks)
+                let r = read_file_source(host, rel, source, opt, &mut sinks);
+                if r.is_ok()
+                    && let Some(pin) = self.file_pins.get(rel)
+                {
+                    verify_file_pin_unchanged(host, rel, pin)
+                } else {
+                    r
+                }
             }
             Adapter::Db(conn, table) => {
                 let Some((binding, _)) = self.db_resolved.get(conn) else {
@@ -465,8 +631,9 @@ impl LiveHost for PreflightEnv<'_> {
             .sinks
             .get(sink_idx)
             .ok_or_else(|| VmError::Host("invalid sink index".into()))?;
+        let skip_sink = self.skip_sinks.contains(&sink_idx);
         let (db_resolved, defer_sqlite_write): (Option<(&DbBinding, &EntryLock)>, bool) =
-            if let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
+            if !skip_sink && let Destination::DbUpsert(conn, table, _) = &sink.ty.0 {
                 let (binding, maybe_id) = self
                     .db_resolved
                     .get(conn)
@@ -499,6 +666,7 @@ impl LiveHost for PreflightEnv<'_> {
                 .copied()
                 .unwrap_or(true),
             defer_sqlite_write,
+            skip_sink,
             pending: Rc::clone(&self.pending),
         };
         let w = RuntimeSinkWriter::open(sink_idx, sink, db_resolved, &open_ctx)?;
