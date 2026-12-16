@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
+#[path = "preview_leaks/allow_preview.rs"]
+mod allow_preview;
 mod common;
 #[path = "preview_leaks/hardening.rs"]
 mod hardening;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 
 use common::EphemeralPostgres;
 use dana_core::ir::sha256::sha256;
@@ -17,20 +21,14 @@ use dana_exec::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, render_sink_preview};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static LEAK_SEQ: AtomicUsize = AtomicUsize::new(1);
+use temp::TempDir;
 
 pub(crate) fn dana_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dana"))
 }
 
-pub(crate) fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let seq = LEAK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("dana-leak-{tag}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    Ok(fs::canonicalize(&dir)?)
+pub(crate) fn temp_dir(tag: &str) -> Result<TempDir, Box<dyn std::error::Error>> {
+    Ok(TempDir::new(tag)?)
 }
 
 pub(crate) type CliOutput = (i32, Vec<u8>, Vec<u8>);

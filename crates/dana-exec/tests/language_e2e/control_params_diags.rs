@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-#[path = "slice1d_e2e/imports_mcp.rs"]
+#[path = "imports_mcp.rs"]
 mod imports_mcp;
 
+use crate::temp::TempDir;
 use dana_core::frontend::{SourceBundle, check_bundle, check_source, format_source};
 use dana_core::host::{
     lock::parse_lock,
@@ -11,20 +12,12 @@ use dana_core::host::{
 use dana_core::ir::hex;
 use dana_exec::vm::fixtures::{run_tests, run_tests_bundle};
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static SEQ: AtomicUsize = AtomicUsize::new(1);
-
-pub(crate) fn temp_dir(tag: &str) -> Result<PathBuf, String> {
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!("dana-1d-{tag}-{}-{id}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::canonicalize(&dir).map_err(|e| e.to_string())
+pub(crate) fn temp_dir(tag: &str) -> Result<TempDir, String> {
+    TempDir::new(tag).map_err(|e| e.to_string())
 }
 
 pub(crate) fn dana_bin() -> PathBuf {

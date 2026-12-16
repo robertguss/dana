@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::temp::TempDir;
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, Environment, Input, Payload, Result as EvalResult, ScalarTy, Value};
@@ -7,17 +8,10 @@ use dana_core::oracle::eval;
 use dana_exec::runtime::{RunConfig, run_with_config_opts};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
-static CASE_SEQ: AtomicUsize = AtomicUsize::new(1);
-
-pub fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let seq = CASE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("dana-diff-{tag}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    Ok(fs::canonicalize(&dir)?)
+pub fn temp_dir(tag: &str) -> Result<TempDir, Box<dyn std::error::Error>> {
+    Ok(TempDir::new(tag)?)
 }
 
 pub fn oracle_stdout_csv(

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::temp::TempDir;
 use dana_core::frontend::check_source;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
@@ -19,32 +20,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Cursor, Read};
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dana_slice1g_perf_{tag}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct CountingBatchHost {
     total_batches: usize,
@@ -267,14 +243,14 @@ fn unsound_limit_preserves_full_scan_for_keys_fallible_ops_bad_arm_and_sqlite_ad
         let id = if i == 4000 { 1 } else { i };
         dup_csv.push_str(&format!("{id},2\n"));
     }
-    fs::write(dir.0.join("dup.csv"), dup_csv)?;
+    fs::write(dir.join("dup.csv"), dup_csv)?;
 
     let mut div0_csv = String::from("id,y\n");
     for i in 1..=4500 {
         let y = if i == 4000 { 0 } else { 2 };
         div0_csv.push_str(&format!("{i},{y}\n"));
     }
-    fs::write(dir.0.join("div0.csv"), div0_csv)?;
+    fs::write(dir.join("div0.csv"), div0_csv)?;
 
     let mut bad_csv = String::from("id,y\n");
     for i in 1..=4500 {
@@ -284,7 +260,7 @@ fn unsound_limit_preserves_full_scan_for_keys_fallible_ops_bad_arm_and_sqlite_ad
             bad_csv.push_str(&format!("{i},2\n"));
         }
     }
-    fs::write(dir.0.join("bad.csv"), bad_csv)?;
+    fs::write(dir.join("bad.csv"), bad_csv)?;
 
     let lock = parse_lock(
         br#"file "bad.csv" {
@@ -315,7 +291,7 @@ allow read file "bad.csv" []
 "#,
     )?;
 
-    let dup_job = dir.0.join("dup.dana");
+    let dup_job = dir.join("dup.dana");
     fs::write(
         &dup_job,
         r#"schema Row { id: Int y: Int key(.id) }
@@ -329,7 +305,7 @@ sink out = stdout from p
             file: dup_job,
             policy: policy.clone(),
             lock: Some(lock.clone()),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -360,14 +336,14 @@ sink out = stdout from p
 "#,
         ),
     ] {
-        let job = dir.0.join(name);
+        let job = dir.join(name);
         fs::write(&job, body)?;
         let err = run_with_config_opts(
             &RunConfig {
                 file: job,
                 policy: policy.clone(),
                 lock: Some(lock.clone()),
-                root: Some(dir.0.clone()),
+                root: Some(dir.path.clone()),
                 db_bindings: BTreeMap::new(),
                 secret_files: BTreeMap::new(),
                 params: BTreeMap::new(),
@@ -381,7 +357,7 @@ sink out = stdout from p
         assert!(err.contains("arithmetic"), "{name}: {err}");
     }
 
-    let after_limit_job = dir.0.join("after_limit.dana");
+    let after_limit_job = dir.join("after_limit.dana");
     fs::write(
         &after_limit_job,
         r#"schema Row { id: Int y: Int }
@@ -395,7 +371,7 @@ sink out = stdout from p
             file: after_limit_job,
             policy: policy.clone(),
             lock: Some(lock.clone()),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -408,7 +384,7 @@ sink out = stdout from p
     assert!(after_out.contains("5,2,50"), "{after_out}");
     assert!(!after_out.contains("6,2,50"), "{after_out}");
 
-    let bad_job = dir.0.join("bad_arm.dana");
+    let bad_job = dir.join("bad_arm.dana");
     fs::write(
         &bad_job,
         r#"schema Row { id: Int y: Int }
@@ -423,7 +399,7 @@ sink bad_out = stdout from s.bad
             file: bad_job,
             policy: policy.clone(),
             lock: Some(lock.clone()),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -437,7 +413,7 @@ sink bad_out = stdout from s.bad
         "bad row past limit(5) must still be quarantined: {bad_out}"
     );
 
-    let db_path = dir.0.join("admit.sqlite");
+    let db_path = dir.join("admit.sqlite");
     let conn = SqliteConn::open_nofollow(
         db_path.to_str().ok_or("utf8")?,
         SqliteOpenMode::ReadWriteCreate,
@@ -464,7 +440,7 @@ table "nums" {
 "#,
     )?;
     let db_policy = parse_policy(br#"allow read db App "nums" []"#)?;
-    let db_job = dir.0.join("sqlite_limit.dana");
+    let db_job = dir.join("sqlite_limit.dana");
     fs::write(
         &db_job,
         r#"schema Num { id: Int y: Int }

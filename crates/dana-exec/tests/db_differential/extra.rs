@@ -5,13 +5,18 @@ use crate::helpers::{
     oracle_stdout_csv, run_live_both_modes, temp_dir, val_int, val_opt_int, val_txt,
 };
 use dana_core::frontend::check_source;
+use dana_core::frontend::json::{self, Json};
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Input, Record};
 use dana_exec::db::postgres::PostgresClient;
 use dana_exec::db::{SqlParam, parse_postgres_uri};
 use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::plan::analyze_program;
+use dana_exec::runtime::{RunConfig, run_with_config_opts};
+use std::collections::BTreeMap;
+use std::error::Error;
 use std::fs;
 
 #[test]
@@ -178,6 +183,159 @@ sink s6 = stdout from win_null
         assert_eq!(vm_pg, pg_out);
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn collect_plan_node_types(v: &Json, out: &mut Vec<String>) {
+    match v {
+        Json::Array(items) => {
+            for item in items {
+                collect_plan_node_types(item, out);
+            }
+        }
+        Json::Object(entries) => {
+            for (k, val) in entries {
+                if k == "Node Type"
+                    && let Json::String(s) = val
+                {
+                    out.push(s.clone());
+                } else if k == "Plan" || k == "Plans" {
+                    collect_plan_node_types(val, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn postgres_explain_json_index_scan_proof_bigint_and_int4() -> Result<(), Box<dyn Error>> {
+    let lock = parse_lock(
+        br#"database IdxPg postgres
+table "items_bigint" {
+  row []
+  order []
+  id: bigint []
+  label: text [trusted]
+  key(.id)
+}
+table "items_int4" {
+  row []
+  order []
+  id: integer []
+  label: text [trusted]
+  key(.id)
+}
+"#,
+    )?;
+    let policy = parse_policy(
+        b"allow read db IdxPg \"items_bigint\" []\nallow read db IdxPg \"items_int4\" []\n",
+    )?;
+    let job_for = |tbl: &str| {
+        format!(
+            "schema Item {{\n  id: Int\n  label: Text\n  key(.id)\n}}\n\
+             source s = db(IdxPg, \"{tbl}\") as Item\n\
+             pipeline p = s |> where(.id == 2500)\n\
+             sink out = stdout from p\n"
+        )
+    };
+
+    let mut compiled = Vec::new();
+    for tbl in ["items_bigint", "items_int4"] {
+        let src = job_for(tbl);
+        let unit =
+            check_source(src.as_bytes(), &policy, Some(&lock)).map_err(|d| d.render(Some(&src)))?;
+        let plan = analyze_program(&unit.program, Some(&lock));
+        assert_eq!(plan.groups.len(), 1, "{tbl}: {:?}", plan.groups);
+        let grp = &plan.groups[0];
+        assert!(!grp.sql.contains("ROW_NUMBER("), "{tbl}: {}", grp.sql);
+        assert!(!grp.sql.contains("AS MATERIALIZED"), "{tbl}: {}", grp.sql);
+        assert!(
+            !grp.sql.contains("CAST(\"id\" AS BIGINT)"),
+            "{tbl}: {}",
+            grp.sql
+        );
+        assert!(
+            !grp.sql.contains("IS NOT DISTINCT FROM"),
+            "{tbl}: {}",
+            grp.sql
+        );
+        assert!(
+            grp.sql.contains("(\"id\") = ($1::bigint)"),
+            "{tbl}: {}",
+            grp.sql
+        );
+        compiled.push((tbl, src, grp.sql.clone(), grp.params.clone()));
+    }
+
+    let Some(pg) = EphemeralPostgres::start_or_skip()? else {
+        return Ok(());
+    };
+    let uri = parse_postgres_uri(&pg.uri_verify_full())?;
+    let mut pgc = PostgresClient::connect(&uri)?;
+    pgc.execute(
+        "CREATE TABLE items_bigint (id BIGINT PRIMARY KEY, label TEXT NOT NULL)",
+        &[],
+    )?;
+    pgc.execute(
+        "INSERT INTO items_bigint SELECT g, 'big_' || g FROM generate_series(1, 5000) AS g",
+        &[],
+    )?;
+    pgc.execute("ANALYZE items_bigint", &[])?;
+
+    pgc.execute(
+        "CREATE TABLE items_int4 (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+        &[],
+    )?;
+    pgc.execute(
+        "INSERT INTO items_int4 SELECT g, 'i4_' || g FROM generate_series(1, 5000) AS g",
+        &[],
+    )?;
+    pgc.execute("ANALYZE items_int4", &[])?;
+
+    let dir = temp_dir("pg_explain_idx")?;
+    let pg_dbs = BTreeMap::from([("IdxPg".to_owned(), pg.uri_verify_full())]);
+
+    for (tbl, src, sql, params) in compiled {
+        let explain_sql = format!("EXPLAIN (FORMAT JSON) {sql}");
+        let mut plan_json_text = String::new();
+        pgc.query_rows_text(&explain_sql, &params, |_, cells| {
+            if let Some(Some(bytes)) = cells.first() {
+                plan_json_text.push_str(std::str::from_utf8(bytes).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })?;
+        let parsed = json::parse(plan_json_text.trim())?;
+        let mut nodes = Vec::new();
+        collect_plan_node_types(&parsed, &mut nodes);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n == "Index Scan" || n == "Index Only Scan"),
+            "{tbl} did not use Index Scan; nodes={nodes:?}\nsql={sql}\nplan={plan_json_text}"
+        );
+        assert!(
+            !nodes.iter().any(|n| n == "Seq Scan"),
+            "{tbl} unexpectedly used Seq Scan; nodes={nodes:?}\nsql={sql}\nplan={plan_json_text}"
+        );
+
+        let job_path = dir.join(format!("{tbl}.dana"));
+        fs::write(&job_path, &src)?;
+        let cfg = RunConfig {
+            file: job_path,
+            policy: policy.clone(),
+            lock: Some(lock.clone()),
+            root: None,
+            db_bindings: pg_dbs.clone(),
+            secret_files: BTreeMap::new(),
+            params: BTreeMap::new(),
+            allow_export: false,
+            parquet_compression: ParquetCompression::Zstd,
+        };
+        let pushed = run_with_config_opts(&cfg, true)?;
+        let vm = run_with_config_opts(&cfg, false)?;
+        assert_eq!(pushed, vm);
+        assert!(pushed.contains("2500"), "{tbl}: {pushed}");
+    }
     Ok(())
 }

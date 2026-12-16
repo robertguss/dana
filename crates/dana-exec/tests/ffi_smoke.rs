@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/temp.rs"]
+mod temp;
+
 use dana_exec::ffi::{
     GzipReader, GzipWriter, SQLITE_AUTH, SecretBuf, SqliteConn, SqliteOpenMode, StepResult,
     ZstdReader, ZstdWriter, cleanse, gzip_compress_block, gzip_decompress_block, os_random_bytes,
     zstd_compress_block, zstd_decompress_block,
 };
 use std::io::{Cursor, Read, Write};
+use temp::TempDir;
 
 #[test]
 fn sqlite_ffi_version_authorizer_and_nofollow() -> Result<(), Box<dyn std::error::Error>> {
@@ -52,10 +56,7 @@ fn sqlite_ffi_version_authorizer_and_nofollow() -> Result<(), Box<dyn std::error
     assert_eq!(blocked.err().map(|e| e.code), Some(SQLITE_AUTH));
     conn.set_read_authorizer(false)?;
 
-    let dir = std::env::temp_dir().join(format!("dana-ffi-sqlite-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-    let dir = std::fs::canonicalize(&dir)?;
+    let dir = TempDir::new("ffi-sqlite")?;
     let real_db = dir.join("real.db");
     let link_db = dir.join("link.db");
     {

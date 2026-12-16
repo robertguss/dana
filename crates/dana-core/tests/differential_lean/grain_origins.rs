@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::remediation_r1::{ann, append_plan, db_source, fld};
+use super::release_and_authz::{ann, append_plan, db_source, fld};
 use super::*;
 use dana_core::ir::{check::bottom, *};
 

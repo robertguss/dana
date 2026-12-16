@@ -2,6 +2,10 @@
 
 #[path = "mcp_firewall/adversarial.rs"]
 mod adversarial;
+#[path = "mcp_firewall/discovery.rs"]
+mod discovery;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 
 use dana_core::frontend::json::{self, Json};
 use dana_core::host::lock::parse_lock;
@@ -10,21 +14,14 @@ use dana_exec::mcp::firewall::{FirewallContext, redacted_tags, scrub_error, untr
 use dana_exec::mcp::rpc::{MAX_RPC_LINE_BYTES, serve_stdio};
 use dana_exec::mcp::tools::ALLOWED_TOOLS;
 use dana_exec::mcp::{McpConfig, parse_mcp_args};
-use std::env;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use temp::TempDir;
 
-static MCP_SEQ: AtomicUsize = AtomicUsize::new(1);
-
-pub(crate) fn temp_dir(tag: &str) -> Result<PathBuf, String> {
-    let seq = MCP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!("dana-mcp-{tag}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::canonicalize(&dir).map_err(|e| e.to_string())
+pub(crate) fn temp_dir(tag: &str) -> Result<TempDir, String> {
+    TempDir::new(tag).map_err(|e| e.to_string())
 }
 
 pub(crate) fn send_rpc_batch(cfg: &McpConfig, lines: &[&str]) -> Result<Vec<Json>, String> {

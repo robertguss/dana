@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/parquet.rs"]
-mod parquet_test;
-
+use crate::parquet_test::read_parquet_fields;
+use crate::temp::TempDir;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, ColGrain, Field, Gen, Label, Risk, ScalarTy, Trust};
@@ -15,34 +14,10 @@ use dana_exec::formats::parquet::thrift::{
     PageType, PhysicalType, Repetition, RowGroup, SchemaElement,
 };
 use dana_exec::runtime::{RunConfig, run_with_config_opts};
-use parquet_test::read_parquet_fields;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("dana_r2_pq_{tag}_{}_{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn make_field(name: &str, ty: ScalarTy) -> Field {
     Field {
@@ -605,7 +580,7 @@ fn m1_parquet_extra_columns_quarantine_with_nan_quarantines_as_shape() -> Result
         created_by: None,
         has_type_defined_column_orders: false,
     };
-    fs::write(dir.0.join("extra_nan.parquet"), finish_parquet(buf, &meta))?;
+    fs::write(dir.join("extra_nan.parquet"), finish_parquet(buf, &meta))?;
 
     let lock = parse_lock(
         br#"file "extra_nan.parquet" {
@@ -617,7 +592,7 @@ fn m1_parquet_extra_columns_quarantine_with_nan_quarantines_as_shape() -> Result
 "#,
     )?;
     let policy = parse_policy(br#"allow read file "extra_nan.parquet" []"#)?;
-    let job = dir.0.join("q.dana");
+    let job = dir.join("q.dana");
     fs::write(
         &job,
         r#"schema Row { id: Int score: Float }
@@ -630,7 +605,7 @@ sink bad_out = stdout from s.bad
             file: job,
             policy,
             lock: Some(lock),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),

@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[path = "frontend_security/release_and_integrity.rs"]
+mod release_and_integrity;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
+
 use dana_core::frontend::{
     CheckedUnit, Diagnostic, check_source, check_source_with_export, parse_source,
 };

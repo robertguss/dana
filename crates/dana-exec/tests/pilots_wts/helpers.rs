@@ -3,38 +3,24 @@
 use dana_core::frontend::json::{self, Json};
 use dana_exec::mcp::McpConfig;
 use dana_exec::mcp::rpc::serve_stdio;
-use std::env;
 use std::fs;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-static PILOT_SEQ: AtomicUsize = AtomicUsize::new(1);
-
-pub struct TempDir {
-    path: PathBuf,
-}
+pub struct TempDir(crate::temp::TempDir);
 
 impl TempDir {
     pub fn new(tag: &str) -> Result<Self, String> {
-        let seq = PILOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("dana-pilot-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-        Ok(Self { path })
+        crate::temp::TempDir::new(tag)
+            .map(Self)
+            .map_err(|e| e.to_string())
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        &self.0.path
     }
 }
 

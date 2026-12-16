@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod common;
-#[path = "phase1_workflows/interop_pg.rs"]
-mod interop_pg;
-
+use crate::temp::TempDir;
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
@@ -15,27 +12,6 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static SEQ_P1: AtomicUsize = AtomicUsize::new(1);
-
-pub(crate) struct TempDir(pub(crate) PathBuf);
-
-impl TempDir {
-    pub(crate) fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = SEQ_P1.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("dana_p1_{tag}_{}_{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn dana_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dana"))
@@ -62,7 +38,7 @@ fn extract_digest_hex(msg: &str) -> Result<String, Box<dyn Error>> {
 #[test]
 fn tpch_q1_pricing_summary_matches_exact_fixtures() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("tpch_q1")?;
-    let csv_path = dir.0.join("lineitem.csv");
+    let csv_path = dir.join("lineitem.csv");
     fs::write(
         &csv_path,
         "id,returnflag,linestatus,qty,price,discount,tax,shipdate\n\
@@ -143,13 +119,13 @@ test "tpch q1 pricing summary" {
         run_tests(q1_src.as_bytes(), &policy, Some(&lock)).map_err(|d| d.render(Some(q1_src)))?;
     assert_eq!(summary.passed, 1);
 
-    let job_file = dir.0.join("tpch_q1.dana");
+    let job_file = dir.join("tpch_q1.dana");
     fs::write(&job_file, q1_src)?;
     let cfg = RunConfig {
         file: job_file,
         policy: policy.clone(),
         lock: Some(lock),
-        root: Some(dir.0.clone()),
+        root: Some(dir.path.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
         params: BTreeMap::new(),
@@ -170,7 +146,7 @@ test "tpch q1 pricing summary" {
         "{csv_out}"
     );
 
-    let db_path = dir.0.join("tpch.sqlite");
+    let db_path = dir.join("tpch.sqlite");
     let conn = SqliteConn::open_nofollow(
         db_path.to_str().ok_or("utf8")?,
         SqliteOpenMode::ReadWriteCreate,
@@ -212,7 +188,7 @@ table "lineitem" {
 "#,
     )?;
     let db_pol = parse_policy(b"allow read db Warehouse \"lineitem\" []\n")?;
-    let db_job = dir.0.join("tpch_q1_db.dana");
+    let db_job = dir.join("tpch_q1_db.dana");
     fs::write(
         &db_job,
         r#"schema Lineitem {
@@ -265,9 +241,9 @@ sink out = stdout from q1
 #[test]
 fn workflow_c_combined_1b_1c_1d_1e_pipeline_with_public_release() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("workflow_c")?;
-    let ws = dir.0.join("ws");
+    let ws = dir.join("ws");
     fs::create_dir_all(ws.join("lib"))?;
-    let root = dir.0.join("data");
+    let root = dir.join("data");
     fs::create_dir_all(&root)?;
     #[cfg(unix)]
     {
@@ -314,7 +290,7 @@ file "public_bands.csv" {
   avg_pts: numeric ? [non_additive, untrusted]
 }
 "#;
-    let lock_path = dir.0.join("schema.lock");
+    let lock_path = dir.join("schema.lock");
     fs::write(&lock_path, lock_txt)?;
 
     fs::write(
@@ -372,7 +348,7 @@ sink bad_rows = file("enroll_bad.csv", private: true, sanitize_formulas: true, a
     let job_path = ws.join("workflow_c.dana");
     fs::write(&job_path, job_src)?;
 
-    let pre_pol_path = dir.0.join("pre.policy");
+    let pre_pol_path = dir.join("pre.policy");
     fs::write(
         &pre_pol_path,
         "allow read file \"enrollments.csv\" [pii]\n\
@@ -398,7 +374,7 @@ sink bad_rows = file("enroll_bad.csv", private: true, sanitize_formulas: true, a
     assert!(!pre_out.status.success());
     let digest = extract_digest_hex(&String::from_utf8_lossy(&pre_out.stderr))?;
 
-    let pol_path = dir.0.join("dana.policy");
+    let pol_path = dir.join("dana.policy");
     fs::write(
         &pol_path,
         format!(

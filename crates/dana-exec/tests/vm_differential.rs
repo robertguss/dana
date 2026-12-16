@@ -2,10 +2,16 @@
 
 #[path = "vm_differential/cases.rs"]
 mod cases;
+#[path = "vm_differential/limit_cancellation.rs"]
+mod limit_cancellation;
 #[path = "common/parquet.rs"]
 mod parquet_test;
 #[path = "common/repo.rs"]
 mod repo;
+#[path = "vm_differential/streaming_joins.rs"]
+mod streaming_joins;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 #[path = "vm_differential/windows.rs"]
 mod windows;
 

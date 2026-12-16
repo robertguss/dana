@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "common/temp.rs"]
+mod temp;
 #[path = "common/test_tls.rs"]
 mod test_tls;
 
@@ -20,12 +22,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
+use temp::TempDir;
 
 #[test]
 fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("dana-tls-unit-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    let dir = TempDir::new("tls-unit")?;
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
     generate_self_signed_cert(&cert, &key)?;
@@ -112,7 +113,6 @@ fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std:
     assert!(TlsStream::connect(TcpStream::connect(addr)?, "localhost", &bad_cfg).is_err());
 
     let _ = server.join();
-    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 

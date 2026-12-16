@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[path = "run_e2e/operator_errors.rs"]
+mod operator_errors;
 #[path = "common/parquet.rs"]
 mod parquet_test;
 #[path = "run_e2e/regressions.rs"]
 mod regressions;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 
 use dana_core::ir::sha256::hmac_sha256;
 use dana_core::ir::{
@@ -17,35 +21,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use temp::TempDir;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) struct TempDir {
-    pub(crate) path: PathBuf,
-}
-
-impl TempDir {
-    pub(crate) fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("dana_run_e2e_{tag}_{}_{id}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        let dir = fs::canonicalize(&dir)?;
-        #[cfg(unix)]
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        Ok(Self { path: dir })
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn dana_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dana"))

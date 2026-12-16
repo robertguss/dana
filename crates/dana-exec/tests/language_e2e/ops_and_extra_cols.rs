@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::temp::TempDir;
 use dana_core::frontend::check_source_with_export;
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
@@ -7,30 +8,6 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("dana_slice1c_{tag}_{}_{id}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        let dir = fs::canonicalize(&dir)?;
-        Ok(Self { path: dir })
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn run_dana(args: &[&str], cwd: &Path) -> Result<Output, Box<dyn Error>> {
     let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dana")));

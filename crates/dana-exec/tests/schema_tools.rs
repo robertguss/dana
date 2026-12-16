@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "schema_tools/sync_regressions.rs"]
+mod sync_regressions;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 
 use common::EphemeralPostgres;
 use dana_core::frontend::check_source;
@@ -20,6 +24,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use temp::TempDir;
 
 fn dana_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dana"))
@@ -183,10 +188,7 @@ fn lock_fmt_merge_is_strictly_monotonic_across_trust_tags_and_type_changes()
 #[test]
 fn schema_sync_sqlite_preserves_floors_enforces_dana_policy_and_redacts_secrets()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("dana-tools-sq-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    let dir = fs::canonicalize(&dir)?;
+    let dir = TempDir::new("tools-sq")?;
 
     let sq_path = dir.join("sync.sqlite");
     let sq = SqliteConn::open_nofollow(
@@ -709,9 +711,7 @@ sink preview = stdout from monthly
     assert!(supp_explained.contains("stdout from p"));
     assert!(supp_explained.contains("export_gate=required"));
 
-    let dir = std::env::temp_dir().join(format!("dana-tools-exp-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    let dir = TempDir::new("tools-exp")?;
     let src_path = dir.join("job.dana");
     fs::write(&src_path, dana_src)?;
     let bad_flag = Command::new(dana_bin())
@@ -722,7 +722,6 @@ sink preview = stdout from monthly
         ])
         .output()?;
     assert!(!bad_flag.status.success());
-    let _ = fs::remove_dir_all(&dir);
 
     Ok(())
 }

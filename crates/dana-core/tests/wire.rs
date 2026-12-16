@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 mod common;
+#[path = "common/temp.rs"]
+mod temp;
 use common::repo_root;
 use dana_core::ir::*;
+use temp::TempDir;
 
 #[test]
 fn canonical_program() -> Parsed<()> {
@@ -80,7 +83,8 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
         .lines()
         .find(|s| s.starts_with("(dana-ir 2.1 "))
         .ok_or_else(|| std::io::Error::other("missing witness"))?;
-    let path = std::env::temp_dir().join(format!("dana-wire-{}", std::process::id()));
+    let dir = TempDir::new("wire")?;
+    let path = dir.join("case.sexpr");
     let mut cases = vec![
         vec![0xff, 10],
         format!("{p}\r\n").into_bytes(),
@@ -166,7 +170,7 @@ fn malformed_messages_fail_identically() -> std::io::Result<()> {
             }
         }
     }
-    fs::remove_file(path)
+    Ok(())
 }
 
 #[test]
@@ -176,7 +180,8 @@ fn slice1c_wire_roundtrip_and_rejections() -> std::io::Result<()> {
         .lines()
         .next()
         .ok_or_else(|| std::io::Error::other("missing request"))?;
-    let path = std::env::temp_dir().join(format!("dana-wire-1c-{}", std::process::id()));
+    let dir = TempDir::new("wire-1c")?;
+    let path = dir.join("case.sexpr");
     let lean_bin = repo_root().join("formal/.lake/build/bin/danacore");
     let oracle_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dana-oracle"));
 
@@ -328,5 +333,5 @@ fn slice1c_wire_roundtrip_and_rejections() -> std::io::Result<()> {
             }
         }
     }
-    fs::remove_file(path)
+    Ok(())
 }

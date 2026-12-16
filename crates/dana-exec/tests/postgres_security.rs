@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "common/temp.rs"]
+mod temp;
 
 use common::EphemeralPostgres;
 use dana_core::host::lock::parse_lock;
@@ -20,10 +22,11 @@ use dana_exec::db::postgres::wire::{
 };
 use dana_exec::db::{SslMode, parse_postgres_uri, redact_uri_credentials};
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::runtime::{RunConfig, run_with_config};
+use dana_exec::runtime::{RunConfig, run_with_config, run_with_config_opts};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use temp::TempDir;
 
 #[test]
 fn uri_parsing_redaction_and_fail_closed_defaults() -> Result<(), Box<dyn std::error::Error>> {
@@ -256,9 +259,7 @@ fn postgres_source_aliasing_search_path_and_default_schema()
     )?;
     client.execute("INSERT INTO s2.only_s2 VALUES (20)", &[])?;
 
-    let dir = std::env::temp_dir().join(format!("dana-pg-alias-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    let dir = TempDir::new("pg-alias")?;
 
     let job_def = dir.join("alias_default.dana");
     fs::write(
@@ -427,7 +428,7 @@ sink out = db_upsert(Store, "part_dst", key: .id, allows: []) from s
         policy: pol_part,
         lock: Some(lock_part),
         root: None,
-        db_bindings: dbs_part,
+        db_bindings: dbs_part.clone(),
         secret_files: BTreeMap::new(),
         params: BTreeMap::new(),
         allow_export: false,
@@ -441,6 +442,51 @@ sink out = db_upsert(Store, "part_dst", key: .id, allows: []) from s
         "err={err_up_part}"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    client.execute(
+        "CREATE VIEW public.t_view AS SELECT id FROM public.t WHERE id > 0",
+        &[],
+    )?;
+    let job_view_alias = dir.join("alias_view.dana");
+    fs::write(
+        &job_view_alias,
+        br#"
+schema Base { id: Int key(.id) }
+schema ViewRow { id: Int? }
+source base = db(Store, "t") as Base
+source vw = db(Store, "t_view") as ViewRow
+pipeline p_base = base |> sort(asc(.id))
+pipeline p_vw = vw |> summarize(n: count())
+sink out_base = stdout from p_base
+sink out_vw = stdout from p_vw
+"#,
+    )?;
+    let pol_view =
+        parse_policy(b"allow read db Store \"t\" []\nallow read db Store \"t_view\" []\n")
+            .map_err(|e| e.to_string())?;
+    let lock_view = parse_lock(
+        b"database Store postgres\ntable \"t\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\ntable \"t_view\" {\n  row []\n  order []\n  id: bigint ? []\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let cfg_view = RunConfig {
+        file: job_view_alias,
+        policy: pol_view,
+        lock: Some(lock_view),
+        root: None,
+        db_bindings: dbs_part,
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    for pushdown in [true, false] {
+        let err = run_with_config_opts(&cfg_view, pushdown)
+            .err()
+            .ok_or("reading base table and view over it in one job must fail")?;
+        assert!(
+            err.contains("alias the same PostgreSQL table"),
+            "pushdown={pushdown} err={err}"
+        );
+    }
+
     Ok(())
 }

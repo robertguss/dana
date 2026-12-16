@@ -9,8 +9,12 @@ mod extra;
 mod helpers;
 #[path = "db_differential/physical_capacity.rs"]
 mod physical_capacity;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 #[path = "db_differential/types_and_upsert.rs"]
 mod types_and_upsert;
+#[path = "db_differential/views_and_types.rs"]
+mod views_and_types;
 
 use common::EphemeralPostgres;
 use dana_core::frontend::check_source;

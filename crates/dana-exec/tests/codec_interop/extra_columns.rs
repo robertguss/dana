@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::temp::TempDir;
 use dana_core::ir::{
     Adapter, Base, ColGrain, Column as IrColumn, ExtraColumns, Field, Gen, Grain, Label, Payload,
     Risk, ScalarTy, Source, SourceTy, TableTy, Trust,
@@ -14,31 +15,6 @@ use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE, batche
 use std::error::Error;
 use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dana_slice1f_extra_{tag}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn plain_field(name: &str, base: Base, nullable: bool, trust: Trust) -> Field {
     Field {
@@ -306,7 +282,7 @@ fn extra_columns_csv_tsv_json_jsonl_and_parquet() -> Result<(), Box<dyn Error>> 
     assert_eq!(ja_bad_q[0][2], Payload::Text("shape".into()));
 
     let dir = TempDir::new("parquet_extra")?;
-    let pq_path = dir.0.join("wide.parquet");
+    let pq_path = dir.join("wide.parquet");
     let wide_fields = vec![
         plain_field("id", Base::Int, false, Trust::Trusted),
         plain_field("extra_mid", Base::Text, false, Trust::Untrusted),

@@ -1,16 +1,23 @@
 #![forbid(unsafe_code)]
 
-use dana_core::frontend::{check_source, format_source};
+#[path = "common/temp.rs"]
+mod temp;
+
+use dana_core::firewall::FirewallRules;
+use dana_core::frontend::{SourceBundle, check_bundle, check_source, format_source};
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::{Policy, parse_policy};
+use dana_exec::formats::fs_safe::HostFs;
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::RunConfig;
 use dana_exec::runtime::dry_run::dry_run_source_with_config;
+use dana_exec::runtime::loader::{MAX_WORKSPACE_FILE_BYTES, load_entry_workspace};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
+use temp::TempDir;
 
 fn row_lock() -> Result<dana_core::host::lock::SchemaLock, Box<dyn Error>> {
     Ok(parse_lock(
@@ -140,10 +147,7 @@ fn token_flood_is_rejected_and_formatter_scales_linearly() -> Result<(), Box<dyn
 #[test]
 fn deep_unary_and_summarize_chains_execute_live_without_stack_overflow()
 -> Result<(), Box<dyn Error>> {
-    let dir = std::env::temp_dir().join(format!("dana-dos-live-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    let dir = fs::canonicalize(&dir)?;
+    let dir = TempDir::new("dos-live")?;
     fs::write(dir.join("a.csv"), "id\n1\n2\n")?;
 
     let lock = row_lock()?;
@@ -163,7 +167,7 @@ fn deep_unary_and_summarize_chains_execute_live_without_stack_overflow()
         file: PathBuf::from("unary.dana"),
         policy: pol.clone(),
         lock: Some(lock.clone()),
-        root: Some(dir.clone()),
+        root: Some(dir.path.clone()),
         db_bindings: BTreeMap::new(),
         secret_files: BTreeMap::new(),
         params: BTreeMap::new(),
@@ -186,7 +190,128 @@ fn deep_unary_and_summarize_chains_execute_live_without_stack_overflow()
     let sum_out = dry_run_source_with_config(deep_sum.as_bytes(), &cfg)?;
     assert!(sum_out.contains("1"));
     assert!(sum_out.contains("2"));
+    Ok(())
+}
 
-    let _ = fs::remove_dir_all(&dir);
+#[test]
+fn h5_substitute_params_budget_and_single_param_cap() -> Result<(), Box<dyn Error>> {
+    let lock = parse_lock(
+        br#"file "in.csv" {
+  row []
+  order []
+  id: bigint []
+}
+"#,
+    )?;
+    let policy = parse_policy(br#"allow read file "in.csv" []"#)?;
+
+    let mut prog = String::from(
+        "param big: Text\n\
+         schema Row { id: Int }\n\
+         source src = file(\"in.csv\") as Row\n\
+         pipeline p = src.ok |> derive(\n",
+    );
+    for i in 0..1000 {
+        if i > 0 {
+            prog.push_str(",\n");
+        }
+        prog.push_str(&format!("  c{i}: big"));
+    }
+    prog.push_str("\n)\nsink out = stdout from p\n");
+
+    let bundle = SourceBundle::unnamed(prog.into_bytes());
+    let mut params = BTreeMap::new();
+    params.insert("big".to_owned(), "A".repeat(100 * 1024));
+    let err = check_bundle(&bundle, &params, &policy, Some(&lock))
+        .err()
+        .ok_or("100 KiB x 1000 param substitution must fail with E0102")?;
+    assert_eq!(err.diagnostic.code, "E0102", "{}", err.render());
+    assert!(
+        err.diagnostic.message.contains("budget"),
+        "{}",
+        err.diagnostic.message
+    );
+
+    let single_src = b"param big: Text\nschema Row { id: Int }\nsource src = file(\"in.csv\") as Row\nsink out = stdout from src.ok\n";
+    let single_bundle = SourceBundle::unnamed(single_src.to_vec());
+    let mut huge_param = BTreeMap::new();
+    huge_param.insert("big".to_owned(), "B".repeat(2 * 1024 * 1024));
+    let single_err = check_bundle(&single_bundle, &huge_param, &policy, Some(&lock))
+        .err()
+        .ok_or("single 2 MiB CLI param must fail with E0102")?;
+    assert_eq!(
+        single_err.diagnostic.code,
+        "E0102",
+        "{}",
+        single_err.render()
+    );
+    Ok(())
+}
+
+#[test]
+fn h6_loader_bounds_repeated_imports_fifo_and_firewall_scrubbing() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("h6_loader_fw")?;
+
+    let huge_entry = dir.join("huge.dana");
+    fs::write(&huge_entry, vec![b' '; MAX_WORKSPACE_FILE_BYTES + 16])?;
+    let huge_err = load_entry_workspace(&huge_entry)
+        .err()
+        .ok_or("CLI entry > 4 MiB must be rejected")?;
+    assert!(huge_err.contains("4 MiB"), "{huge_err}");
+
+    fs::write(dir.join("a.dana"), "fn helper(x: Int) -> Int = x + 1\n")?;
+    let mut main_src = String::new();
+    for _ in 0..200 {
+        main_src.push_str("import \"a.dana\"\n");
+    }
+    main_src.push_str("schema Row { id: Int }\n");
+    let main_path = dir.join("main.dana");
+    fs::write(&main_path, main_src)?;
+    let bundle = load_entry_workspace(&main_path)?;
+    assert_eq!(bundle.files.len(), 2, "repeated import must deduplicate");
+
+    #[cfg(unix)]
+    {
+        let fifo_path = dir.join("hang.csv");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()?;
+        assert!(st.success(), "mkfifo failed");
+        let host = HostFs::new(&dir)?;
+        let fifo_err = host
+            .open_read("hang.csv")
+            .err()
+            .ok_or("HostFs::open_read on FIFO must fail immediately")?;
+        assert!(fifo_err.contains("not a regular file"), "{fifo_err}");
+    }
+
+    let rules = FirewallRules::<Vec<u8>>::default();
+    let raw_uri = "err: postgres://u:p;1@db:5432/app?password=sec;part1,part2&sslmode=require https://api.example.com/v1?token=tk;a,b&ok=1 Authorization: Basic dXNlcjpwYXNz== Authorization: Bearer tok_xyz";
+    let scrubbed = rules.scrub_error(raw_uri);
+    for leaked in [
+        "p;1",
+        "sec;part1,part2",
+        "part1",
+        "part2",
+        "tk;a,b",
+        "a,b",
+        "dXNlcjpwYXNz==",
+        "tok_xyz",
+    ] {
+        assert!(
+            !scrubbed.contains(leaked),
+            "leaked '{leaked}' in: {scrubbed}"
+        );
+    }
+    assert!(scrubbed.contains("sslmode=require"), "{scrubbed}");
+    assert!(scrubbed.contains("ok=1"), "{scrubbed}");
+    assert!(
+        scrubbed.contains("Authorization: Basic [REDACTED:secret]"),
+        "{scrubbed}"
+    );
+    assert!(
+        scrubbed.contains("Authorization: Bearer [REDACTED:secret]"),
+        "{scrubbed}"
+    );
     Ok(())
 }

@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
-mod common;
-
-use common::EphemeralPostgres;
+use crate::common::EphemeralPostgres;
+use crate::temp::TempDir;
 use dana_core::frontend::check_source;
 use dana_core::host::lock::{DbEngine, parse_lock};
 use dana_core::host::policy::parse_policy;
@@ -23,31 +22,6 @@ use dana_exec::runtime::{RunConfig, run_with_config, run_with_config_opts};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dana_slice1f_interop_{tag}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn plain_field(name: &str, base: Base, nullable: bool, trust: Trust) -> Field {
     Field {
@@ -68,7 +42,7 @@ fn plain_field(name: &str, base: Base, nullable: bool, trust: Trust) -> Field {
 #[test]
 fn sqlite_partial_lock_views_and_upsert_guards() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("sqlite_partial_views")?;
-    let db_path = dir.0.join("interop.sqlite");
+    let db_path = dir.join("interop.sqlite");
     let conn = SqliteConn::open_nofollow(
         db_path.to_str().ok_or("utf8")?,
         SqliteOpenMode::ReadWriteCreate,
@@ -154,7 +128,7 @@ allow write db App "active_items" []
     )?;
     let dbs = BTreeMap::from([("App".into(), db_path.to_string_lossy().into_owned())]);
 
-    let partial_read_job = dir.0.join("partial_read.dana");
+    let partial_read_job = dir.join("partial_read.dana");
     fs::write(
         &partial_read_job,
         r#"schema PartialRow {
@@ -184,7 +158,7 @@ sink write_ok = db_upsert(App, "dst_ok", key: .id, allows: []) from p_wide
     assert_eq!(pushed, vm);
     assert!(pushed.contains("beta") && pushed.contains("gamma"));
 
-    let view_read_job = dir.0.join("view_read.dana");
+    let view_read_job = dir.join("view_read.dana");
     fs::write(
         &view_read_job,
         r#"schema ViewRow {
@@ -233,7 +207,7 @@ sink out_view = stdout from p_view
     .ok_or("unprojected NOT NULL without default must fail upsert")?;
     assert!(bad_req_err.contains("must_have"), "{bad_req_err}");
 
-    let req_job = dir.0.join("upsert_req_fail.dana");
+    let req_job = dir.join("upsert_req_fail.dana");
     fs::write(
         &req_job,
         r#"schema PartialRow { id: Int name: Text key(.id) }
@@ -293,7 +267,7 @@ table "wide_src" {
     .ok_or("view upsert must fail")?;
     assert!(view_err.contains("view (read-only)"), "{view_err}");
 
-    let view_job = dir.0.join("upsert_view_fail.dana");
+    let view_job = dir.join("upsert_view_fail.dana");
     fs::write(
         &view_job,
         r#"schema PartialRow { id: Int name: Text key(.id) }
@@ -584,21 +558,29 @@ sink out4 = stdout from p_mv
 "#;
 
 #[test]
-fn postgres_live_1f_job_checks_statically() -> Result<(), Box<dyn Error>> {
-    let lock = parse_lock(PG_LIVE_1F_LOCK)?;
-    let policy = parse_policy(PG_LIVE_1F_POLICY)?;
-    let unit = check_source(PG_LIVE_1F_JOB.as_bytes(), &policy, Some(&lock))
-        .map_err(|d| d.render(Some(PG_LIVE_1F_JOB)))?;
-    assert_eq!(unit.program.sinks.len(), 3);
-    check_source(PG_LIVE_1F_VIEW_JOB.as_bytes(), &policy, Some(&lock))
-        .map_err(|d| d.render(Some(PG_LIVE_1F_VIEW_JOB)))?;
-    check_source(PG_LIVE_1F_MATVIEW_JOB.as_bytes(), &policy, Some(&lock))
-        .map_err(|d| d.render(Some(PG_LIVE_1F_MATVIEW_JOB)))?;
-    Ok(())
-}
-
-#[test]
 fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box<dyn Error>> {
+    let static_lock = parse_lock(PG_LIVE_1F_LOCK)?;
+    let static_policy = parse_policy(PG_LIVE_1F_POLICY)?;
+    let unit = check_source(
+        PG_LIVE_1F_JOB.as_bytes(),
+        &static_policy,
+        Some(&static_lock),
+    )
+    .map_err(|d| d.render(Some(PG_LIVE_1F_JOB)))?;
+    assert_eq!(unit.program.sinks.len(), 3);
+    check_source(
+        PG_LIVE_1F_VIEW_JOB.as_bytes(),
+        &static_policy,
+        Some(&static_lock),
+    )
+    .map_err(|d| d.render(Some(PG_LIVE_1F_VIEW_JOB)))?;
+    check_source(
+        PG_LIVE_1F_MATVIEW_JOB.as_bytes(),
+        &static_policy,
+        Some(&static_lock),
+    )
+    .map_err(|d| d.render(Some(PG_LIVE_1F_MATVIEW_JOB)))?;
+
     let Some(pg) = EphemeralPostgres::start_or_skip()? else {
         return Ok(());
     };
@@ -683,7 +665,7 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
     let dir = TempDir::new("pg_live_1f")?;
     let lock = parse_lock(PG_LIVE_1F_LOCK)?;
     let policy = parse_policy(PG_LIVE_1F_POLICY)?;
-    let job = dir.0.join("pg_job.dana");
+    let job = dir.join("pg_job.dana");
     fs::write(&job, PG_LIVE_1F_JOB)?;
     let cfg = RunConfig {
         file: job,
@@ -706,7 +688,7 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
         ("pg_vw.dana", PG_LIVE_1F_VIEW_JOB),
         ("pg_mv.dana", PG_LIVE_1F_MATVIEW_JOB),
     ] {
-        let p = dir.0.join(name);
+        let p = dir.join(name);
         fs::write(&p, src)?;
         let vcfg = RunConfig {
             file: p,

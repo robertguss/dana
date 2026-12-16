@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "common/parquet.rs"]
-mod parquet_test;
-
+use crate::parquet_test::read_parquet_fields;
 use dana_core::ir::{
     Adapter, Base, ColGrain, Column as IrColumn, ExtraColumns, Field, Gen, Grain, Label, Payload,
     Risk, ScalarTy, Source, SourceTy, TableTy, Trust,
@@ -22,7 +20,6 @@ use dana_exec::formats::parquet::thrift::{
     SchemaElement,
 };
 use dana_exec::vm::batch::{ColumnBatch, batches_to_rows};
-use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::io::Cursor;
 

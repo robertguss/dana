@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::temp::TempDir;
 use dana_core::frontend::check_source;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
@@ -23,29 +24,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("dana_r2_{tag}_{}_{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct MemHost {
     rows: Vec<Vec<Vec<Value>>>,
@@ -251,21 +230,21 @@ sink out = stdout from j
 
     let dir = TempDir::new("c3_e2e")?;
     fs::write(
-        dir.0.join("left.csv"),
+        dir.join("left.csv"),
         "id,k\n1,10\n2,10\n3,20\n4,30\n5,30\n6,30\n",
     )?;
     fs::write(
-        dir.0.join("right.csv"),
+        dir.join("right.csv"),
         "k,label\n10,ten\n20,twenty\n30,thirty\n",
     )?;
-    let job1 = dir.0.join("sum_join.dana");
+    let job1 = dir.join("sum_join.dana");
     fs::write(&job1, summarize_where_join)?;
     let out1 = run_with_config_opts(
         &RunConfig {
             file: job1,
             policy: parse_policy(policy)?,
             lock: Some(parse_lock(lock)?),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -278,14 +257,14 @@ sink out = stdout from j
     assert!(out1.contains("20,1,twenty"), "{out1}");
     assert!(out1.contains("30,3,thirty"), "{out1}");
 
-    let job2 = dir.0.join("diamond_sum.dana");
+    let job2 = dir.join("diamond_sum.dana");
     fs::write(&job2, diamond_summarize)?;
     let out2 = run_with_config_opts(
         &RunConfig {
             file: job2,
             policy: parse_policy(policy)?,
             lock: Some(parse_lock(lock)?),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -493,7 +472,7 @@ fn build_two_col_int_double_parquet(
 fn c4_hostile_files_under_limit_still_fail_past_batch_one() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("c4_files")?;
     let pq_bytes = build_two_col_int_double_parquet(5000, Some(4096), false);
-    fs::write(dir.0.join("nan_late.parquet"), pq_bytes)?;
+    fs::write(dir.join("nan_late.parquet"), pq_bytes)?;
 
     let mut jsonl = String::new();
     for i in 0..5000 {
@@ -503,7 +482,7 @@ fn c4_hostile_files_under_limit_still_fail_past_batch_one() -> Result<(), Box<dy
             jsonl.push_str(&format!("{{\"id\":{}}}\n", i + 1));
         }
     }
-    fs::write(dir.0.join("extra_late.jsonl"), jsonl)?;
+    fs::write(dir.join("extra_late.jsonl"), jsonl)?;
 
     let lock = parse_lock(
         br#"file "extra_late.jsonl" {
@@ -525,7 +504,7 @@ allow read file "extra_late.jsonl" []
 "#,
     )?;
 
-    let pq_job = dir.0.join("pq_limit.dana");
+    let pq_job = dir.join("pq_limit.dana");
     fs::write(
         &pq_job,
         r#"schema Row { id: Int score: Float }
@@ -539,7 +518,7 @@ sink out = stdout from p
             file: pq_job,
             policy: policy.clone(),
             lock: Some(lock.clone()),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -552,7 +531,7 @@ sink out = stdout from p
     .ok_or("Parquet unprojected NaN at row 4097 under limit(10) must fail")?;
     assert!(pq_err.contains("non-finite"), "{pq_err}");
 
-    let jsonl_job = dir.0.join("jsonl_limit.dana");
+    let jsonl_job = dir.join("jsonl_limit.dana");
     fs::write(
         &jsonl_job,
         r#"schema Row { id: Int }
@@ -566,7 +545,7 @@ sink out = stdout from p
             file: jsonl_job,
             policy,
             lock: Some(lock),
-            root: Some(dir.0.clone()),
+            root: Some(dir.path.clone()),
             db_bindings: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -588,7 +567,7 @@ sink out = stdout from p
 fn h7_sqlite_pushed_sum_overflow_past_batch_one_under_limit_fails_both_modes()
 -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("h7_sqlite")?;
-    let db_path = dir.0.join("ovf.sqlite");
+    let db_path = dir.join("ovf.sqlite");
     let conn = SqliteConn::open_nofollow(
         db_path.to_str().ok_or("utf8")?,
         SqliteOpenMode::ReadWriteCreate,
@@ -628,7 +607,7 @@ table "grp_vals" {
 "#,
     )?;
     let policy = parse_policy(br#"allow read db App "grp_vals" []"#)?;
-    let job = dir.0.join("sum_limit.dana");
+    let job = dir.join("sum_limit.dana");
     fs::write(
         &job,
         r#"schema Row { id: Int k: Int v: Int key(.id) }
