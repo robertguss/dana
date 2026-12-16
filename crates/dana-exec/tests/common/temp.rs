@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::DirBuilderExt;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -18,14 +18,33 @@ pub struct TempDir {
 
 impl TempDir {
     pub fn new(tag: &str) -> io::Result<Self> {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("dana-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        let dir = fs::canonicalize(&dir)?;
-        #[cfg(unix)]
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        Ok(Self { path: dir })
+        let base = env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("dana-{tag}-{pid}-{id}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {
+                    let canon = match fs::canonicalize(&dir) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = fs::remove_dir_all(&dir);
+                            return Err(e);
+                        }
+                    };
+                    return Ok(Self { path: canon });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique temp directory attempts",
+        ))
     }
 }
 

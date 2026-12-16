@@ -169,6 +169,8 @@ fn compile_vendored_sqlite() -> Result<(), String> {
         "-O2",
         "-fPIC",
         "-DSQLITE_THREADSAFE=1",
+        "-DSQLITE_ENABLE_FTS5",
+        "-DSQLITE_ENABLE_RTREE",
         "-DSQLITE_ENABLE_MATH_FUNCTIONS",
         "-DSQLITE_OMIT_LOAD_EXTENSION",
         "-DSQLITE_OMIT_DEPRECATED",

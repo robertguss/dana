@@ -68,6 +68,12 @@ fn sqlite_partial_lock_views_and_upsert_guards() -> Result<(), Box<dyn Error>> {
             def_col TEXT NOT NULL DEFAULT 'seed',\
             doubled BIGINT GENERATED ALWAYS AS (id * 2) STORED\
          );\
+         CREATE VIRTUAL TABLE dst_ok_fts USING fts5(name);\
+         CREATE VIRTUAL TABLE dst_ok_rtree USING rtree(id, min_x, max_x);\
+         CREATE TRIGGER dst_ok_ai AFTER INSERT ON dst_ok BEGIN \
+            INSERT INTO dst_ok_fts(name) VALUES (NEW.name); \
+            INSERT OR REPLACE INTO dst_ok_rtree(id, min_x, max_x) VALUES (NEW.id, NEW.id, NEW.id); \
+         END;\
          CREATE TABLE dst_missing_req (\
             id BIGINT PRIMARY KEY NOT NULL,\
             name TEXT NOT NULL,\
@@ -189,6 +195,14 @@ sink out_view = stdout from p_view
     assert_eq!(stmt.step()?, StepResult::Row);
     assert_eq!(stmt.column_int64(0), 3);
     assert_eq!(stmt.column_int64(4), 6);
+    let mut fts_stmt =
+        conn.prepare("SELECT COUNT(*) FROM dst_ok_fts WHERE dst_ok_fts MATCH 'beta'")?;
+    assert_eq!(fts_stmt.step()?, StepResult::Row);
+    assert!(fts_stmt.column_int64(0) >= 1);
+    let mut rt_stmt =
+        conn.prepare("SELECT COUNT(*) FROM dst_ok_rtree WHERE min_x <= 3 AND max_x >= 3")?;
+    assert_eq!(rt_stmt.step()?, StepResult::Row);
+    assert_eq!(rt_stmt.column_int64(0), 1);
 
     let dst_fields = vec![
         plain_field("id", Base::Int, false, Trust::Trusted),
@@ -604,7 +618,8 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
     pgc.execute(
         "INSERT INTO wide_events (id, created_at, updated_at, coarse_at, n) VALUES \
             ('01234567-89ab-cdef-0123-456789abcdef', '2026-03-04 05:06:07.123456', '2026-03-04 05:06:07.123456', '2026-03-04 05:06:07.123', 10),\
-            ('11234567-89ab-cdef-0123-456789abcdef', '2026-03-05 01:02:03.000001', '2026-03-05 01:02:03.000001', NULL, 20)",
+            ('11234567-89ab-cdef-0123-456789abcdef', '2026-03-05 01:02:03.000001', '2026-03-05 01:02:03.000001', NULL, 20),\
+            ('21234567-89ab-cdef-0123-456789abcdef', '2026-03-06 00:00:00.000000', '2026-03-06 00:00:00.000000', NULL, 5)",
         &[],
     )?;
     pgc.execute(
