@@ -8,19 +8,17 @@ use crate::runtime::explain::explain_bundle_json;
 use crate::vm::fixtures::run_tests_bundle;
 use dana_core::discover::catalog::{CatalogFilter, CatalogKind, lock_catalog_json};
 use dana_core::discover::lineage::{LineageQuery, column_lineage_json};
-use dana_core::discover::quarantine::quarantine_stub_json;
 use dana_core::frontend::json::Json;
 use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::{lock::SchemaLock, policy::Policy};
 use std::collections::BTreeMap;
 
-pub const ALLOWED_TOOLS: [&str; 7] = [
+pub const ALLOWED_TOOLS: [&str; 6] = [
     "check",
     "explain",
     "test",
     "lock_catalog",
     "column_lineage",
-    "quarantine_stub",
     "guide",
 ];
 const MAX_MCP_PARAMS: usize = 256;
@@ -58,11 +56,6 @@ pub fn tool_definitions() -> Json {
             column_lineage_schema(),
         ),
         tool_def(
-            "quarantine_stub",
-            "Generate deterministic zero-PII synthetic fake_file/fake_db fixtures (including constraint violations) and compliant src.bad quarantine handler stubs.",
-            quarantine_stub_schema(),
-        ),
-        tool_def(
             "guide",
             "Return the embedded Dana v2 language reference and privacy specification.",
             empty_schema(),
@@ -98,16 +91,6 @@ pub fn call_tool(cfg: &McpConfig, name: &str, args: &Json) -> Result<Json, RpcEr
         "column_lineage" => {
             let (file_rel, params, options) = parse_column_lineage_args(args)?;
             run_compile_tool(cfg, CompileTool::ColumnLineage, file_rel, &params, &options)
-        }
-        "quarantine_stub" => {
-            let (file_rel, params, options) = parse_quarantine_stub_args(args)?;
-            run_compile_tool(
-                cfg,
-                CompileTool::QuarantineStub,
-                file_rel,
-                &params,
-                &options,
-            )
         }
         "guide" => {
             parse_empty_args(args)?;
@@ -184,10 +167,6 @@ pub(super) fn compile_bundle(
                 plan,
             };
             column_lineage_json(&unit, &query)
-        }
-        CompileTool::QuarantineStub => {
-            let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
-            quarantine_stub_json(&unit, options.get("source").map(String::as_str))
         }
     }
 }
@@ -351,20 +330,6 @@ fn parse_column_lineage_args(args: &Json) -> Result<FileParamsOptions<'_>, RpcEr
     Ok((file, params, options))
 }
 
-fn parse_quarantine_stub_args(args: &Json) -> Result<FileParamsOptions<'_>, RpcErr> {
-    let Json::Object(entries) = args else {
-        return Err((-32602, "arguments must be an object".into()));
-    };
-    reject_unknown_keys(entries, &["file", "source", "params"])?;
-    let file = parse_required_file(args)?;
-    let params = parse_optional_params(args)?;
-    let mut options = BTreeMap::new();
-    if let Some(src) = parse_optional_nonempty_str(args, "source")? {
-        options.insert("source".into(), src);
-    }
-    Ok((file, params, options))
-}
-
 fn parse_empty_args(args: &Json) -> Result<(), RpcErr> {
     let Json::Object(entries) = args else {
         return Err((-32602, "arguments must be an object".into()));
@@ -496,28 +461,6 @@ fn column_lineage_schema() -> Json {
                             Json::String("Optional 0-based IR plan step index to inspect.".into()),
                         ),
                     ]),
-                ),
-                params_prop(),
-            ]),
-        ),
-        (
-            "required".into(),
-            Json::Array(vec![Json::String("file".into())]),
-        ),
-        ("additionalProperties".into(), Json::Bool(false)),
-    ])
-}
-
-fn quarantine_stub_schema() -> Json {
-    Json::Object(vec![
-        ("type".into(), Json::String("object".into())),
-        (
-            "properties".into(),
-            Json::Object(vec![
-                file_prop(),
-                str_prop(
-                    "source",
-                    "Optional declared source name to generate stubs for.",
                 ),
                 params_prop(),
             ]),

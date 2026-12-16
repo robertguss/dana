@@ -205,17 +205,19 @@ iterative `let`/`if` parsing), and expanded expression depth is bounded at 40 (`
 order, and the live VM collapses unary pipelines iteratively with a depth-32
 materialization boundary for nested branching consumers.
 
-The `dana mcp` CLI runs `check`, `explain`, `test`, `column_lineage`, and
-`quarantine_stub` in a fresh worker for each request (and serves `lock_catalog`
-and `guide` directly from startup metadata). The broker opens the workspace file
-and sends its bytes along with the policy and lock snapshots read at startup,
-capped at 16 MiB combined. The broker rejects `--root`, `--db`, `--secret-file`,
+The `dana mcp` CLI runs `check`, `explain`, `test`, and `column_lineage` in a
+fresh worker for each request (and serves `lock_catalog` and `guide` directly
+from startup metadata). The broker opens the workspace file and sends its bytes
+along with the policy and lock snapshots read at startup, capped at 16 MiB
+combined. The broker rejects `--root`, `--db`, `--secret-file`,
 `--allow-export`, and `--allow-preview`, and does not expose `dry_run`. The
 worker takes no data paths or credential bindings and runs with a stripped
 environment that retains only minimal loader and locale variables (`PATH`,
 `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `TZ`,
-`LC_ALL`, `LANG`). On Linux the launcher applies a best-effort 512 MiB
-virtual-memory cap; on macOS it executes the worker directly without `ulimit -v`.
+`LC_ALL`, `LANG`). On Linux the launcher applies a fail-closed 512 MiB
+virtual-memory cap (`ulimit -v`); on non-Linux hosts the broker supervises
+worker RSS via `/bin/ps` with a cleared environment and fails closed if RSS
+exceeds 512 MiB or monitoring fails.
 The broker enforces a five-second wall-clock limit, caps worker output at 4 MiB,
 and caps every JSON-RPC response line below 1 MiB. Worker failures return a fixed
 JSON-RPC error.

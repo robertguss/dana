@@ -250,13 +250,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert!(!root.join("reports/enrollment.parquet").exists());
 
     let mcp_cfg = McpConfig::new(ws.clone(), policy.clone(), Some(lock.clone()))?;
-    for tool in [
-        "check",
-        "explain",
-        "test",
-        "column_lineage",
-        "quarantine_stub",
-    ] {
+    for tool in ["check", "explain", "test", "column_lineage"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "enrollment_report.dana")?;
         assert!(!is_err, "MCP {tool} failed: {txt}");
         assert_no_sentinels(&format!("enr-mcp-{tool}"), &txt, &sentinels);
@@ -398,13 +392,7 @@ fn pilot_expenses_e2e() -> Result<(), String> {
     assert!(dry_exp.contains(&expected_total));
     assert!(dry_exp.contains("constraint"));
 
-    for tool in [
-        "check",
-        "explain",
-        "test",
-        "column_lineage",
-        "quarantine_stub",
-    ] {
+    for tool in ["check", "explain", "test", "column_lineage"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "expenses.dana")?;
         assert!(!is_err, "MCP expenses {tool} failed: {txt}");
         assert_no_host_paths(&format!("exp-mcp-{tool}"), &txt, &host_paths);

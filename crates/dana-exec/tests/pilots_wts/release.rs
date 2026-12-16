@@ -233,7 +233,7 @@ allow release \"{digest}\" \"pseudonymize\" [pii]\n"
     assert!(!root.join("private/notes.csv").exists());
 
     let mcp_cfg = McpConfig::new(ws.clone(), full_policy, Some(lock))?;
-    for tool in ["check", "explain", "column_lineage", "quarantine_stub"] {
+    for tool in ["check", "explain", "column_lineage"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "release.dana")?;
         assert!(!is_err, "MCP {tool} failed: {txt}");
         assert_no_sentinels(&format!("release-mcp-{tool}"), &txt, &sentinels);

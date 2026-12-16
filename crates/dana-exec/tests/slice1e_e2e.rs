@@ -178,8 +178,7 @@ fn dana_test_synthetic_diffs_bounded_on_protected_and_public_schemas() -> Result
 }
 
 #[test]
-fn mcp_seven_tools_end_to_end_discovery_quarantine_compiles_and_zero_live_reads()
--> Result<(), String> {
+fn mcp_six_tools_end_to_end_discovery_and_zero_live_reads() -> Result<(), String> {
     let dir = temp_dir("mcp_discovery")?;
     let ws = dir.join("ws");
     fs::create_dir_all(ws.join("lib")).map_err(|e| e.to_string())?;
@@ -371,50 +370,9 @@ test \"failing synthetic diff\" {
     assert!(lin_txt.contains("\"joined_fan_out\""), "{lin_txt}");
     assert!(lin_txt.contains("\"raw_age\""), "{lin_txt}");
 
-    let (stub_txt, stub_err) = extract_tool_text(&replies[4])?;
-    assert!(!stub_err, "{stub_txt}");
-    let stub_json = json::parse(stub_txt)?;
-    let Some(Json::Array(stub_sources)) = stub_json.obj_get("sources") else {
-        return Err("missing stub sources".into());
-    };
-    assert_eq!(stub_sources.len(), 1);
-    let Some(Json::String(handler)) = stub_sources[0].obj_get("quarantine_handler_dana") else {
-        return Err("missing handler".into());
-    };
-    let Some(Json::String(fixture)) = stub_sources[0].obj_get("fixture_dana") else {
-        return Err("missing fixture".into());
-    };
-    let Some(Json::String(bad_assert)) = stub_sources[0].obj_get("expected_bad_assert_dana") else {
-        return Err("missing bad_assert".into());
-    };
-    assert!(handler.contains("private: true"), "{handler}");
-    assert!(handler.contains("sanitize_formulas: true"), "{handler}");
-
-    let stub_compile_src = format!(
-        "import \"lib/schemas.dana\"\n\
-         source people = file(\"people.csv\") as Person\n\
-         {handler}\n\
-         test \"generated quarantine works\" {{\n\
-           {fixture}\n\
-           {bad_assert}\n\
-         }}\n"
-    );
-    let stub_file = ws.join("stub_check.dana");
-    fs::write(&stub_file, stub_compile_src).map_err(|e| e.to_string())?;
-    let mut tst_cmd = Command::new(dana_bin());
-    clean_env(&mut tst_cmd);
-    let tst_out = tst_cmd
-        .args(["test", "--policy"])
-        .arg(&pol_path)
-        .arg("--lock")
-        .arg(&lock_path)
-        .arg(&stub_file)
-        .output()
-        .map_err(|e| e.to_string())?;
     assert!(
-        tst_out.status.success(),
-        "generated quarantine_stub failed dana test: {}",
-        String::from_utf8_lossy(&tst_out.stderr)
+        replies[4].obj_get("error").is_some(),
+        "quarantine_stub must be rejected"
     );
 
     let (test_txt, test_is_err) = extract_tool_text(&replies[5])?;

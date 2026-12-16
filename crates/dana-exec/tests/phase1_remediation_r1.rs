@@ -599,7 +599,7 @@ allow export db Store \"dst_secret\" [pii]
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"explain","arguments":{"file":"r_wrong_key.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"test","arguments":{"file":"f_match.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"column_lineage","arguments":{"file":"w_missing_col.dana","sink":"up"}}}"#,
-            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"quarantine_stub","arguments":{"file":"f_wrong.dana","source":"f"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"check","arguments":{"file":"f_wrong.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check","arguments":{"file":"w_wrong_key.dana"}}}"#,
         ] {
             writeln!(stdin, "{req}").map_err(|e| e.to_string())?;

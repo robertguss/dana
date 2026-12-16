@@ -2,7 +2,6 @@
 
 pub mod catalog;
 pub mod lineage;
-pub mod quarantine;
 
 use crate::frontend::json::Json;
 use crate::ir::{Base, Gen, Label, Risk, ScalarTy, Trust};

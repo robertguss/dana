@@ -47,7 +47,6 @@ pub(super) enum CompileTool {
     Explain,
     Test,
     ColumnLineage,
-    QuarantineStub,
 }
 
 impl CompileTool {
@@ -57,7 +56,6 @@ impl CompileTool {
             Self::Explain => "explain",
             Self::Test => "test",
             Self::ColumnLineage => "column_lineage",
-            Self::QuarantineStub => "quarantine_stub",
         }
     }
 }
@@ -376,7 +374,6 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
         [arg] if arg == "explain" => CompileTool::Explain,
         [arg] if arg == "test" => CompileTool::Test,
         [arg] if arg == "column_lineage" => CompileTool::ColumnLineage,
-        [arg] if arg == "quarantine_stub" => CompileTool::QuarantineStub,
         _ => return Err("invalid compiler worker command".into()),
     };
     let mut stdin = io::stdin().lock();

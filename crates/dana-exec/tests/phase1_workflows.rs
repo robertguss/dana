@@ -4,7 +4,6 @@ mod common;
 #[path = "phase1_workflows/interop_pg.rs"]
 mod interop_pg;
 
-use dana_core::frontend::json::{self, Json};
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
@@ -14,9 +13,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static SEQ_P1: AtomicUsize = AtomicUsize::new(1);
@@ -52,23 +50,6 @@ fn clean_env(cmd: &mut Command) {
             cmd.env_remove(&k);
         }
     }
-}
-
-fn extract_tool_text(resp: &Json) -> Result<(&str, bool), String> {
-    let result = resp
-        .obj_get("result")
-        .ok_or_else(|| format!("missing result in {resp:?}"))?;
-    let is_err = matches!(result.obj_get("isError"), Some(Json::Bool(true)));
-    let Some(Json::Array(content)) = result.obj_get("content") else {
-        return Err("missing content array".into());
-    };
-    let Some(first) = content.first() else {
-        return Err("empty content array".into());
-    };
-    let Some(Json::String(txt)) = first.obj_get("text") else {
-        return Err("missing text string".into());
-    };
-    Ok((txt.as_str(), is_err))
 }
 
 fn extract_digest_hex(msg: &str) -> Result<String, Box<dyn Error>> {
@@ -495,203 +476,5 @@ sink bad_rows = file("enroll_bad.csv", private: true, sanitize_formulas: true, a
             & 0o777;
         assert_ne!(pub_mode, 0o600);
     }
-    Ok(())
-}
-
-fn assert_mcp_rejects_flag(
-    ws: &Path,
-    pol: &Path,
-    lock: &Path,
-    extra: &[&str],
-) -> Result<(), Box<dyn Error>> {
-    let mut cmd = Command::new(dana_bin());
-    clean_env(&mut cmd);
-    let out = cmd
-        .args([
-            "mcp",
-            "--workspace",
-            &ws.to_string_lossy(),
-            "--policy",
-            &pol.to_string_lossy(),
-            "--lock",
-            &lock.to_string_lossy(),
-        ])
-        .args(extra)
-        .output()?;
-    assert!(
-        !out.status.success(),
-        "dana mcp unexpectedly accepted {extra:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn mcp_seven_tools_zero_live_data_discovery_proof() -> Result<(), Box<dyn Error>> {
-    let dir = TempDir::new("mcp_7tools")?;
-    let ws = dir.0.join("ws");
-    fs::create_dir_all(&ws)?;
-
-    let lock_path = dir.0.join("schema.lock");
-    fs::write(
-        &lock_path,
-        "database Inst postgres\n\
-         table \"restricted_hr\" {\n  row [secret_hr]\n  order [secret_hr]\n  id: bigint [secret_hr]\n  key(.id)\n}\n\
-         file \"never_exists_patients.csv\" {\n  row [pii]\n  order [pii]\n  id: bigint [pii, person_id]\n  email: text [pii, untrusted]\n  raw_age: text [pii, untrusted]\n  key(.id)\n}\n",
-    )?;
-    let pol_path = dir.0.join("dana.policy");
-    fs::write(
-        &pol_path,
-        "min_group_size 6\n\
-         allow read file \"never_exists_patients.csv\" [pii]\n\
-         allow write file \"never_written_out.csv\" [pii]\n\
-         allow export file \"never_written_out.csv\" [pii]\n",
-    )?;
-    fs::write(
-        ws.join("clinical.dana"),
-        r#"schema Patient {
-  id: Int [pii]
-  email: Text [pii, untrusted] where .email.contains("@")
-  raw_age: Text [pii, untrusted]
-  key(.id)
-}
-source pts = file("never_exists_patients.csv") as Patient
-pipeline clean = pts.ok
-  |> derive(age: try_parse_int(.raw_age))
-  |> select(.id, .age)
-sink out = file("never_written_out.csv", private: true, sanitize_formulas: true, allows: [pii]) from clean
-test "synthetic diff proof" {
-  fake_file(pts, table {
-    | id | email | raw_age |
-    | --- | --- | --- |
-    | 1 | "a@inst.org" | "34" |
-  })
-  assert table(clean) == table {
-    | id | age |
-    | --- | --- |
-    | 1 | 99 |
-  }
-}
-"#,
-    )?;
-
-    assert_mcp_rejects_flag(&ws, &pol_path, &lock_path, &["--root", "/tmp"])?;
-    assert_mcp_rejects_flag(
-        &ws,
-        &pol_path,
-        &lock_path,
-        &["--db", "Inst=postgres://localhost/x"],
-    )?;
-    assert_mcp_rejects_flag(
-        &ws,
-        &pol_path,
-        &lock_path,
-        &["--secret-file", "k=/etc/hostname"],
-    )?;
-
-    let mut child = Command::new(dana_bin());
-    clean_env(&mut child);
-    let mut proc = child
-        .args([
-            "mcp",
-            "--workspace",
-            &ws.to_string_lossy(),
-            "--policy",
-            &pol_path.to_string_lossy(),
-            "--lock",
-            &lock_path.to_string_lossy(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    {
-        let stdin = proc.stdin.as_mut().ok_or("missing stdin")?;
-        for req in [
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lock_catalog","arguments":{}}}"#,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"column_lineage","arguments":{"file":"clinical.dana","sink":"out"}}}"#,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"explain","arguments":{"file":"clinical.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"quarantine_stub","arguments":{"file":"clinical.dana","source":"pts"}}}"#,
-            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"test","arguments":{"file":"clinical.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"check","arguments":{"file":"clinical.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"guide","arguments":{}}}"#,
-        ] {
-            writeln!(stdin, "{req}")?;
-        }
-    }
-    let out = proc.wait_with_output()?;
-    assert!(
-        out.status.success(),
-        "mcp stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let replies: Vec<Json> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(json::parse)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(replies.len(), 8);
-
-    let Some(Json::Array(tools)) = replies[0]
-        .obj_get("result")
-        .and_then(|r| r.obj_get("tools"))
-    else {
-        return Err("missing tools list".into());
-    };
-    let mut tool_names: Vec<&str> = tools
-        .iter()
-        .filter_map(|t| match t.obj_get("name") {
-            Some(Json::String(s)) => Some(s.as_str()),
-            _ => None,
-        })
-        .collect();
-    tool_names.sort_unstable();
-    assert_eq!(
-        tool_names,
-        vec![
-            "check",
-            "column_lineage",
-            "explain",
-            "guide",
-            "lock_catalog",
-            "quarantine_stub",
-            "test",
-        ]
-    );
-
-    let (cat, err) = extract_tool_text(&replies[1])?;
-    assert!(!err, "{cat}");
-    assert!(cat.contains("never_exists_patients.csv"), "{cat}");
-    assert!(!cat.contains("restricted_hr"), "{cat}");
-
-    let (lin, err) = extract_tool_text(&replies[2])?;
-    assert!(!err, "{lin}");
-    assert!(lin.contains("try_parse_int"), "{lin}");
-
-    let (exp, err) = extract_tool_text(&replies[3])?;
-    assert!(!err, "{exp}");
-    let exp_json = json::parse(exp)?;
-    assert!(exp_json.obj_get("digest").is_some());
-    assert!(exp_json.obj_get("sinks").is_some());
-
-    let (stub, err) = extract_tool_text(&replies[4])?;
-    assert!(!err, "{stub}");
-    assert!(stub.contains("quarantine_handler_dana"), "{stub}");
-
-    let (tst, is_err) = extract_tool_text(&replies[5])?;
-    assert!(is_err, "synthetic mismatch must fail test tool");
-    assert!(tst.contains("expected: | 1 | 99 |"), "{tst}");
-    assert!(tst.contains("actual:   | 1 | 34 |"), "{tst}");
-
-    let (chk, err) = extract_tool_text(&replies[6])?;
-    assert!(!err, "{chk}");
-    assert!(chk.contains("digest"), "{chk}");
-
-    let (guide, err) = extract_tool_text(&replies[7])?;
-    assert!(!err, "{guide}");
-    assert!(guide.contains("Dana"), "{guide}");
-
-    assert!(!ws.join("never_exists_patients.csv").exists());
-    assert!(!ws.join("never_written_out.csv").exists());
     Ok(())
 }

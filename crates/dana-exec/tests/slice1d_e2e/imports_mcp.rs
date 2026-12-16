@@ -418,10 +418,7 @@ test "mcp params" {
             Json::String(s) => Some(s.as_str()),
             _ => None,
         });
-        if matches!(
-            name,
-            Some("check" | "explain" | "test" | "column_lineage" | "quarantine_stub")
-        ) {
+        if matches!(name, Some("check" | "explain" | "test" | "column_lineage")) {
             let props = t
                 .obj_get("inputSchema")
                 .and_then(|s| s.obj_get("properties"))

@@ -69,7 +69,7 @@ pub(crate) fn write_mode_0600(path: &Path, content: &[u8]) -> Result<(), String>
 }
 
 #[test]
-fn stdio_handshake_exact_seven_tools_and_escalation_denials() -> Result<(), String> {
+fn stdio_handshake_exact_six_tools_and_escalation_denials() -> Result<(), String> {
     let dir = temp_dir("handshake")?;
     let ws = dir.join("workspace");
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
@@ -118,8 +118,8 @@ test "basic" {
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"test","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"lock_catalog","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"column_lineage","arguments":{"file":"expenses.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"quarantine_stub","arguments":{"file":"expenses.dana"}}}"#,
-            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"guide","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"guide","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"quarantine_stub","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"dry_run","arguments":{"file":"expenses.dana"}}}"#,
             r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"fake","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"run","arguments":{"file":"expenses.dana"}}}"#,
@@ -148,6 +148,7 @@ test "basic" {
         .collect();
     assert_eq!(tool_names, ALLOWED_TOOLS.to_vec());
     assert!(!tool_names.contains(&"dry_run"));
+    assert!(!tool_names.contains(&"quarantine_stub"));
     for t in tools {
         let addl = t
             .obj_get("inputSchema")
@@ -179,17 +180,12 @@ test "basic" {
     let lin_json = json::parse(lin_txt)?;
     assert!(lin_json.obj_get("targets").is_some());
 
-    let (stub_txt, stub_err) = extract_tool_text(&resps[8])?;
-    assert!(!stub_err);
-    let stub_json = json::parse(stub_txt)?;
-    assert!(stub_json.obj_get("sources").is_some());
-
-    let (guide_txt, guide_err) = extract_tool_text(&resps[9])?;
+    let (guide_txt, guide_err) = extract_tool_text(&resps[8])?;
     assert!(!guide_err);
     assert!(guide_txt.contains("# Dana v2 language reference"));
     assert!(guide_txt.contains("# Information flow and multiplicity"));
 
-    for (idx, resp) in resps.iter().enumerate().skip(10) {
+    for (idx, resp) in resps.iter().enumerate().skip(9) {
         assert!(
             resp.obj_get("error").is_some(),
             "request index {idx} must be rejected: {resp:?}"
@@ -437,12 +433,7 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_flag_rejections() -> Result<(), Strin
             r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"dry_run","arguments":{{"file":"expenses.dana"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
-        for (id, name) in [
-            (5, "check"),
-            (6, "explain"),
-            (7, "column_lineage"),
-            (8, "quarantine_stub"),
-        ] {
+        for (id, name) in [(5, "check"), (6, "explain"), (7, "column_lineage")] {
             writeln!(
                 stdin,
                 r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{{"file":"expenses.dana"}}}}}}"#
@@ -451,7 +442,7 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_flag_rejections() -> Result<(), Strin
         }
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"lock_catalog","arguments":{{"kind":"file"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"lock_catalog","arguments":{{"kind":"file"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
     }
@@ -468,7 +459,7 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_flag_rejections() -> Result<(), Strin
         .filter(|l| !l.trim().is_empty())
         .map(json::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 8);
     assert!(lines[0].obj_get("result").is_some());
     let (test_txt, is_err) = extract_tool_text(&lines[1])?;
     assert!(!is_err);
@@ -484,9 +475,7 @@ fn subprocess_dana_mcp_stdio_roundtrip_and_flag_rejections() -> Result<(), Strin
     assert!(explain_txt.contains("\"export_gate\":\"not_required\""));
     let (lin_txt, lin_err) = extract_tool_text(&lines[6])?;
     assert!(!lin_err && json::parse(lin_txt)?.obj_get("targets").is_some());
-    let (stub_txt, stub_err) = extract_tool_text(&lines[7])?;
-    assert!(!stub_err && json::parse(stub_txt)?.obj_get("sources").is_some());
-    let (cat_txt, cat_err) = extract_tool_text(&lines[8])?;
+    let (cat_txt, cat_err) = extract_tool_text(&lines[7])?;
     assert!(!cat_err && cat_txt.contains("\"expenses.csv\""));
 
     let _ = fs::remove_dir_all(&dir);
@@ -556,7 +545,6 @@ sink o = stdout from out
             (3, "explain"),
             (4, "test"),
             (5, "column_lineage"),
-            (6, "quarantine_stub"),
         ] {
             writeln!(
                 stdin,
@@ -566,7 +554,7 @@ sink o = stdout from out
         }
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"check","arguments":{{"file":"ok.dana"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"check","arguments":{{"file":"ok.dana"}}}}}}"#
         )
         .map_err(|e| e.to_string())?;
     }
@@ -583,16 +571,16 @@ sink o = stdout from out
         .filter(|l| !l.trim().is_empty())
         .map(json::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 6);
     assert!(lines[0].obj_get("result").is_some());
-    for resp in &lines[1..=5] {
+    for resp in &lines[1..=4] {
         let (_, is_err) = extract_tool_text(resp)?;
         assert!(
             is_err,
             "bomb request must return error tool result: {resp:?}"
         );
     }
-    let (ok_txt, ok_err) = extract_tool_text(&lines[6])?;
+    let (ok_txt, ok_err) = extract_tool_text(&lines[5])?;
     assert!(!ok_err && ok_txt.starts_with("ok (digest: "));
 
     let _ = fs::remove_dir_all(&dir);

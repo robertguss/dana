@@ -153,13 +153,7 @@ fn pilot_registrar_sync_staged_jsonl_postgres_quarantine_and_zero_leaks() -> Res
     );
 
     let mcp_cfg = McpConfig::new(ws.clone(), policy, Some(lock))?;
-    for tool in [
-        "check",
-        "explain",
-        "test",
-        "column_lineage",
-        "quarantine_stub",
-    ] {
+    for tool in ["check", "explain", "test", "column_lineage"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "registrar_sync.dana")?;
         assert!(!is_err, "MCP {tool} failed: {txt}");
         assert_no_sentinels(&format!("mcp-{tool}"), &txt, &sentinels);
