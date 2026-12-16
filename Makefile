@@ -111,11 +111,6 @@ check-phase5: lean-bin check-env
 	cargo test --locked -p dana-exec --test pilots_wts
 	python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test
 	python3 -B eval/review_study.py self-test
-	python3 -B eval/test_agent_eval.py
-	python3 -B eval/test_agent_limits.py
-	python3 -B eval/test_agent_heldout.py
-	python3 -B eval/test_agent_destinations.py
-	python3 -B eval/test_agent_contracts.py
 
 check-all-strict:
 	DANA_REQUIRE_BISON=1 DANA_REQUIRE_POSTGRES=1 DANA_REQUIRE_PARQUET_INTEROP=1 $(MAKE) grammar formal oracle frontend check-phase3 check-phase4 check-phase5

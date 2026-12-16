@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -13,15 +14,18 @@ from typing import List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from output_contract import plan_failure
+from contract_tasks import CASES as CONTRACT_CASES
+from heldout_tasks import CASES as HELDOUT_CASES
+from output_contract import Output, plan_failure
 from phase5_fixtures import FIXTURES
 from phase5_mutations import replace_once, wrong_answers
-from phase5_outputs import check_outputs
+from phase5_outputs import check_outputs, classify_execution_failure, stdout_difference
 from phase5_task_model import EvalTask, GradeResult
 from phase5_tasks_a import TASKS_A
 from phase5_tasks_b import TASKS_B
 
 TASKS: Tuple[EvalTask, ...] = TASKS_A + TASKS_B
+EXTRA_CASES: Tuple[Tuple[EvalTask, str], ...] = HELDOUT_CASES + CONTRACT_CASES
 PASS_THRESHOLD = 10
 GRADE_TIMEOUT_S = 60
 
@@ -285,14 +289,111 @@ def verify_extract_and_sink_helpers() -> None:
     assert count_stdout_sinks(real_explain) == 2
 
 
+def verify_grader_unit_tests(dana_bin: Path) -> Tuple[str, str]:
+    verify_extract_and_sink_helpers()
+    expected = b'code,qty\n"one,\ntwo",3\nA,4\nA,4\n'
+    for label, candidate in (
+        ("header", expected.replace(b"code", b"sku")),
+        ("last_header_only", expected.replace(b"qty", b"count")),
+        ("row_count", expected[:-4]),
+        ("order", b'code,qty\nA,4\n"one,\ntwo",3\nA,4\n'),
+        ("cells", expected.replace(b"A,4", b"B,4", 1)),
+        ("serialization", expected.replace(b"A,4", b'"A",4')),
+        ("malformed", b'code,qty\n"unfinished'),
+        ("malformed", b"\xff"),
+    ):
+        assert stdout_difference([b"other", candidate], [expected, b"other"]) == label
+    assert stdout_difference([], [expected]) == "sections"
+    assert stdout_difference([b"x", b"x"], [expected, expected]) == "sections"
+
+    for rc, err, prefix in (
+        (0, b"warning: stray\n", "unexpected_stderr:"),
+        (1, b"execution failed [stage=exec code=duplicate]: /tmp/secret/db\n", "duplicate_key:"),
+        (1, b"execution error: decode failed on /home/user/data.csv\n", "decode_error:"),
+        (1, b"execution error: constraint violation\n", "constraint_error:"),
+        (1, b"execution failed [stage=exec code=arithmetic]\n", "arithmetic_error:"),
+        (1, b"export denied: regulated job requires --allow-export\n", "export_denied:"),
+        (1, b"unknown host failure\n", "runtime_error:"),
+    ):
+        classified = classify_execution_failure(rc, err)
+        assert classified.startswith(prefix), classified
+        assert "/tmp/secret" not in classified and "/home/user" not in classified, classified
+
+    for bad_cols in ((), (("x", "Int?"), ("x", "Date")), (("x", "int"),), (("bad name", "Int"),), (("x", "Int??"),)):
+        try:
+            Output("public", bad_cols, "source order")
+            raise AssertionError(f"expected ValueError for {bad_cols}")
+        except ValueError:
+            pass
+    try:
+        Output("private", (("id", "Int"),), "source order", "../reports/out.jsonl")
+        raise AssertionError("expected ValueError for traversal private_file")
+    except ValueError:
+        pass
+
+    cols = (("item", "Text"),)
+    public = Output("items", cols, "source order")
+    private = Output("report", cols, "source order", "reports/items.jsonl")
+    sinks = [dict(kind="file", private=True, target=private.private_file, plan=7), dict(kind="stdout", plan=7)]
+    plan = dict(plan=[dict(step=7, fields=[dict(name="item", type="Text")])], sinks=sinks)
+    assert plan_failure((public, private), plan) is None
+    assert plan_failure((public, public), plan) == "contract_destination"
+    assert plan_failure((private,), plan) == "contract_destination"
+    sinks[0]["private"] = False
+    assert plan_failure((public, private), plan) == "contract_destination"
+    sinks[0].update(private=True, target="reports/other.jsonl")
+    assert plan_failure((public, private), plan) == "contract_destination"
+
+    guide_text, digest = capture_guide(dana_bin)
+    example = guide_text.split("## Offline tests", 1)[1].split("```dana\n", 1)[1].split("```", 1)[0]
+    with tempfile.TemporaryDirectory(prefix="dana_guide_snippet_") as tmpdir:
+        root = Path(tmpdir)
+        job_p = root / "job.dana"
+        pol_p = root / "dana.policy"
+        lock_p = root / "schema.lock"
+        job_p.write_text(example, encoding="utf-8")
+        pol_p.write_text('allow read file "items.csv" []\n', encoding="utf-8")
+        lock_p.write_text(
+            'file "items.csv" {\n  row []\n  order []\n  price: numeric []\n  note: text? []\n}\n',
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [str(dana_bin), "test", str(job_p), "--policy", str(pol_p), "--lock", str(lock_p)],
+            capture_output=True,
+            text=True,
+            timeout=GRADE_TIMEOUT_S,
+        )
+        assert res.returncode == 0, f"guide offline example failed: {res.stderr}"
+
+    contract_task = CONTRACT_CASES[0][0]
+    output, = contract_task.outputs
+    for changed, code in (
+        (replace(output, private_file="reports/wrong.parquet"), "contract_destination"),
+        (replace(output, columns=output.columns[::-1]), "contract_columns"),
+        (replace(output, columns=output.columns[:-1] + (("next_visit", "Date"),)), "contract_types"),
+        (replace(output, columns=output.columns[:-1] + (("next_visit", "Text?"),)), "contract_types"),
+    ):
+        grade = grade_source(dana_bin, replace(contract_task, outputs=(changed,)), contract_task.reference_solution)
+        assert grade.check_ok and grade.test_ok and grade.plan_failures == (code,) and grade.outputs_ok is None
+
+    for task, _ in HELDOUT_CASES:
+        if task.min_stdout_sinks:
+            stripped = task.reference_solution.replace("sink out = stdout from result\n", "")
+            grade = grade_source(dana_bin, task, stripped)
+            assert grade.check_ok and grade.test_ok and grade.format_idempotent and not grade.passed
+            assert "missing_stdout" in grade.plan_failures and "missing_sink" in grade.plan_failures
+            assert grade.outputs_ok is None
+
+    return guide_text, digest
+
+
 def run_self_test(dana_bin: Path) -> int:
     expected_ids = [f"T{i:02d}" for i in range(1, 13)]
     actual_ids = [t.task_id for t in TASKS]
     if actual_ids != expected_ids:
         print(f"self-test failed: task IDs {actual_ids} != {expected_ids}")
         return 1
-    verify_extract_and_sink_helpers()
-    _, digest = capture_guide(dana_bin)
+    _, digest = verify_grader_unit_tests(dana_bin)
     print(f"guide_sha256={digest}")
     passed = 0
     for task in TASKS:
@@ -354,7 +455,22 @@ def run_self_test(dana_bin: Path) -> int:
     if missed.passed or missed.note != "outputs: database mismatch":
         print(f"self-test failed: expected a missing roster insert ({missed.note})")
         return 1
-    print(f"self-test passed: {passed}/{len(TASKS)} reference tasks + 5 negative checks + {rejected}/14 wrong answers rejected + missing insert detected")
+    for task, wrong in EXTRA_CASES:
+        good = grade_source(dana_bin, task, task.reference_solution)
+        bad = grade_source(dana_bin, task, wrong)
+        if not good.passed or bad.note not in ("outputs: stdout mismatch", "outputs: report mismatch"):
+            print(f"self-test failed on {task.task_id}: good={good.note}, bad={bad.note}")
+            return 1
+    win_task = HELDOUT_CASES[4][0]
+    for before, after in (("visits.ok", "visits.ok |> sort(asc(.day))"), ("asc(.day)", "asc(.day), asc(.score)")):
+        win_bad = grade_source(dana_bin, win_task, win_task.reference_solution.replace(before, after))
+        if win_bad.note != "outputs: stdout mismatch":
+            print(f"self-test failed on T17 window control: {win_bad.note}")
+            return 1
+    print(
+        f"self-test passed: {passed}/{len(TASKS)} core + {len(EXTRA_CASES)} heldout/contract tasks + "
+        f"5 negative checks + {rejected}/14 wrong answers + missing insert + grader unit checks"
+    )
     return 0
 
 
@@ -426,6 +542,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dana-bin", type=Path, default=Path("target/debug/dana"))
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--unit-test", action="store_true")
     parser.add_argument("--run-live", action="store_true")
     parser.add_argument("--agy-bin", default=shutil.which("agy") or "agy")
     parser.add_argument("--model", default="gemini-4-neon-high")
@@ -433,6 +550,10 @@ def main() -> int:
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
+    if args.unit_test:
+        _, digest = verify_grader_unit_tests(args.dana_bin)
+        print(f"unit-test passed (guide_sha256={digest})")
+        return 0
     if args.self_test:
         return run_self_test(args.dana_bin)
     if args.run_live:
