@@ -2,6 +2,8 @@
 
 #[path = "common/parquet.rs"]
 mod parquet_test;
+#[path = "common/temp.rs"]
+mod temp;
 
 use dana_core::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
 use dana_core::ir::{
@@ -321,10 +323,7 @@ fn fuzz_parquet_thrift_and_rle_decoders() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn fuzz_sqlite_decoder_and_corrupt_files() -> Result<(), Box<dyn Error>> {
-    let dir = std::env::temp_dir().join(format!("dana-fuzz-sqlite-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-    let canon = std::fs::canonicalize(&dir)?;
+    let canon = temp::TempDir::new("fuzz-sqlite")?;
     let db_path = canon.join("fuzz.sqlite");
 
     let lock = EntryLock {
@@ -478,6 +477,5 @@ fn fuzz_sqlite_decoder_and_corrupt_files() -> Result<(), Box<dyn Error>> {
             &mut |_| Ok(()),
         );
     }
-    let _ = std::fs::remove_dir_all(&canon);
     Ok(())
 }

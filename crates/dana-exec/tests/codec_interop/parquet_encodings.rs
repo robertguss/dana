@@ -469,7 +469,7 @@ fn write_data_page_v1_snappy(
     buf.extend_from_slice(&comp);
 }
 
-fn build_synthetic_snappy_delta_nested_parquet() -> Vec<u8> {
+pub(crate) fn build_synthetic_snappy_delta_nested_parquet() -> Vec<u8> {
     let mut file = b"PAR1".to_vec();
 
     let id_vals = encode_delta_binary_packed_generic(&[10, 20, 30], 128, 4, false, true);

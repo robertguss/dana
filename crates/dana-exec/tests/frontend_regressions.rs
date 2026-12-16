@@ -2,6 +2,8 @@
 
 #[path = "common/repo.rs"]
 mod repo;
+#[path = "common/temp.rs"]
+mod temp;
 use dana_core::frontend::{
     check_source, format_source, json, lexer, literal, parse_source, parser,
 };
@@ -387,8 +389,7 @@ sink out = stdout from agg
     )?;
 
     let dana_bin = Path::new(env!("CARGO_BIN_EXE_dana"));
-    let tmp = std::env::temp_dir().join(format!("dana-cli-reg-{}", std::process::id()));
-    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let tmp = temp::TempDir::new("cli-reg").map_err(|e| e.to_string())?;
     let host_pol = tmp.join("host.policy");
     let agent_pol = tmp.join("agent.policy");
     let lock_a = tmp.join("a.lock");
@@ -437,7 +438,6 @@ sink out = stdout from agg
         .map_err(|e| e.to_string())?;
     assert!(!out_lock.status.success());
     assert!(String::from_utf8_lossy(&out_lock.stderr).contains("conflicting --lock"));
-    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -588,14 +588,14 @@ test \"composite key sort matches wire\" {
     assert_eq!(decoded_req, comp_req);
 
     let lean_bin = repo_root().join("formal/.lake/build/bin/danacore");
-    let tmp_ir = std::env::temp_dir().join(format!("dana-comp-{}.ir", std::process::id()));
+    let tmp_dir = temp::TempDir::new("comp-ir").map_err(|e| e.to_string())?;
+    let tmp_ir = tmp_dir.join("case.ir");
     fs::write(&tmp_ir, encode(&comp_req)).map_err(|e| e.to_string())?;
     let lean_out = Command::new(&lean_bin)
         .arg("eval")
         .arg(&tmp_ir)
         .output()
         .map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&tmp_ir);
     assert!(lean_out.status.success());
 
     let bad_null_lock = "\

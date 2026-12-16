@@ -239,6 +239,13 @@ test \"failing synthetic diff\" {
         replies[6].obj_get("error").is_some(),
         "dry_run must be rejected"
     );
+    for absent in ["people.csv", "events.csv", "out.csv"] {
+        assert!(!ws.join(absent).exists(), "unexpected file in ws: {absent}");
+        assert!(
+            !dir.join(absent).exists(),
+            "unexpected file in dir: {absent}"
+        );
+    }
     Ok(())
 }
 

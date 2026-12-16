@@ -278,10 +278,12 @@ fn is_public_upsert_diff_allowed(
     };
     has_allow_read_db(ctx, conn, table)
         && entry_lock.row.is_empty()
+        && entry_lock.row_trust == Trust::Trusted
         && entry_lock.order.is_empty()
         && entry_lock.columns.iter().all(|c| c.tags.is_empty())
         && sink.ty.1.fields.iter().all(|f| f.label.within(&empty))
         && sink.ty.1.membership.within(&empty)
+        && sink.ty.1.membership.trust == Trust::Trusted
         && sink.ty.1.order.within(&empty)
         && sink.ty.1.outcome.within(&empty)
 }

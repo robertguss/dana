@@ -433,3 +433,83 @@ sink out = stdout from s
     assert!(!col_out.contains("tok_"), "{col_out}");
     Ok(())
 }
+
+#[test]
+fn strict_preview_withholds_untrusted_destination_membership_diff() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("strict_untrusted_dst")?;
+    let db_path = dir.join("store.sqlite");
+    let conn = SqliteConn::open_nofollow(
+        db_path.to_str().ok_or("utf8")?,
+        SqliteOpenMode::ReadWriteCreate,
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE src (id BIGINT PRIMARY KEY NOT NULL, note TEXT NOT NULL);\
+         CREATE TABLE dst (id BIGINT PRIMARY KEY NOT NULL, note TEXT NOT NULL);\
+         INSERT INTO src VALUES (1, 'v1');",
+    )?;
+
+    let lock = parse_lock(
+        br#"database Store sqlite
+table "dst" {
+  row [untrusted]
+  order []
+  id: bigint []
+  note: text [trusted]
+  key(.id)
+}
+table "src" {
+  row []
+  order []
+  id: bigint []
+  note: text [trusted]
+  key(.id)
+}
+"#,
+    )?;
+    let policy = parse_policy(
+        br#"allow read db Store "src" []
+allow read db Store "dst" []
+allow write db Store "dst" []
+"#,
+    )?;
+    let job = dir.join("up.dana");
+    fs::write(
+        &job,
+        "schema Row {\n  id: Int\n  note: Text\n  key(.id)\n}\n\
+         source s = db(Store, \"src\") as Row\n\
+         sink out = db_upsert(Store, \"dst\", key: .id, allows: []) from s\n",
+    )?;
+    let cfg = RunConfig {
+        file: job,
+        policy,
+        lock: Some(lock),
+        root: None,
+        db_bindings: BTreeMap::from([("Store".into(), db_path.to_string_lossy().into_owned())]),
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+
+    let strict_empty = dry_run_with_config(&cfg)?;
+    let human_empty = dry_run_with_preview(&cfg, PreviewMode::AllowPreview)?;
+    assert!(
+        strict_empty.contains("diff: [WITHHELD]\n"),
+        "{strict_empty}"
+    );
+    assert!(!strict_empty.contains("inserts="), "{strict_empty}");
+    assert!(
+        human_empty.contains("diff: inserts=1 updates=0 unchanged=0"),
+        "{human_empty}"
+    );
+
+    conn.execute_batch("INSERT INTO dst VALUES (1, 'v1');")?;
+    let strict_present = dry_run_with_config(&cfg)?;
+    let human_present = dry_run_with_preview(&cfg, PreviewMode::AllowPreview)?;
+    assert_eq!(strict_empty, strict_present);
+    assert!(
+        human_present.contains("diff: inserts=0 updates=0 unchanged=1"),
+        "{human_present}"
+    );
+    Ok(())
+}

@@ -42,6 +42,7 @@ pub(super) fn render_sink_preview_bounded(
     };
     let diff_allowed = sink.ty.1.fields.iter().all(|f| f.label.within(clearance))
         && sink.ty.1.membership.within(clearance)
+        && sink.ty.1.membership.trust == Trust::Trusted
         && sink.ty.1.order.within(clearance)
         && sink.ty.1.outcome.within(clearance);
     if diff_allowed && let Some(d) = diff {

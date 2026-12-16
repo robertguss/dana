@@ -31,9 +31,6 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::result::Result;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static CASE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn ensure_lean_bin() -> Result<PathBuf, Box<dyn Error>> {
     let p = repo::repo_root().join("formal/.lake/build/bin/danacore");
@@ -119,9 +116,7 @@ pub(crate) fn assert_three_way_outcome(
     lean_bin: &Path,
     req: &Request,
 ) -> Result<Option<(FailureStage, Code)>, Box<dyn Error>> {
-    let id = CASE_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("dana-vm-diff-{}-{id}", std::process::id()));
-    fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = temp::TempDir::new("vm-diff")?;
     let case_path = tmp_dir.join("case.sexpr");
     fs::write(&case_path, encode(req))?;
 
@@ -129,7 +124,7 @@ pub(crate) fn assert_three_way_outcome(
         .arg("eval")
         .arg(&case_path)
         .output()?;
-    let _ = fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir);
     let lean_stdout = String::from_utf8(lean_out.stdout)?;
 
     let o_res = oracle::eval(req.clone());

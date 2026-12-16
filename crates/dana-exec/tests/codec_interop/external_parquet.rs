@@ -432,10 +432,14 @@ fn parquet_projection_rejects_unprojected_nan_value() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn run_parquet_ignore_job(dir: &Path, filename: &str) -> Result<String, Box<dyn Error>> {
+fn run_parquet_ignore_job(
+    dir: &Path,
+    filename: &str,
+    text_col: &str,
+) -> Result<String, Box<dyn Error>> {
     let lock = parse_lock(
         format!(
-            "file \"{filename}\" {{\n  row []\n  order []\n  id: bigint []\n  dept: text [trusted]\n  key(.id)\n}}\n"
+            "file \"{filename}\" {{\n  row []\n  order []\n  id: bigint []\n  {text_col}: text [trusted]\n  key(.id)\n}}\n"
         )
         .as_bytes(),
     )?;
@@ -444,7 +448,7 @@ fn run_parquet_ignore_job(dir: &Path, filename: &str) -> Result<String, Box<dyn 
     fs::write(
         &job,
         format!(
-            "schema Ev {{\n  id: Int\n  dept: Text\n  key(.id)\n}}\n\
+            "schema Ev {{\n  id: Int\n  {text_col}: Text\n  key(.id)\n}}\n\
              source ev = file(\"{filename}\", extra_columns: ignore) as Ev\n\
              pipeline p = ev.ok |> summarize(n: count(), total_id: sum(.id))\n\
              sink out = stdout from p\n"
@@ -466,6 +470,14 @@ fn run_parquet_ignore_job(dir: &Path, filename: &str) -> Result<String, Box<dyn 
 
 #[test]
 fn external_snappy_delta_extra_columns_ignore() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("ext_snappy_delta")?;
+    fs::write(
+        dir.join("synth_snappy_delta.parquet"),
+        crate::parquet_encodings::build_synthetic_snappy_delta_nested_parquet(),
+    )?;
+    let synth_out = run_parquet_ignore_job(&dir, "synth_snappy_delta.parquet", "label")?;
+    assert!(synth_out.contains("3,60"), "{synth_out}");
+
     let required = env::var("DANA_REQUIRE_PARQUET_INTEROP").as_deref() == Ok("1");
     let has_duckdb = Command::new("duckdb")
         .arg("--version")
@@ -478,7 +490,6 @@ fn external_snappy_delta_extra_columns_ignore() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let dir = TempDir::new("ext_snappy_delta")?;
     let duck_path = dir.join("duck_snappy_v2.parquet");
     let duck_sql = format!(
         "COPY (SELECT i::BIGINT AS id, ('dept_' || (i % 3)::VARCHAR) AS dept, {{'k': i, 'tag': 'x'}} AS extra_meta FROM range(1, 101) t(i)) TO '{}' (FORMAT PARQUET, COMPRESSION 'SNAPPY', PARQUET_VERSION V2);",
@@ -486,7 +497,7 @@ fn external_snappy_delta_extra_columns_ignore() -> Result<(), Box<dyn Error>> {
     );
     let dp = Command::new("duckdb").args(["-c", &duck_sql]).output()?;
     assert!(dp.status.success(), "duckdb export failed: {dp:?}");
-    let duck_out = run_parquet_ignore_job(&dir, "duck_snappy_v2.parquet")?;
+    let duck_out = run_parquet_ignore_job(&dir, "duck_snappy_v2.parquet", "dept")?;
     assert!(duck_out.contains("100,5050"), "{duck_out}");
 
     let pa_path = dir.join("pyarrow_snappy_delta.parquet");
@@ -505,7 +516,7 @@ fn external_snappy_delta_extra_columns_ignore() -> Result<(), Box<dyn Error>> {
         "pyarrow export failed: {}",
         String::from_utf8_lossy(&pp.stderr)
     );
-    let pa_out = run_parquet_ignore_job(&dir, "pyarrow_snappy_delta.parquet")?;
+    let pa_out = run_parquet_ignore_job(&dir, "pyarrow_snappy_delta.parquet", "dept")?;
     assert!(pa_out.contains("50,1275"), "{pa_out}");
     Ok(())
 }

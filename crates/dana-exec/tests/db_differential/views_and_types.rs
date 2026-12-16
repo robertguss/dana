@@ -60,7 +60,7 @@ fn sqlite_partial_lock_views_and_upsert_guards() -> Result<(), Box<dyn Error>> {
             (1, 99.5, 'alpha', 1, 'priv1'),\
             (2, 42.0, 'beta', 0, 'priv2'),\
             (3, 12.25, 'gamma', 1, NULL);\
-         CREATE VIEW active_items AS SELECT id, name FROM wide_src WHERE active = 1;\
+         CREATE VIEW active_items AS SELECT id, name FROM wide_src WHERE active = 1 AND sqrt(id) > 0;\
          CREATE TABLE dst_ok (\
             id BIGINT PRIMARY KEY NOT NULL,\
             name TEXT NOT NULL,\
@@ -548,7 +548,9 @@ sink dst = db_upsert(Pg, "upsert_ts", key: .id, allows: []) from to_write
 const PG_LIVE_1F_VIEW_JOB: &str = r#"schema ViewSub { id: Text? created_at: Timestamp? n: Int? }
 source vw = db(Pg, "active_events") as ViewSub
 pipeline p_vw = vw |> sort(asc(.id))
+pipeline p_vw_agg = vw |> summarize(cnt: count(), total: sum(.n))
 sink out3 = stdout from p_vw
+sink out3_agg = stdout from p_vw_agg
 "#;
 
 const PG_LIVE_1F_MATVIEW_JOB: &str = r#"schema ViewSub { id: Text? created_at: Timestamp? n: Int? }
@@ -684,9 +686,9 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
     assert!(pushed.contains("01234567-89ab-cdef-0123-456789abcdef"));
     assert!(pushed.contains("2026-03-04T05:06:07.123456Z"));
 
-    for (name, src) in [
-        ("pg_vw.dana", PG_LIVE_1F_VIEW_JOB),
-        ("pg_mv.dana", PG_LIVE_1F_MATVIEW_JOB),
+    for (name, src, expect_sub) in [
+        ("pg_vw.dana", PG_LIVE_1F_VIEW_JOB, Some("2,30")),
+        ("pg_mv.dana", PG_LIVE_1F_MATVIEW_JOB, None),
     ] {
         let p = dir.join(name);
         fs::write(&p, src)?;
@@ -694,10 +696,12 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
             file: p,
             ..cfg.clone()
         };
-        assert_eq!(
-            run_with_config_opts(&vcfg, true)?,
-            run_with_config_opts(&vcfg, false)?
-        );
+        let pushed_v = run_with_config_opts(&vcfg, true)?;
+        let vm_v = run_with_config_opts(&vcfg, false)?;
+        assert_eq!(pushed_v, vm_v);
+        if let Some(sub) = expect_sub {
+            assert!(pushed_v.contains(sub), "{name}: {pushed_v}");
+        }
     }
 
     let view_upsert_lock = parse_lock(

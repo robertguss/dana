@@ -2,6 +2,8 @@
 
 #[path = "common/repo.rs"]
 mod repo;
+#[path = "common/temp.rs"]
+mod temp;
 use dana_core::frontend::{check_source, format_source};
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_core::ir::{Environment, Input, Request, check::check, decode, encode, hex};
@@ -54,12 +56,7 @@ fn examples_check_test_format_and_match_lean_parity() -> Result<(), String> {
         ("examples/registrar_sync.dana", true),
     ];
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "dana-examples-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+    let temp_dir = temp::TempDir::new("examples").map_err(|e| e.to_string())?;
 
     for (path, expect_protected) in examples {
         let raw = fs::read(root.join(path)).map_err(|e| e.to_string())?;
@@ -198,8 +195,6 @@ fn examples_check_test_format_and_match_lean_parity() -> Result<(), String> {
     assert!(guide_txt.contains("Privacy"));
 
     verify_pseudonymize_and_shuffle_lean_parity(&lean_bin, &temp_dir)?;
-
-    let _ = fs::remove_dir_all(&temp_dir);
     Ok(())
 }
 
