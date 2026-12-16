@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/parquet.rs"]
+mod parquet_test;
 #[path = "run_e2e/regressions.rs"]
 mod regressions;
 
@@ -9,7 +11,7 @@ use dana_core::ir::{
 };
 use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use dana_exec::formats::compress::{CompressionKind, StreamDecoder};
-use dana_exec::formats::parquet::reader::read_parquet_batches;
+use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::fs;
 use std::io::Read;
@@ -208,7 +210,7 @@ fn expenses_e2e_csv_quarantine_sanitization_compress_and_observer_stdout()
         make_field("txt", Base::Text, false),
         make_field("n", Base::Int, false),
     ];
-    let batches = read_parquet_batches(&mut pf, &fields, None)?;
+    let batches = read_parquet_fields(&mut pf, &fields)?;
     let total_rows: usize = batches.iter().map(|b| b.len).sum();
     assert_eq!(total_rows, 6);
     Ok(())
@@ -347,7 +349,7 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
         make_field("credits", Base::Int, false),
         make_field("rank", Base::Int, false),
     ];
-    let batches = read_parquet_batches(&mut pf, &fields, None)?;
+    let batches = read_parquet_fields(&mut pf, &fields)?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].len, 1);
     assert_eq!(

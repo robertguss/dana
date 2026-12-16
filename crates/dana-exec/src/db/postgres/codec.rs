@@ -6,7 +6,6 @@ use crate::formats::{
     format_date_iso, format_decimal_canonical, format_float_canonical, format_timestamp_iso,
 };
 use dana_core::host::lock::NativeType;
-use dana_core::ir::bigint::BigInt;
 use dana_core::ir::{Base, Payload, ScalarTy};
 
 pub mod oid {
@@ -350,10 +349,6 @@ fn format_pg_uuid_binary(bytes: &[u8; 16]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
-}
-
-pub fn decode_binary_numeric_scaled_bigint(bytes: &[u8]) -> Option<BigInt> {
-    decode_binary_numeric(bytes).map(BigInt::from)
 }
 
 pub fn decode_binary_numeric(bytes: &[u8]) -> Option<i128> {

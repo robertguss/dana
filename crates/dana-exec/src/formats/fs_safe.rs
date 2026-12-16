@@ -2,7 +2,6 @@
 
 use dana_core::host::is_valid_rel_path;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -303,12 +302,6 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
-    pub fn file_mut(&mut self) -> Result<&mut File, String> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| "staged file already finalized".to_owned())
-    }
-
     pub fn into_inner_writer(mut self) -> Result<(File, PathBuf, PathBuf, bool), String> {
         let f = self
             .file
@@ -319,38 +312,6 @@ impl StagedFile {
         let priv_flag = self.private;
         self.committed = true;
         Ok((f, tmp, fin, priv_flag))
-    }
-
-    pub fn prepare_commit(&mut self) -> Result<(), String> {
-        if let Some(f) = self.file.as_mut() {
-            f.flush()
-                .map_err(|e| format!("flush '{}' failed: {e}", self.tmp_path.display()))?;
-            f.sync_all()
-                .map_err(|e| format!("fsync '{}' failed: {e}", self.tmp_path.display()))?;
-        }
-        self.file.take();
-        if self.private {
-            let meta = fs::symlink_metadata(&self.tmp_path)
-                .map_err(|e| format!("stat '{}' failed: {e}", self.tmp_path.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("staged file is not a regular file".into());
-            }
-            require_owner_only(&meta, &self.tmp_path, "private staged file")?;
-        }
-        Ok(())
-    }
-
-    pub fn commit(mut self) -> Result<(), String> {
-        self.prepare_commit()?;
-        fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
-            format!(
-                "failed to commit '{}' -> '{}': {e}",
-                self.tmp_path.display(),
-                self.final_path.display()
-            )
-        })?;
-        self.committed = true;
-        Ok(())
     }
 }
 

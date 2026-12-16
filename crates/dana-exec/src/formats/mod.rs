@@ -14,7 +14,7 @@ use dana_core::frontend::literal::{
     parse_date, parse_decimal_lit, parse_duration, parse_int_lit, parse_timestamp,
 };
 use dana_core::ir::{
-    Adapter, Base, Code, ExtraColumns, Parsed, Payload, ScalarTy, Source, Value, hex, unhex,
+    Adapter, Base, Code, ExtraColumns, Parsed, Payload, ScalarTy, Source, Value, unhex,
 };
 use dana_core::oracle::scalar::{SCALE, display, eval_expr};
 use std::collections::{BTreeSet, HashSet};
@@ -431,13 +431,6 @@ pub fn header_permutation(
     Ok((perm, has_extra))
 }
 
-pub fn exact_header_permutation(
-    expected_raw: &[&str],
-    actual_headers: &[&str],
-) -> Result<Vec<usize>, String> {
-    header_permutation(expected_raw, actual_headers, ExtraColumns::Reject).map(|(perm, _)| perm)
-}
-
 pub fn parse_decimal_strict(raw: &str) -> Parsed<i128> {
     if raw.is_empty() {
         return Err(Code::Decode);
@@ -555,20 +548,5 @@ pub fn format_float_canonical(bits: u64) -> String {
         "0".to_owned()
     } else {
         f.to_string()
-    }
-}
-
-pub fn format_scalar_payload_plain(p: &Payload) -> String {
-    match p {
-        Payload::None => String::new(),
-        Payload::Int(i) => i.to_string(),
-        Payload::Decimal(d) => format_decimal_canonical(*d),
-        Payload::Float(b) => format_float_canonical(*b),
-        Payload::Bool(b) => b.to_string(),
-        Payload::Text(s) => s.clone(),
-        Payload::Bytes(b) => hex(b),
-        Payload::Date(d) => format_date_iso(*d),
-        Payload::Timestamp(t) => format_timestamp_iso(*t),
-        Payload::Duration(d) => format_duration_iso(*d),
     }
 }

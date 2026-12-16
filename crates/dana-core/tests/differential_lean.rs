@@ -535,7 +535,6 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     )
     .map_err(|_| "mac")?;
     let k = append(&mut r.program, Op::Shuffle(j)).map_err(|_| "shuffle")?;
-    let digest = approval::approval_digest(&r.program).map_err(|_| "digest")?;
     r.context.approvals = vec![
         (j, "pseudonymize".into(), tags.clone()),
         (k, "shuffle".into(), tags),
@@ -543,7 +542,6 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     r.program.plans[j].0.fields[0].label.tags.clear();
     r.program.plans[k].0.fields[0].label.tags.clear();
     r.program.plans[k].0.order.tags.clear();
-    assert_eq!(approval::approval_digest(&r.program), Ok(digest));
     r.live.permutations.push((k, 1, vec![0]));
     r.live
         .macs

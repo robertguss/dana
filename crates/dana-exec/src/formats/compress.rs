@@ -2,7 +2,7 @@
 
 use crate::ffi::{GzipReader, GzipWriter, ZstdReader, ZstdWriter};
 use std::fmt;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompressionKind {
@@ -38,15 +38,6 @@ impl<R: Read> StreamDecoder<R> {
             CompressionKind::Zstd => DecodeInner::Zstd(ZstdReader::new(reader)?),
         };
         Ok(Self { kind, inner })
-    }
-
-    pub fn into_buf_reader(self) -> BufReader<Self> {
-        BufReader::with_capacity(64 * 1024, self)
-    }
-
-    #[must_use]
-    pub const fn kind(&self) -> CompressionKind {
-        self.kind
     }
 }
 

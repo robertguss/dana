@@ -429,7 +429,6 @@ pub use wire::*;
 pub use wire_dec::*;
 pub use wire_enc::*;
 pub mod aggregate;
-pub mod approval;
 pub mod bigint;
 pub mod check;
 pub mod expr;

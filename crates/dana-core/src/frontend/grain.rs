@@ -31,15 +31,6 @@ pub enum RiskCause {
     },
 }
 
-pub fn line_hint(src: Option<&str>, span: Span) -> String {
-    if let Some(s) = src {
-        let (line, col) = super::line_col(s, span.start);
-        format!("at {line}:{col}")
-    } else {
-        format!("at byte {}", span.start)
-    }
-}
-
 pub fn line_hint_in(sources: &SourceMap, span: Span) -> String {
     if let Some(f) = sources.get(span.file) {
         let (line, col) = super::line_col(&f.text, span.start);

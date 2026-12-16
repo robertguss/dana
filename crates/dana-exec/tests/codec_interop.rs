@@ -2,6 +2,8 @@
 
 #[path = "codec_interop/external_parquet.rs"]
 mod external_parquet;
+#[path = "common/parquet.rs"]
+pub(crate) mod parquet_test;
 
 use dana_core::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
 use dana_core::ir::{
@@ -14,11 +16,8 @@ use dana_exec::formats::compress::{CompressionKind, StreamDecoder, StreamEncoder
 use dana_exec::formats::csv::stream_csv_source;
 use dana_exec::formats::csv_write::{write_csv_batch, write_csv_header};
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::formats::parquet::reader::{
-    read_parquet_batches, read_parquet_metadata, stream_parquet_source,
-};
+use dana_exec::formats::parquet::reader::{read_parquet_metadata, stream_parquet_source};
 use dana_exec::formats::parquet::rle::{bit_width_for_max, decode_rle_hybrid, encode_rle_hybrid};
-use dana_exec::formats::parquet::stats::RowGroupPred;
 use dana_exec::formats::parquet::writer::ParquetWriter;
 use dana_exec::formats::{StreamSinks, parse_decimal_strict};
 use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
@@ -706,18 +705,11 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         pw.finish()?;
 
         let mut rf = fs::File::open(&p)?;
-        let info = read_parquet_metadata(&mut rf)?;
-        assert_eq!(info.meta.row_groups.len(), 2);
-        assert!(info.duration_cols.contains("c_dur"));
+        let meta = read_parquet_metadata(&mut rf)?;
+        assert_eq!(meta.row_groups.len(), 2);
 
-        let all_read = read_parquet_batches(&mut rf, &fields, None)?;
+        let all_read = parquet_test::read_parquet_fields(&mut rf, &fields)?;
         assert_eq!(batches_to_rows(&all_read), batches_to_rows(&batches));
-
-        let pred = RowGroupPred::Ge("c_int".into(), Payload::Int(50));
-        let pruned = read_parquet_batches(&mut rf, &fields, Some(&pred))?;
-        let pruned_rows = batches_to_rows(&pruned);
-        assert_eq!(pruned_rows.len(), 1);
-        assert_eq!(pruned_rows[0][0].1, Payload::Int(100));
 
         let src_cols: Vec<IrColumn> = fields
             .iter()

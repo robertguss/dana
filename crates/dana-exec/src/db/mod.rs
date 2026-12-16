@@ -64,12 +64,6 @@ impl SqlParam {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SqlQuery {
-    pub sql: String,
-    pub params: Vec<SqlParam>,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SslMode {
     Disable,

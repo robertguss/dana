@@ -77,13 +77,6 @@ pub fn dry_run_source_with_config(bytes: &[u8], cfg: &RunConfig) -> Result<Strin
     )
 }
 
-pub fn dry_run_bundle_with_config(
-    bundle: &SourceBundle,
-    cfg: &RunConfig,
-) -> Result<String, String> {
-    dry_run_bundle_with_preview(bundle, cfg, PreviewMode::Strict)
-}
-
 pub fn dry_run_bundle_with_preview(
     bundle: &SourceBundle,
     cfg: &RunConfig,

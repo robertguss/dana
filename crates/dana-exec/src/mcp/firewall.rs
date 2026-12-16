@@ -120,11 +120,6 @@ impl FirewallContext {
         }
     }
 
-    pub fn refresh_secret_files(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        refresh_tracked_secrets_inner(&mut guard);
-    }
-
     pub fn from_host_bindings(
         workspace_raw: &Path,
         workspace_canon: &Path,

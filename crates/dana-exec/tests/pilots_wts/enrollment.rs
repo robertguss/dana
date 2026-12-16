@@ -270,10 +270,10 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert_mode(&pq_path, 0o600)?;
 
     let mut meta_reader = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    let pq_info = read_parquet_metadata(&mut meta_reader)?;
-    assert_eq!(pq_info.meta.num_rows, 3);
-    assert!(!pq_info.meta.row_groups.is_empty());
-    for rg in &pq_info.meta.row_groups {
+    let pq_meta = read_parquet_metadata(&mut meta_reader)?;
+    assert_eq!(pq_meta.num_rows, 3);
+    assert!(!pq_meta.row_groups.is_empty());
+    for rg in &pq_meta.row_groups {
         for col in &rg.columns {
             assert_eq!(
                 col.meta_data.as_ref().map(|m| m.codec),

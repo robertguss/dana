@@ -170,7 +170,7 @@ pub fn check_bundle_with_export(
     let mut ast = merged.map_err(wrap)?;
     let resolved = resolve::resolve(&ast).map_err(wrap)?;
     let bound = params::resolve_params(&ast, cli_params).map_err(wrap)?;
-    params::substitute_params(&mut ast, &bound);
+    params::try_substitute_params(&mut ast, &bound).map_err(wrap)?;
     let pre = lower::lower_pre_clearance(&sources, &ast, &resolved, policy, lock).map_err(wrap)?;
     let mut checked = privacy::apply_releases(pre, policy).map_err(wrap)?;
     checked.context.export_enabled = allow_export;

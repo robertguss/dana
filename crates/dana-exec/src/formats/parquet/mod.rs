@@ -32,17 +32,6 @@ impl ParquetCompression {
         }
     }
 
-    pub fn from_codec(codec: CompressionCodec) -> Result<Self, String> {
-        match codec {
-            CompressionCodec::Uncompressed => Ok(Self::Uncompressed),
-            CompressionCodec::Gzip => Ok(Self::Gzip),
-            CompressionCodec::Zstd => Ok(Self::Zstd),
-            other => Err(format!(
-                "unsupported Parquet compression codec {other:?} (only UNCOMPRESSED, GZIP, ZSTD are supported)"
-            )),
-        }
-    }
-
     pub fn parse_cli(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "uncompressed" | "none" => Ok(Self::Uncompressed),

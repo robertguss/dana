@@ -2,6 +2,8 @@
 
 #[path = "vm_differential/cases.rs"]
 mod cases;
+#[path = "common/parquet.rs"]
+mod parquet_test;
 #[path = "common/repo.rs"]
 mod repo;
 #[path = "vm_differential/windows.rs"]
@@ -11,11 +13,12 @@ use dana_core::ir::*;
 use dana_core::oracle;
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::formats::parquet::reader::{read_parquet_batches, stream_parquet_source};
+use dana_exec::formats::parquet::reader::stream_parquet_source;
 use dana_exec::formats::parquet::writer::ParquetWriter;
 use dana_exec::vm;
 use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, batches_to_rows};
 use dana_exec::vm::optimize::optimize_parquet_read;
+use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::fs;
 use std::io::Cursor;
@@ -602,7 +605,7 @@ sink out_f = file(\"out.parquet\") from q
             &mut sinks,
         )?;
         let mut cur2 = Cursor::new(&buf);
-        full_b = read_parquet_batches(&mut cur2, &src_fields, None)?;
+        full_b = read_parquet_fields(&mut cur2, &src_fields)?;
     }
 
     let projected_all: Vec<_> = batches_to_rows(&full_b)

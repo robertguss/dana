@@ -10,18 +10,17 @@ pub use worker::mcp_worker_cli;
 use crate::formats::fs_safe::{FileIdentity, HostFs, host_file_identity};
 use crate::mcp::firewall::FirewallContext;
 use crate::runtime::args::effective_metadata_paths;
-use crate::runtime::loader::{has_multiple_hardlinks, is_forbidden_host_id, load_mcp_workspace};
+use crate::runtime::loader::{is_forbidden_host_id, load_mcp_workspace};
 use crate::runtime::read_host_policy_and_lock;
 use dana_core::firewall::FirewallRules;
 use dana_core::frontend::SourceBundle;
-use dana_core::host::is_valid_rel_path;
 use dana_core::host::lock::SchemaLock;
 use dana_core::host::policy::Policy;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -96,37 +95,6 @@ impl McpConfig {
     #[must_use]
     pub fn is_forbidden_host_identity(&self, id: FileIdentity) -> bool {
         is_forbidden_host_id(id, &self.forbidden_file_ids, &self.host_file_paths)
-    }
-
-    pub fn read_workspace_dana(&self, rel: &str) -> Result<(PathBuf, Vec<u8>), String> {
-        if !is_valid_rel_path(rel) {
-            return Err("file path must be a safe relative path within workspace".into());
-        }
-        let leaf = rel.rsplit('/').next().unwrap_or(rel);
-        let Some(stem) = leaf.strip_suffix(".dana") else {
-            return Err("MCP tools only accept .dana files within workspace".into());
-        };
-        if stem.is_empty() {
-            return Err("invalid .dana file name".into());
-        }
-        let (file, resolved_path, id) = self.workspace_fs.open_read(rel).map_err(|_| {
-            "workspace file missing, outside workspace, or forbidden symlink".to_owned()
-        })?;
-        if self.is_forbidden_host_identity(id) {
-            return Err("workspace file aliases a host-protected file".into());
-        }
-        if has_multiple_hardlinks(&file) {
-            return Err("workspace file hardlinks are forbidden".into());
-        }
-        let mut bytes = Vec::new();
-        let cap = (MAX_WORKSPACE_FILE_BYTES + 1) as u64;
-        file.take(cap)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "failed to read workspace file".to_owned())?;
-        if bytes.len() > MAX_WORKSPACE_FILE_BYTES {
-            return Err("workspace .dana file exceeds 4 MiB limit".into());
-        }
-        Ok((resolved_path, bytes))
     }
 
     pub fn load_workspace_bundle(&self, rel: &str) -> Result<(PathBuf, SourceBundle), String> {

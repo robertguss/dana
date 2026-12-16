@@ -130,7 +130,6 @@ unsafe extern "C" {
     fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, col: c_int) -> *const c_void;
     fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
 
-    fn sqlite3_changes(db: *mut Sqlite3) -> c_int;
     fn sqlite3_errcode(db: *mut Sqlite3) -> c_int;
     fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
     fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
@@ -384,12 +383,6 @@ impl SqliteConn {
             rest = &rest[consumed as usize..];
         }
         Ok(())
-    }
-
-    #[must_use]
-    pub fn changes(&self) -> u64 {
-        let n = unsafe { sqlite3_changes(self.db) };
-        u64::try_from(n).unwrap_or(0)
     }
 
     fn last_error(&self, code: c_int) -> SqliteFfiError {

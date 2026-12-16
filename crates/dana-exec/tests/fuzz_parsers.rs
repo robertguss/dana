@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/parquet.rs"]
+mod parquet_test;
+
 use dana_core::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
 use dana_core::ir::{
     Adapter, Base, ColGrain, Column as IrColumn, Field, Gen, Grain, Label, Risk, ScalarTy, Source,
@@ -16,11 +19,12 @@ use dana_exec::formats::parquet::delta::{
     decode_delta_binary_packed_values, decode_delta_byte_array_values,
     decode_delta_length_byte_array_values,
 };
-use dana_exec::formats::parquet::reader::{read_parquet_batches, read_parquet_metadata};
+use dana_exec::formats::parquet::reader::read_parquet_metadata;
 use dana_exec::formats::parquet::rle::decode_rle_hybrid;
 use dana_exec::formats::parquet::snappy::snappy_decompress;
 use dana_exec::formats::parquet::thrift::CompactReader;
 use dana_exec::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
+use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::io::{Cursor, Read};
 
@@ -295,7 +299,7 @@ fn fuzz_parquet_thrift_and_rle_decoders() -> Result<(), Box<dyn Error>> {
         }
         let mut cur = Cursor::new(&buf);
         let _ = read_parquet_metadata(&mut cur);
-        let _ = read_parquet_batches(&mut cur, &fields, None);
+        let _ = read_parquet_fields(&mut cur, &fields);
 
         let mut cr1 = CompactReader::new(&buf);
         let _ = cr1.read_file_metadata();

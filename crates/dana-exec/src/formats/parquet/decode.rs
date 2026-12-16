@@ -137,11 +137,7 @@ fn dict_oob(idx: usize) -> io::Error {
     )
 }
 
-pub fn validate_column_mapping(
-    el: &SchemaElement,
-    base: Base,
-    is_duration_col: bool,
-) -> Result<ColDecodeSpec, String> {
+pub fn validate_column_mapping(el: &SchemaElement, base: Base) -> Result<ColDecodeSpec, String> {
     if el.num_children.is_some() || el.repetition_type == Some(Repetition::Repeated) {
         return Err(format!(
             "nested or repeated Parquet column '{}' is unsupported",
@@ -295,10 +291,7 @@ pub fn validate_column_mapping(
                     is_signed: true,
                 }),
                 None | Some(18),
-            ) => {
-                let _ = is_duration_col;
-                Ok(ColDecodeSpec::Duration)
-            }
+            ) => Ok(ColDecodeSpec::Duration),
             _ => Err(format!(
                 "Parquet column '{}' is incompatible with Duration",
                 el.name

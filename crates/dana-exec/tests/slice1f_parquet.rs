@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/parquet.rs"]
+mod parquet_test;
+
 use dana_core::ir::{
     Adapter, Base, ColGrain, Column as IrColumn, ExtraColumns, Field, Gen, Grain, Label, Payload,
     Risk, ScalarTy, Source, SourceTy, TableTy, Trust,
@@ -11,7 +14,7 @@ use dana_exec::formats::parquet::delta::{
     decode_delta_binary_packed_values, decode_delta_byte_array_values,
     decode_delta_length_byte_array_values,
 };
-use dana_exec::formats::parquet::reader::{read_parquet_batches, stream_parquet_source};
+use dana_exec::formats::parquet::reader::stream_parquet_source;
 use dana_exec::formats::parquet::snappy::snappy_decompress;
 use dana_exec::formats::parquet::thrift::{
     ColumnChunk, ColumnMetaData, CompactWriter, CompressionCodec, DataPageHeader, DataPageHeaderV2,
@@ -19,6 +22,7 @@ use dana_exec::formats::parquet::thrift::{
     SchemaElement,
 };
 use dana_exec::vm::batch::{ColumnBatch, batches_to_rows};
+use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::io::Cursor;
 
@@ -703,7 +707,7 @@ fn synthetic_snappy_delta_v2_and_nested_extra_subtree_parquet() -> Result<(), Bo
         },
         outcome: trusted,
     };
-    assert!(read_parquet_batches(&mut Cursor::new(&raw), &fields, None).is_err());
+    assert!(read_parquet_fields(&mut Cursor::new(&raw), &fields).is_err());
 
     let run = |bytes: &[u8],
                extra: ExtraColumns|

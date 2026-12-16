@@ -5,7 +5,7 @@ use super::rle::{bit_width_for_max, encode_rle_hybrid, pack_plain_booleans};
 use super::stats::compute_column_statistics;
 use super::thrift::{
     ColumnChunk, ColumnMetaData, CompactWriter, DataPageHeader, DictionaryPageHeader, Encoding,
-    FileMetaData, KeyValue, LogicalType, PageHeader, PageType, PhysicalType, Repetition, RowGroup,
+    FileMetaData, LogicalType, PageHeader, PageType, PhysicalType, Repetition, RowGroup,
     SchemaElement, TimeUnit,
 };
 use crate::ffi::{gzip_compress_block, zstd_compress_block};
@@ -294,21 +294,8 @@ impl<W: Write> ParquetWriter<W> {
             num_children: Some(self.fields.len() as i32),
             ..SchemaElement::default()
         });
-        let mut duration_cols = Vec::new();
         for f in &self.fields {
-            if f.ty.base == Base::Duration {
-                duration_cols.push(f.name.clone());
-            }
             schema.push(schema_element_for_field(f));
-        }
-
-        let mut kv = Vec::new();
-        if !duration_cols.is_empty() {
-            let encoded = encode_json_str_array(&duration_cols);
-            kv.push(KeyValue {
-                key: "dana.duration_columns".to_owned(),
-                value: Some(encoded),
-            });
         }
 
         let meta = FileMetaData {
@@ -316,7 +303,7 @@ impl<W: Write> ParquetWriter<W> {
             schema,
             num_rows: self.total_rows,
             row_groups: self.row_groups,
-            key_value_metadata: kv,
+            key_value_metadata: Vec::new(),
             created_by: Some("dana v2".to_owned()),
             has_type_defined_column_orders: true,
         };
@@ -637,16 +624,4 @@ fn encode_plain_column(col: &Column, out: &mut Vec<u8>) {
             }
         }
     }
-}
-
-fn encode_json_str_array(items: &[String]) -> String {
-    let mut out = String::from("[");
-    for (i, s) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        dana_core::frontend::json::write_string(&mut out, s, false);
-    }
-    out.push(']');
-    out
 }

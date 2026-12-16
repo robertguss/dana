@@ -1,23 +1,16 @@
 #![forbid(unsafe_code)]
 
 use super::cursor::{ColumnChunkCursor, MAX_FOOTER_BYTES};
-use super::decode::{ColDecodeSpec, LeafSpec, validate_column_mapping};
-use super::stats::{RowGroupPred, row_group_may_match};
-use super::thrift::{CompactReader, FileMetaData, Repetition, SchemaElement, Statistics};
+use super::decode::{LeafSpec, validate_column_mapping};
+use super::thrift::{CompactReader, FileMetaData, Repetition, SchemaElement};
 use crate::formats::{AdmissionState, RowOutcome, StreamSinks, source_extra_columns};
-use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::stream::IntoPushFlow;
-use dana_core::frontend::json::{self, Json};
-use dana_core::ir::{Base, ExtraColumns, Field, Payload, ScalarTy, Source};
-use std::collections::{BTreeMap, BTreeSet};
+use dana_core::ir::{Base, ExtraColumns, Payload, Source};
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
-pub struct ParquetFileInfo {
-    pub meta: FileMetaData,
-    pub duration_cols: BTreeSet<String>,
-}
-
-pub fn read_parquet_metadata<R: Read + Seek>(reader: &mut R) -> Result<ParquetFileInfo, String> {
+pub fn read_parquet_metadata<R: Read + Seek>(reader: &mut R) -> Result<FileMetaData, String> {
     let file_len = reader
         .seek(SeekFrom::End(0))
         .map_err(|e| format!("failed to seek Parquet file: {e}"))?;
@@ -51,31 +44,8 @@ pub fn read_parquet_metadata<R: Read + Seek>(reader: &mut R) -> Result<ParquetFi
         .and_then(|_| reader.read_exact(&mut footer_bytes))
         .map_err(|e| format!("failed to read Parquet footer: {e}"))?;
     let mut cr = CompactReader::new(&footer_bytes);
-    let meta = cr
-        .read_file_metadata()
-        .map_err(|e| format!("malformed Parquet FileMetaData: {e}"))?;
-    let duration_cols = parse_duration_metadata(&meta);
-    Ok(ParquetFileInfo {
-        meta,
-        duration_cols,
-    })
-}
-
-fn parse_duration_metadata(meta: &FileMetaData) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for kv in &meta.key_value_metadata {
-        if kv.key == "dana.duration_columns"
-            && let Some(val) = &kv.value
-            && let Ok(Json::Array(ref items)) = json::parse(val)
-        {
-            for item in items {
-                if let Json::String(name) = item {
-                    out.insert(name.clone());
-                }
-            }
-        }
-    }
-    out
+    cr.read_file_metadata()
+        .map_err(|e| format!("malformed Parquet FileMetaData: {e}"))
 }
 
 enum TopLevelKind<'a> {
@@ -172,11 +142,11 @@ fn inspect_top_level_schema(
 }
 
 fn build_schema_plan(
-    info: &ParquetFileInfo,
+    meta: &FileMetaData,
     expected: &[(&str, Base)],
     extra: ExtraColumns,
 ) -> Result<ParquetSchemaPlan, String> {
-    let (top_fields, total_leaf_cols) = inspect_top_level_schema(&info.meta.schema)?;
+    let (top_fields, total_leaf_cols) = inspect_top_level_schema(&meta.schema)?;
     let mut by_name: BTreeMap<&str, &TopLevelKind<'_>> = BTreeMap::new();
     let mut has_any_nested = false;
     for field in &top_fields {
@@ -212,8 +182,7 @@ fn build_schema_plan(
                 "nested or repeated Parquet column '{raw_name}' is unsupported"
             ));
         };
-        let is_dur = info.duration_cols.contains(*raw_name);
-        let decode = validate_column_mapping(element, *base, is_dur)?;
+        let decode = validate_column_mapping(element, *base)?;
         specs.push(LeafSpec {
             col_idx: *col_idx,
             name: (*raw_name).to_owned(),
@@ -240,14 +209,14 @@ where
     FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
-    let info = read_parquet_metadata(reader)?;
+    let meta = read_parquet_metadata(reader)?;
     let extra = source_extra_columns(source);
     let expected: Vec<(&str, Base)> = source
         .columns
         .iter()
         .map(|c| (c.raw.as_str(), c.ty.base))
         .collect();
-    let plan = build_schema_plan(&info, &expected, extra)?;
+    let plan = build_schema_plan(&meta, &expected, extra)?;
     let quarantine_all_extra = plan.has_extra && extra == ExtraColumns::Quarantine;
 
     let mut admit = AdmissionState::with_projection(
@@ -264,7 +233,7 @@ where
         .collect();
     let mut row_buf = vec![Payload::None; plan.specs.len()];
 
-    for rg in &info.meta.row_groups {
+    for rg in &meta.row_groups {
         if rg.columns.len() != plan.total_leaf_cols {
             return Err("Parquet RowGroup column count mismatch".into());
         }
@@ -326,97 +295,6 @@ where
     admit.finish(sinks.on_ok, sinks.on_bad)
 }
 
-pub fn read_parquet_batches<R: Read + Seek>(
-    reader: &mut R,
-    fields: &[Field],
-    predicate: Option<&RowGroupPred>,
-) -> Result<Vec<ColumnBatch>, String> {
-    let info = read_parquet_metadata(reader)?;
-    let expected: Vec<(&str, Base)> = fields
-        .iter()
-        .map(|f| (f.name.as_str(), f.ty.base))
-        .collect();
-    let plan = build_schema_plan(&info, &expected, ExtraColumns::Reject)?;
-    let specs = &plan.specs;
-    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
-    let mut batches = Vec::new();
-
-    for rg in &info.meta.row_groups {
-        if rg.columns.len() != plan.total_leaf_cols {
-            return Err("Parquet RowGroup column count mismatch".into());
-        }
-        if info.meta.has_type_defined_column_orders
-            && let Some(pred) = predicate
-        {
-            let lookup = |col_name: &str| -> Option<(ColDecodeSpec, Option<&Statistics>)> {
-                let spec = specs.iter().find(|s| s.name == col_name)?;
-                let st = rg.columns[spec.col_idx]
-                    .meta_data
-                    .as_ref()
-                    .and_then(|cm| cm.statistics.as_ref());
-                Some((spec.decode, st))
-            };
-            if !row_group_may_match(pred, rg.num_rows, &lookup) {
-                continue;
-            }
-        }
-
-        let rg_rows = usize::try_from(rg.num_rows)
-            .map_err(|_| "Parquet RowGroup row count overflow".to_owned())?;
-        if rg_rows == 0 {
-            continue;
-        }
-        let mut cursors: Vec<ColumnChunkCursor<'_>> = specs
-            .iter()
-            .map(|spec| {
-                ColumnChunkCursor::new(&rg.columns[spec.col_idx], spec, rg_rows)
-                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut col_batches: Vec<Vec<Payload>> = (0..specs.len())
-            .map(|_| Vec::with_capacity(DEFAULT_BATCH_SIZE))
-            .collect();
-        let mut bb = BatchBuilder::new(tys.clone(), DEFAULT_BATCH_SIZE);
-        let mut row_buf = vec![Payload::None; fields.len()];
-        let mut remaining = rg_rows;
-        while remaining > 0 {
-            let take = remaining.min(DEFAULT_BATCH_SIZE);
-            for (ci, (spec, cursor)) in specs.iter().zip(&mut cursors).enumerate() {
-                cursor
-                    .pull_into(reader, take, &mut col_batches[ci])
-                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
-            }
-            let mut col_iters: Vec<_> = col_batches.iter_mut().map(|col| col.drain(..)).collect();
-            for _ in 0..take {
-                for ((slot, col), f) in row_buf.iter_mut().zip(&mut col_iters).zip(fields) {
-                    let p = col.next().unwrap_or(Payload::None);
-                    let v = dana_core::ir::Value(f.ty, p.clone());
-                    if !v.valid() {
-                        return Err(format!("invalid scalar payload in column '{}'", f.name));
-                    }
-                    *slot = p;
-                }
-                bb.push_payloads(&row_buf);
-                if bb.is_full()
-                    && let Some(batch) = bb.flush()
-                {
-                    batches.push(batch);
-                }
-            }
-            remaining -= take;
-        }
-        for (spec, cursor) in specs.iter().zip(&cursors) {
-            cursor
-                .finish_row_group()
-                .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
-        }
-        if let Some(batch) = bb.flush() {
-            batches.push(batch);
-        }
-    }
-    Ok(batches)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,8 +305,8 @@ mod tests {
     };
     use crate::formats::parquet::writer::ParquetWriter;
     use dana_core::ir::{
-        Adapter, ColGrain, Column as IrColumn, ExtraColumns, Gen, Grain, Label, Risk, SourceTy,
-        TableTy, Trust, Value,
+        Adapter, ColGrain, Column as IrColumn, ExtraColumns, Field, Gen, Grain, Label, Risk,
+        ScalarTy, SourceTy, TableTy, Trust, Value,
     };
     use std::cell::Cell;
     use std::io::Cursor;
@@ -659,8 +537,20 @@ mod tests {
             }
             w.finish()?;
             let mut cur = Cursor::new(out);
-            let batches = read_parquet_batches(&mut cur, std::slice::from_ref(&field), None)?;
-            let n: usize = batches.iter().map(|b| b.len).sum();
+            let mut n = 0usize;
+            let mut on_ok = |b: ColumnBatch| -> Result<(), String> {
+                n += b.len;
+                Ok(())
+            };
+            let mut on_bad =
+                |_: ColumnBatch| -> Result<(), String> { Err("unexpected bad row".to_owned()) };
+            let mut sinks = StreamSinks {
+                collect_ok: true,
+                collect_bad: true,
+                on_ok: &mut on_ok,
+                on_bad: &mut on_bad,
+            };
+            stream_parquet_source(&mut cur, &source, None, &mut sinks)?;
             assert_eq!(n, 5000);
         }
         Ok(())

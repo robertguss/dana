@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/parquet.rs"]
+mod parquet_test;
+
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, ColGrain, Field, Gen, Label, Risk, ScalarTy, Trust};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::formats::parquet::delta::decode_delta_binary_packed_i64;
-use dana_exec::formats::parquet::reader::read_parquet_batches;
 use dana_exec::formats::parquet::rle::{decode_rle_hybrid, encode_rle_hybrid};
 use dana_exec::formats::parquet::thrift::{
     ColumnChunk, ColumnMetaData, CompactReader, CompactWriter, CompressionCodec, DataPageHeader,
@@ -13,6 +15,7 @@ use dana_exec::formats::parquet::thrift::{
     PageType, PhysicalType, Repetition, RowGroup, SchemaElement,
 };
 use dana_exec::runtime::{RunConfig, run_with_config_opts};
+use parquet_test::read_parquet_fields;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
@@ -106,7 +109,7 @@ fn c5_parquet_root_children_i32_max_rejected_without_oom() -> Result<(), Box<dyn
     let bytes = finish_parquet(b"PAR1".to_vec(), &meta);
     let field = make_field("id", ScalarTy::required(Base::Int));
     let mut cur = Cursor::new(bytes);
-    let err = read_parquet_batches(&mut cur, &[field], None)
+    let err = read_parquet_fields(&mut cur, &[field])
         .err()
         .ok_or("root.num_children = i32::MAX must be rejected")?;
     assert!(err.contains("root schema children"), "{err}");
@@ -225,7 +228,7 @@ fn c5_parquet_rle_dictionary_expansion_byte_cap_rejected() -> Result<(), Box<dyn
     let bytes = finish_parquet(buf, &meta);
     let field = make_field("s", ScalarTy::required(Base::Text));
     let mut cur = Cursor::new(bytes);
-    let err = read_parquet_batches(&mut cur, &[field], None)
+    let err = read_parquet_fields(&mut cur, &[field])
         .err()
         .ok_or("100 MiB RleDictionary expansion must be rejected")?;
     assert!(err.contains("safety cap"), "{err}");
@@ -318,7 +321,7 @@ fn c5_parquet_page_num_values_cap_and_varint_overflow_rejected() -> Result<(), B
     let bytes = finish_parquet(buf, &meta);
     let field = make_field("b", ScalarTy::required(Base::Bool));
     let mut cur = Cursor::new(bytes);
-    let err = read_parquet_batches(&mut cur, &[field], None)
+    let err = read_parquet_fields(&mut cur, &[field])
         .err()
         .ok_or("page num_values > MAX_PAGE_VALUES must be rejected")?;
     assert!(err.contains("safety cap"), "{err}");
@@ -436,7 +439,7 @@ fn l3_parquet_data_page_v2_num_rows_and_num_nulls_validated() -> Result<(), Box<
         let bytes = finish_parquet(buf, &meta);
         let field = make_field("id", ScalarTy::required(Base::Int));
         let mut cur = Cursor::new(bytes);
-        let err = read_parquet_batches(&mut cur, &[field], None)
+        let err = read_parquet_fields(&mut cur, &[field])
             .err()
             .ok_or("mismatched DataPageV2 header must fail")?;
         assert!(err.contains(expect_substr), "{err}");

@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
 use dana_core::ir::{Base, Field, Payload, ScalarTy, Value};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 pub const DEFAULT_BATCH_SIZE: usize = 2048;
 
@@ -56,11 +54,6 @@ impl NullBitmap {
             return (self.words[full_words] & mask) != mask;
         }
         false
-    }
-
-    #[must_use]
-    pub fn to_bool_vec(&self) -> Vec<bool> {
-        (0..self.len).map(|i| self.is_valid(i)).collect()
     }
 }
 
@@ -271,65 +264,6 @@ impl Column {
             }
         }
         b.finish()
-    }
-
-    #[must_use]
-    pub fn cell_eq(&self, row_a: usize, other: &Self, row_b: usize) -> bool {
-        let va = self.is_valid(row_a);
-        let vb = other.is_valid(row_b);
-        if !va || !vb {
-            return va == vb;
-        }
-        match (&self.data, &other.data) {
-            (ColumnData::Int(a), ColumnData::Int(b))
-            | (ColumnData::Timestamp(a), ColumnData::Timestamp(b))
-            | (ColumnData::Duration(a), ColumnData::Duration(b)) => a[row_a] == b[row_b],
-            (ColumnData::Decimal(a), ColumnData::Decimal(b)) => a[row_a] == b[row_b],
-            (ColumnData::Float(a), ColumnData::Float(b)) => a[row_a] == b[row_b],
-            (ColumnData::Bool(a), ColumnData::Bool(b)) => (a[row_a] != 0) == (b[row_b] != 0),
-            (
-                ColumnData::Text {
-                    offsets: oa,
-                    data: da,
-                },
-                ColumnData::Text {
-                    offsets: ob,
-                    data: db,
-                },
-            )
-            | (
-                ColumnData::Bytes {
-                    offsets: oa,
-                    data: da,
-                },
-                ColumnData::Bytes {
-                    offsets: ob,
-                    data: db,
-                },
-            ) => da[oa[row_a]..oa[row_a + 1]] == db[ob[row_b]..ob[row_b + 1]],
-            (ColumnData::Date(a), ColumnData::Date(b)) => a[row_a] == b[row_b],
-            _ => false,
-        }
-    }
-
-    pub fn hash_cell(&self, row: usize, h: &mut impl Hasher) {
-        if !self.is_valid(row) {
-            0u8.hash(h);
-            return;
-        }
-        1u8.hash(h);
-        match &self.data {
-            ColumnData::Int(v) | ColumnData::Timestamp(v) | ColumnData::Duration(v) => {
-                v[row].hash(h)
-            }
-            ColumnData::Decimal(v) => v[row].hash(h),
-            ColumnData::Float(v) => v[row].hash(h),
-            ColumnData::Bool(v) => (v[row] != 0).hash(h),
-            ColumnData::Text { offsets, data } | ColumnData::Bytes { offsets, data } => {
-                data[offsets[row]..offsets[row + 1]].hash(h);
-            }
-            ColumnData::Date(v) => v[row].hash(h),
-        }
     }
 }
 
@@ -594,28 +528,6 @@ impl ColumnBatch {
             len: indices.len(),
         }
     }
-
-    #[must_use]
-    pub fn hash_tuple(&self, row: usize, col_indices: &[usize]) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        for &ci in col_indices {
-            self.cols[ci].hash_cell(row, &mut hasher);
-        }
-        hasher.finish()
-    }
-
-    #[must_use]
-    pub fn tuple_eq(
-        &self,
-        row_a: usize,
-        other: &Self,
-        row_b: usize,
-        col_indices: &[usize],
-    ) -> bool {
-        col_indices
-            .iter()
-            .all(|&ci| self.cols[ci].cell_eq(row_a, &other.cols[ci], row_b))
-    }
 }
 
 #[must_use]
@@ -682,18 +594,6 @@ impl BatchBuilder {
     pub fn push_batch_row(&mut self, batch: &ColumnBatch, row: usize) {
         for (b, col) in self.builders.iter_mut().zip(&batch.cols) {
             b.push_cell_from(col, row);
-        }
-        self.len += 1;
-    }
-
-    pub fn push_batch_row_subset(
-        &mut self,
-        batch: &ColumnBatch,
-        row: usize,
-        col_indices: &[usize],
-    ) {
-        for (b, &ci) in self.builders.iter_mut().zip(col_indices) {
-            b.push_cell_from(&batch.cols[ci], row);
         }
         self.len += 1;
     }
