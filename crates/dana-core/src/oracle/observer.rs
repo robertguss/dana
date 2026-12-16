@@ -19,13 +19,94 @@ pub fn redacted_tags(tags: &[String]) -> String {
     format!("[REDACTED:{}]", sorted.join(","))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableVisibility {
+    Withhold,
+    CanonicalSort,
+    Ordered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructurePolicy {
+    EnforceUntrusted,
+    ConfidentialityOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObservedCell {
+    Redacted(String),
+    UntrustedHandle(String),
+    Visible,
+}
+
+#[must_use]
+pub fn table_visibility(
+    t: &TableTy,
+    clearance: &TagSet,
+    structure: StructurePolicy,
+) -> TableVisibility {
+    let untrusted_membership =
+        structure == StructurePolicy::EnforceUntrusted && t.membership.trust == Trust::Untrusted;
+    if !t.membership.within(clearance) || untrusted_membership {
+        return TableVisibility::Withhold;
+    }
+    let untrusted_order =
+        structure == StructurePolicy::EnforceUntrusted && t.order.trust == Trust::Untrusted;
+    if !t.order.within(clearance) || untrusted_order {
+        TableVisibility::CanonicalSort
+    } else {
+        TableVisibility::Ordered
+    }
+}
+
+#[must_use]
+pub fn observe_cell_bytes(
+    field: &Field,
+    bytes: Option<&[u8]>,
+    clearance: &TagSet,
+    hash_untrusted: bool,
+) -> ObservedCell {
+    if !field.label.within(clearance) {
+        return ObservedCell::Redacted(redacted_tags(&field.label.tags));
+    }
+    if hash_untrusted
+        && field.label.trust == Trust::Untrusted
+        && matches!(field.ty.base, Base::Text | Base::Bytes)
+        && let Some(raw) = bytes
+    {
+        return ObservedCell::UntrustedHandle(untrusted_handle(raw));
+    }
+    ObservedCell::Visible
+}
+
+#[must_use]
+pub fn observe_cell(
+    field: &Field,
+    payload: &Payload,
+    clearance: &TagSet,
+    hash_untrusted: bool,
+) -> ObservedCell {
+    let raw = match payload {
+        Payload::Text(s) => Some(s.as_bytes()),
+        Payload::Bytes(b) => Some(b.as_slice()),
+        _ => None,
+    };
+    observe_cell_bytes(field, raw, clearance, hash_untrusted)
+}
+
 pub fn render_bag(
     t: &TableTy,
     rows: &Rows,
     clearance: &TagSet,
     agent: bool,
 ) -> Option<Vec<String>> {
-    if !t.membership.within(clearance) {
+    let policy = if agent {
+        StructurePolicy::EnforceUntrusted
+    } else {
+        StructurePolicy::ConfidentialityOnly
+    };
+    let visibility = table_visibility(t, clearance, policy);
+    if visibility == TableVisibility::Withhold {
         return None;
     }
     let mut visible = rows
@@ -35,24 +116,16 @@ pub fn render_bag(
                 t.fields
                     .iter()
                     .zip(row)
-                    .map(|(f, v)| {
-                        if !f.label.within(clearance) {
-                            return quote(&redacted_tags(&f.label.tags));
-                        }
-                        if agent && f.label.trust == Trust::Untrusted {
-                            match &v.1 {
-                                Payload::Text(s) => return quote(&untrusted_handle(s.as_bytes())),
-                                Payload::Bytes(b) => return quote(&untrusted_handle(b)),
-                                _ => (),
-                            }
-                        }
-                        v.render()
+                    .map(|(f, v)| match observe_cell(f, &v.1, clearance, agent) {
+                        ObservedCell::Redacted(tag) => quote(&tag),
+                        ObservedCell::UntrustedHandle(handle) => quote(&handle),
+                        ObservedCell::Visible => v.render(),
                     })
                     .collect::<Vec<_>>(),
             )
         })
         .collect::<Vec<_>>();
-    if !t.order.within(clearance) {
+    if visibility == TableVisibility::CanonicalSort {
         visible.sort()
     }
     Some(visible)

@@ -32,12 +32,30 @@ fn filter_before_sorting_or_hashing() -> Parsed<()> {
         vec![text.clone(), null.clone()],
         vec![text, null],
     ];
+    assert_eq!(t.membership.trust, Trust::Untrusted);
+    assert_eq!(render(&t, &rows, &vec![], true), None);
+    assert!(render(&t, &rows, &vec![], false).is_some());
+
+    t.membership.trust = Trust::Trusted;
     let visible = render(&t, &rows, &vec![], true).ok_or(Code::Invalid)?;
     let handle = r#"("[UNTRUSTED_TEXT:sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad:len=3]" "[REDACTED:pii]")"#;
     assert_eq!(
         visible,
         vec![handle, handle, r#"(((text true) none) "[REDACTED:pii]")"#]
     );
+
+    t.order = Label {
+        tags: vec![],
+        trust: Trust::Untrusted,
+    };
+    let sorted_untrusted_order = render(&t, &rows, &vec![], true).ok_or(Code::Invalid)?;
+    assert_eq!(
+        sorted_untrusted_order,
+        vec![handle, handle, r#"(((text true) none) "[REDACTED:pii]")"#]
+    );
+    let ordered_human = render(&t, &rows, &vec![], false).ok_or(Code::Invalid)?;
+    assert_eq!(ordered_human[0], r#"(((text true) none) "[REDACTED:pii]")"#);
+
     t.membership.tags = vec!["health".into()];
     assert_eq!(render(&t, &vec![], &vec![], true), None);
     assert_eq!(render(&t, &rows, &vec![], true), None);

@@ -681,3 +681,102 @@ sink s_file = file("never_created.csv", sanitize_formulas: true, allows: []) fro
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn strict_dry_run_enforces_untrusted_structure_while_operator_stdout_renders()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("untrusted_structure")?;
+    let sq_path = dir.join("items.sqlite");
+    let sq = SqliteConn::open_nofollow(
+        sq_path.to_str().ok_or("non-utf8")?,
+        SqliteOpenMode::ReadWriteCreate,
+    )?;
+    sq.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);")?;
+    let load_rows = |reversed: bool| -> Result<(), Box<dyn std::error::Error>> {
+        sq.execute_batch("DELETE FROM items;")?;
+        let mut st = sq.prepare("INSERT INTO items VALUES (?, ?)")?;
+        for i in 1..=60i64 {
+            let n = if reversed { 61 - i } else { i };
+            st.reset()?;
+            st.clear_bindings()?;
+            st.bind_int64(1, i)?;
+            st.bind_text(2, &format!("v{n:02}"))?;
+            assert_eq!(st.step()?, StepResult::Done);
+        }
+        Ok(())
+    };
+    load_rows(false)?;
+
+    let pol = dir.join("p.policy");
+    fs::write(&pol, "allow read db Store \"items\" []\n")?;
+    let lck = dir.join("p.lock");
+    fs::write(
+        &lck,
+        "database Store sqlite\n\
+         table \"items\" {\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}\n",
+    )?;
+
+    let membership_src = dir.join("mem.dana");
+    fs::write(
+        &membership_src,
+        "schema Item {\n  id: Int\n  note: Text [untrusted]\n  key(.id)\n}\n\
+         source s = db(Store, \"items\") as Item\n\
+         pipeline filtered = s |> where(.note != \"drop\")\n\
+         sink out = stdout from filtered\n",
+    )?;
+
+    let order_src = dir.join("ord.dana");
+    fs::write(
+        &order_src,
+        "schema Item {\n  id: Int\n  note: Text [untrusted]\n  key(.id)\n}\n\
+         source s = db(Store, \"items\") as Item\n\
+         pipeline ordered = s |> sort(asc(.note), asc(.id)) |> select(.id)\n\
+         sink out = stdout from ordered\n",
+    )?;
+
+    let db_arg = format!("Store={}", sq_path.display());
+    let run_cli =
+        |sub: &str, src: &std::path::Path| -> Result<(i32, String, String), std::io::Error> {
+            let mut cmd = Command::new(dana_bin());
+            clean_dana_env(&mut cmd);
+            let out = cmd
+                .arg(sub)
+                .arg("--policy")
+                .arg(&pol)
+                .arg("--lock")
+                .arg(&lck)
+                .arg("--db")
+                .arg(&db_arg)
+                .arg(src)
+                .output()?;
+            Ok((
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ))
+        };
+
+    let (mc, mout, merr) = run_cli("dry-run", &membership_src)?;
+    assert_eq!(mc, 0, "stderr: {merr}");
+    assert_eq!(mout, "== out ==\n[WITHHELD]\n");
+
+    let (rc, rout, rerr) = run_cli("run", &membership_src)?;
+    assert_eq!(rc, 0, "stderr: {rerr}");
+    assert!(rout.contains("== out ==\nid,note\n"));
+    assert!(rout.contains("[UNTRUSTED_TEXT:sha256:"));
+    assert!(!rout.contains("v01"));
+
+    let (oc1, oout1, oerr1) = run_cli("dry-run", &order_src)?;
+    assert_eq!(oc1, 0, "stderr: {oerr1}");
+    assert!(oout1.contains("rows: 60\n"));
+    assert!(oout1.contains("... (10 more rows omitted)"));
+    assert!(oout1.contains("(((int false) 1))\n"));
+
+    load_rows(true)?;
+    let (oc2, oout2, oerr2) = run_cli("dry-run", &order_src)?;
+    assert_eq!(oc2, 0, "stderr: {oerr2}");
+    assert_eq!(oout1, oout2);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

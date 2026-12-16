@@ -4,7 +4,7 @@ use crate::runtime::dry_run::DryRunUpsertDiff;
 use crate::vm::fixtures::format_bounded_payload;
 use dana_core::host::sanitize_display;
 use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Trust, Value};
-use dana_core::oracle::observer::{render as observer_render, untrusted_handle};
+use dana_core::oracle::observer::{redacted_tags, render as observer_render, untrusted_handle};
 use std::fmt::Write as _;
 
 pub(super) const MAX_PREVIEW_ROWS: usize = 50;
@@ -189,7 +189,7 @@ fn format_human_cell(field: &Field, payload: &Payload) -> String {
 
 fn format_human_cell_with_trust(field: &Field, trust: Trust, payload: &Payload) -> String {
     if field.label.tags.iter().any(|t| t == "secret") {
-        return "[REDACTED:secret]".to_owned();
+        return redacted_tags(&["secret".to_owned()]);
     }
     if trust == Trust::Untrusted {
         match payload {

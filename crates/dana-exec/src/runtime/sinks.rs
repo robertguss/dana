@@ -18,8 +18,10 @@ use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 use crate::vm::stream::VmError;
 use dana_core::host::lock::EntryLock;
 use dana_core::host::sanitize_display;
-use dana_core::ir::sha256::sha256;
-use dana_core::ir::{Destination, Field, Sink, Trust, hex};
+use dana_core::ir::{Destination, Field, Sink, hex};
+use dana_core::oracle::observer::{
+    ObservedCell, StructurePolicy, TableVisibility, observe_cell_bytes, table_visibility,
+};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -271,10 +273,8 @@ enum SinkTargetWriter {
         tx: Option<PostgresUpsertTx>,
     },
     Stdout {
-        sink_name: String,
         fields: Vec<Field>,
-        hide_rows: bool,
-        sort_rows: bool,
+        visibility: TableVisibility,
         withhold_stdout: bool,
         rows_buf: Vec<String>,
         buf: String,
@@ -374,14 +374,20 @@ impl RuntimeSinkWriter {
 }
 
 fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, withhold_stdout: bool) -> SinkTargetWriter {
-    let table_ty = &sink.ty.1;
     let empty_tags = Vec::new();
-    let hide_rows = withhold_stdout || !table_ty.membership.within(&empty_tags);
-    let sort_rows = !table_ty.order.within(&empty_tags);
+    let visibility = if withhold_stdout {
+        TableVisibility::Withhold
+    } else {
+        table_visibility(
+            &sink.ty.1,
+            &empty_tags,
+            StructurePolicy::ConfidentialityOnly,
+        )
+    };
     let mut buf = String::new();
     if !withhold_stdout {
-        let _ = writeln!(buf, "== {} ==", sink.name);
-        if hide_rows {
+        let _ = writeln!(buf, "== {} ==", sanitize_display(&sink.name));
+        if visibility == TableVisibility::Withhold {
             buf.push_str("[WITHHELD]\n");
         } else {
             let mut hdr_bytes = Vec::with_capacity(fields.len() * 16);
@@ -393,10 +399,8 @@ fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, withhold_stdout: bool) ->
         }
     }
     SinkTargetWriter::Stdout {
-        sink_name: sink.name.clone(),
         fields,
-        hide_rows,
-        sort_rows,
+        visibility,
         withhold_stdout,
         rows_buf: Vec::new(),
         buf,
@@ -549,14 +553,12 @@ impl LiveSinkWriter for RuntimeSinkWriter {
             }
             SinkTargetWriter::Stdout {
                 fields,
-                hide_rows,
-                sort_rows,
+                visibility,
                 withhold_stdout,
                 rows_buf,
                 buf,
-                ..
             } => {
-                if *withhold_stdout || *hide_rows {
+                if *withhold_stdout || *visibility == TableVisibility::Withhold {
                     return Ok(());
                 }
                 let mut row_str = String::with_capacity(128);
@@ -569,7 +571,7 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                         push_observer_csv_cell(&mut row_str, col, r, field);
                     }
                     row_str.push('\n');
-                    if *sort_rows {
+                    if *visibility == TableVisibility::CanonicalSort {
                         rows_buf.push(row_str.clone());
                     } else {
                         buf.push_str(&row_str);
@@ -632,22 +634,19 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 CommittedEffect::Postgres(active)
             }
             SinkTargetWriter::Stdout {
-                sink_name,
-                hide_rows,
-                sort_rows,
+                visibility,
                 withhold_stdout,
                 rows_buf,
                 buf,
                 ..
             } => {
-                let _ = sink_name;
                 if *withhold_stdout {
                     CommittedEffect::Stdout {
                         text: String::new(),
                         withheld: true,
                     }
                 } else {
-                    if !*hide_rows && *sort_rows {
+                    if *visibility == TableVisibility::CanonicalSort {
                         rows_buf.sort();
                         for line in rows_buf.drain(..) {
                             buf.push_str(&line);
@@ -698,41 +697,28 @@ fn finalize_file_encoder(enc: FileEncoderState) -> Result<File, String> {
 
 fn push_observer_csv_cell(out: &mut String, col: &Column, row: usize, field: &Field) {
     let empty_tags = Vec::new();
-    if !field.label.within(&empty_tags) {
-        let mut tags = field.label.tags.clone();
-        tags.sort();
-        tags.dedup();
-        let redacted = format!("[REDACTED:{}]", tags.join(","));
-        push_csv_field(out, &redacted, b',', true);
-        return;
+    let raw_bytes = if col.is_valid(row) {
+        match &col.data {
+            ColumnData::Text { .. } => col.data.text_at(row).map(str::as_bytes),
+            ColumnData::Bytes { .. } => col.data.bytes_at(row),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match observe_cell_bytes(field, raw_bytes, &empty_tags, true) {
+        ObservedCell::Redacted(tag) => {
+            push_csv_field(out, &tag, b',', true);
+            return;
+        }
+        ObservedCell::UntrustedHandle(handle) => {
+            push_csv_field(out, &handle, b',', true);
+            return;
+        }
+        ObservedCell::Visible => {}
     }
     if !col.is_valid(row) {
         return;
-    }
-    if field.label.trust == Trust::Untrusted {
-        match &col.data {
-            ColumnData::Text { .. } => {
-                let s = col.data.text_at(row).unwrap_or("");
-                let h = format!(
-                    "[UNTRUSTED_TEXT:sha256:{}:len={}]",
-                    hex(&sha256(s.as_bytes())),
-                    s.len()
-                );
-                push_csv_field(out, &h, b',', true);
-                return;
-            }
-            ColumnData::Bytes { .. } => {
-                let b = col.data.bytes_at(row).unwrap_or(&[]);
-                let h = format!(
-                    "[UNTRUSTED_TEXT:sha256:{}:len={}]",
-                    hex(&sha256(b)),
-                    b.len()
-                );
-                push_csv_field(out, &h, b',', true);
-                return;
-            }
-            _ => {}
-        }
     }
     match &col.data {
         ColumnData::Int(v) => {

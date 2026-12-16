@@ -29,6 +29,7 @@ use dana_core::ir::{
     Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
     Trust, Value, Wire,
 };
+use dana_core::oracle::observer::{StructurePolicy, TableVisibility, table_visibility};
 use render::{
     HumanUpsertDiff, MAX_DIFF_SAMPLES, MAX_PREVIEW_ROWS, UpsertSample, render_human_sink_preview,
     render_sink_preview_bounded,
@@ -691,7 +692,10 @@ impl LiveHost for DryRunHost<'_> {
         let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
         let membership_secret = sink.ty.1.membership.tags.iter().any(|t| t == "secret");
         let collect_all_for_sort = match self.preview {
-            PreviewMode::Strict => !sink.ty.1.order.within(&empty),
+            PreviewMode::Strict => {
+                table_visibility(&sink.ty.1, &empty, StructurePolicy::EnforceUntrusted)
+                    == TableVisibility::CanonicalSort
+            }
             PreviewMode::AllowPreview => order_secret && !membership_secret,
         };
         let collect_diff_batches = self.sink_diff_allowed[sink_idx];

@@ -26,14 +26,14 @@ def rendered (handle : Payload → String) (L : TagSet) (t : TableTy) (r : List 
   (Sx.seq (renderVisible handle L t.fields (visibleRow L t r))).render
 
 def observeBag (handle : Payload → String) (L : TagSet) (t : TableTy) (rows : Rows) : Option (List String) :=
-  if !t.membership.within L then none else
+  if !t.membership.within L || t.membership.trust == .untrusted then none else
     let xs := rows.map (rendered handle L t)
-    some (if t.order.within L then xs else xs.mergeSort)
+    some (if t.order.within L && t.order.trust == .trusted then xs else xs.mergeSort)
 
 def observeRows (handle : Payload → String) (L : TagSet) (t : TableTy) (rows : Rows) : Option (List String) :=
-  if !t.membership.within L || !t.outcome.within L then none else
+  if !t.membership.within L || t.membership.trust == .untrusted || !t.outcome.within L then none else
     let xs := rows.map (rendered handle L t)
-    some (if t.order.within L then xs else xs.mergeSort)
+    some (if t.order.within L && t.order.trust == .trusted then xs else xs.mergeSort)
 
 theorem sorted_bag {a b : List String} (h : a.Perm b) : a.mergeSort = b.mergeSort := by
   apply List.Perm.eq_of_pairwise (le := (· ≤ ·))
@@ -51,23 +51,6 @@ theorem observeBag_respects_low (handle L t a b) (same : lowTable L t a b) :
   · rfl
   · rename_i visible
     simp at visible
-    specialize same visible
-    let printRow := fun r => (Sx.seq (renderVisible handle L t.fields r)).render
-    have factor (xs : Rows) : xs.map (rendered handle L t) = (xs.map (visibleRow L t)).map printRow := by
-      rw [List.map_map]
-      rfl
-    rw [factor,factor]
-    split at same <;> rename_i h
-    · simp [h,same]
-    · simp only [ite_eq_right h,sorted_bag (same.map printRow)]
-
-theorem observer_respects_low (handle L t a b) (same : lowTable L t a b) :
-    observeRows handle L t a = observeRows handle L t b := by
-  unfold observeRows
-  split
-  · rfl
-  · rename_i visible
-    simp at visible
     specialize same visible.1
     let printRow := fun r => (Sx.seq (renderVisible handle L t.fields r)).render
     have factor (xs : Rows) : xs.map (rendered handle L t) = (xs.map (visibleRow L t)).map printRow := by
@@ -76,7 +59,24 @@ theorem observer_respects_low (handle L t a b) (same : lowTable L t a b) :
     rw [factor,factor]
     split at same <;> rename_i h
     · simp [h,same]
-    · simp only [ite_eq_right h,sorted_bag (same.map printRow)]
+    · simp only [h,Bool.false_and,Bool.false_eq_true,↓reduceIte,sorted_bag (same.map printRow)]
+
+theorem observer_respects_low (handle L t a b) (same : lowTable L t a b) :
+    observeRows handle L t a = observeRows handle L t b := by
+  unfold observeRows
+  split
+  · rfl
+  · rename_i visible
+    simp at visible
+    specialize same visible.1.1
+    let printRow := fun r => (Sx.seq (renderVisible handle L t.fields r)).render
+    have factor (xs : Rows) : xs.map (rendered handle L t) = (xs.map (visibleRow L t)).map printRow := by
+      rw [List.map_map]
+      rfl
+    rw [factor,factor]
+    split at same <;> rename_i h
+    · simp [h,same]
+    · simp only [h,Bool.false_and,Bool.false_eq_true,↓reduceIte,sorted_bag (same.map printRow)]
 
 theorem lift_permutation {α β : Type} (f : α → β) {xs ys : List β} (p : xs.Perm ys)
     (zs : List α) (h : zs.map f = xs) :
