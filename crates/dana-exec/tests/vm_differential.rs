@@ -10,6 +10,8 @@ mod parquet_test;
 mod repo;
 #[path = "vm_differential/streaming_joins.rs"]
 mod streaming_joins;
+#[path = "vm_differential/suppression.rs"]
+mod suppression;
 #[path = "common/temp.rs"]
 pub(crate) mod temp;
 #[path = "vm_differential/windows.rs"]

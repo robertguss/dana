@@ -35,7 +35,11 @@ test "five people qualify, repeated credits count once per enrollment, two small
     | 4 | "d@example.org" | "Arts" |
     | 5 | "e@example.org" | "Arts" |
     | 6 | "f@example.org" | "Music" |
-    | 7 | "g@example.org" | "History" |
+    | 7 | "g@example.org" | "Music" |
+    | 8 | "h@example.org" | "Music" |
+    | 9 | "i@example.org" | "History" |
+    | 10 | "j@example.org" | "History" |
+    | 11 | "k@example.org" | "History" |
   })
   fake_db(enrollments, table {
     | enrollment_id | student_id | credits |
@@ -48,6 +52,10 @@ test "five people qualify, repeated credits count once per enrollment, two small
     | 16 | 5 | 3 |
     | 17 | 6 | 3 |
     | 18 | 7 | 3 |
+    | 19 | 8 | 3 |
+    | 20 | 9 | 3 |
+    | 21 | 10 | 3 |
+    | 22 | 11 | 3 |
   })
   assert table(report) == table {
     | program | headcount | credits | rank |

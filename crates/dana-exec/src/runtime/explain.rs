@@ -301,9 +301,11 @@ fn render_explain(
             } else {
                 format!(" | coarser=[{}]", coarser.join(", "))
             };
+            let sinks = logic::release_consumers(program, pi);
             let _ = writeln!(
                 out,
-                "  p{pi} {reason_kind} ({detail}) | approvals: {approval_str}{coarser_str}"
+                "  p{pi} {reason_kind} ({detail}) | sinks=[{}] | approvals: {approval_str}{coarser_str}",
+                sinks.join(", ")
             );
         }
     }
@@ -617,10 +619,12 @@ fn build_explain_json(
                 .filter(|c| c.0 == pi)
                 .flat_map(|c| c.1.iter().cloned())
                 .collect();
+            let sinks = logic::release_consumers(program, pi);
             releases.push(Json::Object(vec![
                 ("step".into(), Json::Number(pi.to_string())),
                 ("kind".into(), Json::String(reason_kind.to_owned())),
                 ("detail".into(), Json::String(detail)),
+                ("sinks".into(), string_array(&sinks)),
                 ("approvals".into(), Json::Array(approvals)),
                 ("coarser".into(), string_array(&coarser)),
             ]));

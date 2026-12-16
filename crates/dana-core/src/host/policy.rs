@@ -6,6 +6,19 @@ use super::{
 use crate::ir::{Grant, Target};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReleaseTarget {
+    SinkPlan { sink: String, plan: usize },
+    UnattachedPlan(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReleaseKey {
+    pub digest: String,
+    pub target: ReleaseTarget,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseGrant {
     pub coarser: BTreeSet<String>,
@@ -20,7 +33,7 @@ pub struct Policy {
     pub write: BTreeMap<Target, BTreeSet<String>>,
     pub export: BTreeMap<Target, BTreeSet<String>>,
     pub secrets: BTreeSet<String>,
-    pub releases: BTreeMap<(String, String), ReleaseGrant>,
+    pub releases: BTreeMap<ReleaseKey, ReleaseGrant>,
 }
 
 impl Default for Policy {
@@ -221,6 +234,8 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
                 ));
             }
             need_hspace(s)?;
+            let target = parse_release_target(s)?;
+            need_hspace(s)?;
             let reason = s.read_string()?;
             if !has_no_controls(&reason) || reason.trim().is_empty() {
                 return Err(HostError::new(
@@ -242,11 +257,15 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
                 need_hspace(s)?;
             }
             let tags = parse_tag_list(s)?;
-            let key = (digest, reason);
+            let key = ReleaseKey {
+                digest,
+                target,
+                reason,
+            };
             if policy.releases.contains_key(&key) {
                 return Err(HostError::new(
                     s.line,
-                    "duplicate allow release directive for digest and reason",
+                    "duplicate allow release directive for digest, target, and reason",
                 ));
             }
             policy.releases.insert(key, ReleaseGrant { coarser, tags });
@@ -268,6 +287,37 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
         }
     }
     Ok(())
+}
+
+fn parse_release_target(s: &mut Scanner<'_>) -> Result<ReleaseTarget, HostError> {
+    let kw = s.read_ident()?;
+    need_hspace(s)?;
+    match kw {
+        "sink" => {
+            let sink = s.read_ident()?.to_owned();
+            if !is_ident(&sink) {
+                return Err(HostError::new(s.line, "invalid sink name in allow release"));
+            }
+            need_hspace(s)?;
+            if s.read_ident()? != "plan" {
+                return Err(HostError::new(
+                    s.line,
+                    "expected 'plan' after sink name in allow release",
+                ));
+            }
+            need_hspace(s)?;
+            let plan = s.read_nonneg_usize()?;
+            Ok(ReleaseTarget::SinkPlan { sink, plan })
+        }
+        "plan" => {
+            let plan = s.read_nonneg_usize()?;
+            Ok(ReleaseTarget::UnattachedPlan(plan))
+        }
+        _ => Err(HostError::new(
+            s.line,
+            format!("expected 'sink' or 'plan' target in allow release, got '{kw}'"),
+        )),
+    }
 }
 
 fn parse_target(s: &mut Scanner<'_>) -> Result<Target, HostError> {

@@ -181,8 +181,9 @@ allow export file \"out/declassified.csv\" [pii, ferpa, financial]\n";
         .ok_or_else(|| "declassify without allow release must fail".to_owned())?
         .render(Some(redact_declassify_src));
     let digest = extract_plan_digest_from_err(&pre_err)?;
-    let full_policy_txt =
-        format!("{base_policy_txt}allow release \"{digest}\" \"board_audit\" [financial]\n");
+    let full_policy_txt = format!(
+        "{base_policy_txt}allow release \"{digest}\" sink s_declass plan 2 \"board_audit\" [financial]\n"
+    );
     let full_policy = parse_policy(full_policy_txt.as_bytes()).map_err(|e| e.to_string())?;
 
     let rd_path = ws.join("redact_declass.dana");
@@ -350,7 +351,8 @@ table "items" {
         .ok_or_else(|| "declassify without allow release must fail".to_owned())?
         .render(Some(dana_src));
     let digest = extract_plan_digest_from_err(&pre_err)?;
-    let full_policy_txt = format!("{base_policy_txt}allow release \"{digest}\" \"audit\" [pii]\n");
+    let full_policy_txt =
+        format!("{base_policy_txt}allow release \"{digest}\" sink out plan 1 \"audit\" [pii]\n");
     let full_policy = parse_policy(full_policy_txt.as_bytes()).map_err(|e| e.to_string())?;
 
     let explained = explain_source(dana_src.as_bytes(), &full_policy, Some(&lock))?;

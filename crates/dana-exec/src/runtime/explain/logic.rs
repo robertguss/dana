@@ -1,7 +1,17 @@
 #![forbid(unsafe_code)]
 
 use dana_core::discover::scalar_ty_name;
-use dana_core::ir::{Agg, Binary, Expr, Op, Order, Source, Term, Win, Wire};
+use dana_core::ir::fixtures::plan_ancestors;
+use dana_core::ir::{Agg, Binary, Expr, Op, Order, Program, Source, Term, Win, Wire};
+
+pub(super) fn release_consumers(program: &Program, step: usize) -> Vec<String> {
+    program
+        .sinks
+        .iter()
+        .filter(|s| plan_ancestors(program, s.plan).contains(&step))
+        .map(|s| s.name.clone())
+        .collect()
+}
 
 pub(super) fn constraints(source: &Source) -> Vec<String> {
     source

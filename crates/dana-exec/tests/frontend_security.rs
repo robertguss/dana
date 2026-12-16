@@ -131,7 +131,7 @@ table \"people\" {
     )?;
     expect_ok(
         declass_src,
-        "allow read db Db \"people\" [pii]\nallow release \"4ebb1cd605544d8d8457ebc6754f38bad210242a6b7126301bf2c6541e7099ec\" \"public id\" [pii]\n",
+        "allow read db Db \"people\" [pii]\nallow release \"4ebb1cd605544d8d8457ebc6754f38bad210242a6b7126301bf2c6541e7099ec\" sink out plan 1 \"public id\" [pii]\n",
         Some(simple_lock),
     )?;
     let blank_reason = declass_src.replace("public id", "   ");
@@ -181,7 +181,7 @@ table \"people\" {
     expect_err(
         release_src,
         &format!(
-            "{pol_read_only}allow release \"{digest_hex}\" \"suppression\" coarser [band] []\nallow release \"{digest_hex}\" \"shuffle\" [pii]\n"
+            "{pol_read_only}allow release \"{digest_hex}\" sink report plan 3 \"suppression\" coarser [band] []\nallow release \"{digest_hex}\" sink report plan 4 \"shuffle\" [pii]\n"
         ),
         Some(bucket_lock),
         "E0201",
@@ -189,7 +189,7 @@ table \"people\" {
     let cleared = expect_ok(
         release_src,
         &format!(
-            "{pol_read_only}allow release \"{digest_hex}\" \"suppression\" coarser [band] [pii]\nallow release \"{digest_hex}\" \"shuffle\" [pii]\n"
+            "{pol_read_only}allow release \"{digest_hex}\" sink report plan 3 \"suppression\" coarser [band] [pii]\nallow release \"{digest_hex}\" sink report plan 4 \"shuffle\" [pii]\n"
         ),
         Some(bucket_lock),
     )?;
@@ -214,7 +214,9 @@ sink report = stdout from agg
     let med_digest = hex(&expect_ok(non_blending, pol_read_only, Some(bucket_lock))?.digest);
     let med_unit = expect_ok(
         non_blending,
-        &format!("{pol_read_only}allow release \"{med_digest}\" \"suppression\" [pii]\n"),
+        &format!(
+            "{pol_read_only}allow release \"{med_digest}\" sink report plan 2 \"suppression\" [pii]\n"
+        ),
         Some(bucket_lock),
     )?;
     assert!(
@@ -242,7 +244,9 @@ sink report = stdout from agg
         hex(&expect_ok(non_blending_cells, pol_read_only, Some(bucket_lock))?.digest);
     expect_err(
         non_blending_cells,
-        &format!("{pol_read_only}allow release \"{cells_digest}\" \"suppression\" [pii]\n"),
+        &format!(
+            "{pol_read_only}allow release \"{cells_digest}\" sink report plan 3 \"suppression\" [pii]\n"
+        ),
         Some(bucket_lock),
         "E0201",
     )?;
@@ -252,7 +256,7 @@ sink report = stdout from agg
     expect_err(
         &fine_bucket,
         &format!(
-            "{pol_read_only}allow release \"{fine_digest}\" \"suppression\" coarser [band] [pii]\nallow release \"{fine_digest}\" \"shuffle\" [pii]\n"
+            "{pol_read_only}allow release \"{fine_digest}\" sink report plan 3 \"suppression\" coarser [band] [pii]\nallow release \"{fine_digest}\" sink report plan 4 \"shuffle\" [pii]\n"
         ),
         Some(bucket_lock),
         "E0201",

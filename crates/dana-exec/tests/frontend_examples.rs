@@ -255,7 +255,7 @@ test \"pseudonymize and shuffle parity\" {{
     let dig = hex(&u0.digest);
     let full_pol = parse_policy(
         format!(
-            "{base_pol}allow release \"{dig}\" \"pseudonymize\" [pii]\nallow release \"{dig}\" \"shuffle\" [pii]\n"
+            "{base_pol}allow release \"{dig}\" sink out plan 1 \"pseudonymize\" [pii]\nallow release \"{dig}\" sink out plan 2 \"shuffle\" [pii]\n"
         )
         .as_bytes(),
     )

@@ -610,18 +610,6 @@ impl HashAggregateState {
     }
 }
 
-fn hidden_mask(counts: &[usize], keys: &[String], k: usize) -> Vec<bool> {
-    let mut flags = counts.iter().map(|n| *n < k).collect::<Vec<_>>();
-    if flags.iter().filter(|&&b| b).count() == 1
-        && let Some(i) = (0..counts.len())
-            .filter(|&i| !flags[i])
-            .min_by_key(|&i| (counts[i], &keys[i]))
-    {
-        flags[i] = true;
-    }
-    flags
-}
-
 pub fn eval_suppress(
     op: &Op,
     in_ty: &TableTy,
@@ -649,7 +637,7 @@ pub fn eval_suppress(
         .ok_or(Code::Invalid)?;
     let flags: Vec<Vec<bool>> = counts
         .iter()
-        .map(|c| hidden_mask(c, &summary.keys_rendered, k))
+        .map(|c| dana_core::oracle::suppress::complementary_mask(c, &summary.keys_rendered, k))
         .collect();
 
     let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();

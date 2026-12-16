@@ -383,8 +383,10 @@ sink bad_rows = file("enroll_bad.csv", private: true, sanitize_formulas: true, a
              allow export file \"public_bands.csv\" []\n\
              allow write file \"enroll_bad.csv\" [pii]\n\
              allow export file \"enroll_bad.csv\" [pii]\n\
-             allow release \"{digest}\" \"suppression\" coarser [month] [pii]\n\
-             allow release \"{digest}\" \"shuffle\" [pii]\n"
+             allow release \"{digest}\" sink pub_file plan 7 \"suppression\" coarser [month] [pii]\n\
+             allow release \"{digest}\" sink pub_stdout plan 7 \"suppression\" coarser [month] [pii]\n\
+             allow release \"{digest}\" sink pub_file plan 8 \"shuffle\" [pii]\n\
+             allow release \"{digest}\" sink pub_stdout plan 8 \"shuffle\" [pii]\n"
         ),
     )?;
 

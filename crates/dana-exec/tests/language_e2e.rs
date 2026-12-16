@@ -349,8 +349,10 @@ sink preview = stdout from cleared
 allow read file \"people.csv\" [pii]
 allow write file \"public_out.csv\" []
 allow export file \"public_out.csv\" []
-allow release \"{digest}\" \"suppression\" [pii]
-allow release \"{digest}\" \"shuffle\" [pii]
+allow release \"{digest}\" sink pub_csv plan 2 \"suppression\" [pii]
+allow release \"{digest}\" sink preview plan 2 \"suppression\" [pii]
+allow release \"{digest}\" sink pub_csv plan 3 \"shuffle\" [pii]
+allow release \"{digest}\" sink preview plan 3 \"shuffle\" [pii]
 "
     );
     fs::write(dir.path.join("dana.policy"), &approved_pol)?;
@@ -485,7 +487,9 @@ sink s_mem = stdout from part_mem
     fs::write(
         dir.path.join("partial.policy"),
         format!(
-            "allow read db App \"people\" [pii]\nallow release \"{part_digest}\" \"public_val\" [pii]\n"
+            "allow read db App \"people\" [pii]\n\
+             allow release \"{part_digest}\" sink s_col plan 1 \"public_val\" [pii]\n\
+             allow release \"{part_digest}\" sink s_mem plan 1 \"public_val\" [pii]\n"
         ),
     )?;
     let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dana")));
@@ -618,7 +622,7 @@ sink s = stdout from p
     };
     let secret_pol_res = parse_policy(
         format!(
-            "allow read file \"vault.csv\" [secret]\nallow release \"{sec_digest}\" \"bad\" [secret]\n"
+            "allow read file \"vault.csv\" [secret]\nallow release \"{sec_digest}\" sink s plan 1 \"bad\" [secret]\n"
         )
         .as_bytes(),
     );

@@ -703,7 +703,7 @@ sink preview = stdout from monthly
     let dig = hex(&pre_unit.digest);
     let approved_policy_src = format!(
         "allow read db Store \"orders\" [financial, pii]\n\
-         allow release \"{dig}\" \"suppression\" coarser [month] [pii]\n"
+         allow release \"{dig}\" sink preview plan 3 \"suppression\" coarser [month] [pii]\n"
     );
     let approved_policy = parse_policy(approved_policy_src.as_bytes())?;
     let supp_explained = explain_source(supp_src.as_bytes(), &approved_policy, Some(&lock))?;

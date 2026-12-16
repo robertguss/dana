@@ -354,13 +354,23 @@ pub(super) fn check_diagnostic(
                 _ => core(span),
             }
         }
-        NodeId::Plan(i) => plan_diagnostic(
-            &p.plans[i].1,
-            meta.plan_spans.get(i).copied(),
-            &checked.context,
-            &hex(&checked.digest),
-            &err,
-        ),
+        NodeId::Plan(i) => {
+            let consumers: BTreeSet<String> = p
+                .sinks
+                .iter()
+                .filter(|s| crate::ir::fixtures::plan_ancestors(p, s.plan).contains(&i))
+                .map(|s| s.name.clone())
+                .collect();
+            plan_diagnostic(
+                &p.plans[i].1,
+                i,
+                &consumers,
+                meta.plan_spans.get(i).copied(),
+                &checked.context,
+                &hex(&checked.digest),
+                &err,
+            )
+        }
         NodeId::Test(i) => Diagnostic::new(
             "E0301",
             meta.test_spans.get(i).copied(),

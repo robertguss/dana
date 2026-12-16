@@ -217,7 +217,11 @@ fn init_seminary_db(db_path: &Path) -> Result<(), Box<dyn Error>> {
             (4, 'd@example.org', 'Arts'),
             (5, 'e@example.org', 'Arts'),
             (6, 'f@example.org', 'Music'),
-            (7, 'g@example.org', 'History');
+            (7, 'g@example.org', 'Music'),
+            (8, 'h@example.org', 'Music'),
+            (9, 'i@example.org', 'History'),
+            (10, 'j@example.org', 'History'),
+            (11, 'k@example.org', 'History');
         INSERT INTO enrollments VALUES
             (11, 1, 3),
             (12, 1, 2),
@@ -226,7 +230,11 @@ fn init_seminary_db(db_path: &Path) -> Result<(), Box<dyn Error>> {
             (15, 4, 3),
             (16, 5, 3),
             (17, 6, 3),
-            (18, 7, 3);
+            (18, 7, 3),
+            (19, 8, 3),
+            (20, 9, 3),
+            (21, 10, 3),
+            (22, 11, 3);
         ",
     )?;
     Ok(())

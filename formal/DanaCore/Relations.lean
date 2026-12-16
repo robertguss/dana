@@ -131,11 +131,25 @@ def windowRows (t : TableTy) (ns : List String) (orders : List Order)
     let ordered := sorted.filterMap fun x => args[x.2]?
     return r ++ (← wins.zipIdx.mapM (windowValue ordered k rank))
 
+def complementPick (k hiddenCount hiddenSum : Nat)
+    (survivors : List (Nat × Nat × String)) (extra : List Nat) : List Nat :=
+  if hiddenCount ≥ 2 && hiddenSum ≥ k + hiddenCount - 1 then extra
+  else match survivors with
+  | [] => extra
+  | (idx, c, _) :: rest =>
+    complementPick k (hiddenCount + 1) (hiddenSum + c) rest (idx :: extra)
+
 def complement (k : Nat) (counts : List (Nat × String)) : List Bool :=
-  let failed := counts.filter (fun x => x.1 < k)
-  let survivors := counts.filter (fun x => x.1 ≥ k)
-  let smallest := (survivors.mergeSort (fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 ≤ b.2))).head?
-  counts.map fun x => x.1 < k || (failed.length == 1 && some x == smallest)
+  let indexed := counts.zipIdx.map fun ((c, key), idx) => (idx, c, key)
+  let failed := indexed.filter (fun x => x.2.1 < k)
+  if failed.isEmpty then counts.map (fun _ => false)
+  else
+    let hiddenCount := failed.length
+    let hiddenSum := failed.foldl (fun acc x => acc + x.2.1) 0
+    let survivors := (indexed.filter (fun x => x.2.1 ≥ k)).mergeSort
+      (fun a b => a.2.1 < b.2.1 || (a.2.1 == b.2.1 && a.2.2 ≤ b.2.2))
+    let extra := complementPick k hiddenCount hiddenSum survivors []
+    indexed.map fun (idx, c, _) => c < k || extra.contains idx
 
 def maskedValue (drop : Bool) (cols : Option (List String)) (aggs : List NamedAgg)
     (hide : String → Bool) (pair : Field × Value) : Value :=

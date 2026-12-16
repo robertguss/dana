@@ -253,6 +253,34 @@ impl<'a> Scanner<'a> {
         Err(HostError::new(self.line, "unterminated string literal"))
     }
 
+    pub(crate) fn read_nonneg_usize(&mut self) -> Result<usize, HostError> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        let Some(&first) = bytes.get(self.pos) else {
+            return Err(HostError::new(self.line, "expected non-negative integer"));
+        };
+        if !first.is_ascii_digit() {
+            return Err(HostError::new(self.line, "expected non-negative integer"));
+        }
+        self.pos += 1;
+        if first == b'0' {
+            if bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return Err(HostError::new(self.line, "leading zero in integer"));
+            }
+            return Ok(0);
+        }
+        while let Some(&b) = bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.src[start..self.pos]
+            .parse::<usize>()
+            .map_err(|_| HostError::new(self.line, "integer out of range"))
+    }
+
     pub(crate) fn read_pos_usize(&mut self) -> Result<usize, HostError> {
         let start = self.pos;
         let bytes = self.src.as_bytes();

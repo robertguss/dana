@@ -347,7 +347,7 @@ sink out = stdout from agg
     check_err(
         int_round,
         &format!(
-            "{base_pol}allow release \"{dig_ir}\" \"suppression\" coarser [exact] [pii]\nallow release \"{dig_ir}\" \"shuffle\" [pii]\n"
+            "{base_pol}allow release \"{dig_ir}\" sink out plan 3 \"suppression\" coarser [exact] [pii]\nallow release \"{dig_ir}\" sink out plan 4 \"shuffle\" [pii]\n"
         ),
         Some(lock_src),
         "E0201",
@@ -382,7 +382,7 @@ sink out = stdout from agg
     check_err(
         cell_coarser,
         &format!(
-            "{base_pol}allow release \"{dig_cc}\" \"suppression\" coarser [band] [pii]\nallow release \"{dig_cc}\" \"shuffle\" [pii]\n"
+            "{base_pol}allow release \"{dig_cc}\" sink out plan 6 \"suppression\" coarser [band] [pii]\nallow release \"{dig_cc}\" sink out plan 7 \"shuffle\" [pii]\n"
         ),
         Some(lock_src),
         "E0201",
@@ -536,11 +536,21 @@ allow export file \"internal.parquet\" [pii, ferpa]
 ";
     let u0 = check_ok(opt_src, opt_pol, Some(opt_lock))?;
     let dig = hex(&u0.digest);
+    let pub_anc = dana_core::ir::fixtures::plan_ancestors(&u0.program, u0.program.sinks[0].plan);
+    let find_op = |pred: fn(&dana_core::ir::Op) -> bool| {
+        pub_anc
+            .iter()
+            .copied()
+            .find(|&i| pred(&u0.program.plans[i].1))
+    };
+    let sup_idx = find_op(|op| matches!(op, dana_core::ir::Op::Groups(..))).ok_or("no sup")?;
+    let shuf_idx = find_op(|op| matches!(op, dana_core::ir::Op::Shuffle(..))).ok_or("no shuf")?;
     let approved_pol = format!(
-        "{opt_pol}allow release \"{dig}\" \"suppression\" coarser [month] [pii, ferpa]\nallow release \"{dig}\" \"shuffle\" [pii, ferpa]\n"
+        "{opt_pol}allow release \"{dig}\" sink pub_out plan {sup_idx} \"suppression\" coarser [month] [pii, ferpa]\nallow release \"{dig}\" sink pub_out plan {shuf_idx} \"shuffle\" [pii, ferpa]\n"
     );
     let u_ok = check_ok(opt_src, &approved_pol, Some(opt_lock))?;
     assert!(u_ok.program.sinks[0].ty.1.all().tags.is_empty());
+    assert!(!u_ok.program.sinks[1].ty.1.all().tags.is_empty());
 
     let comp_lock = "\
 database Db postgres

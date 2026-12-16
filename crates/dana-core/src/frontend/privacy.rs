@@ -4,10 +4,10 @@ use super::{
     lower::{LoweredProgram, PlanMeta},
 };
 use crate::{
-    host::policy::Policy,
+    host::policy::{Policy, ReleaseGrant, ReleaseTarget},
     ir::{
         Agg, Code, Context, Digest, Expr, Field, Op, Program, Win, Wire, check::CheckErr,
-        expr::annotate, hex, plan, sha256::sha256,
+        expr::annotate, fixtures::plan_ancestors, hex, plan, sha256::sha256,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,45 +87,140 @@ pub fn apply_releases(
     }
     grants_vec.sort_by_cached_key(Wire::render);
 
-    struct ActiveRelease<'a> {
-        grant: &'a crate::host::policy::ReleaseGrant,
-        matched_any: bool,
-        first_span: Option<super::Span>,
-        first_op: Option<Op>,
-        exercised_tags: BTreeSet<String>,
-        exercised_coarser: BTreeSet<String>,
+    let mut plan_consumers: Vec<BTreeSet<String>> = vec![BTreeSet::new(); program.plans.len()];
+    for s in &program.sinks {
+        for step in plan_ancestors(&program, s.plan) {
+            if let Some(slot) = plan_consumers.get_mut(step) {
+                slot.insert(s.name.clone());
+            }
+        }
     }
 
-    let mut active_releases: BTreeMap<String, ActiveRelease<'_>> = BTreeMap::new();
-    for ((d, reason), grant) in &policy.releases {
-        if d != &digest_hex {
+    struct PlanReleaseEntry<'a> {
+        sink: Option<String>,
+        reason: &'a str,
+        grant: &'a ReleaseGrant,
+    }
+
+    let mut per_plan_entries: BTreeMap<usize, Vec<PlanReleaseEntry<'_>>> = BTreeMap::new();
+    for (key, grant) in &policy.releases {
+        if key.digest != digest_hex {
             continue;
         }
         if grant.tags.is_empty() || grant.tags.contains("secret") {
             return Err(Diagnostic::new(
                 "E0201",
                 None,
-                format!("release approval for reason '{reason}' has empty or secret tags"),
+                format!(
+                    "release approval for reason '{}' has empty or secret tags",
+                    key.reason
+                ),
             ));
         }
-        if !grant.coarser.is_empty() && reason != "suppression" {
+        if !grant.coarser.is_empty() && key.reason != "suppression" {
             return Err(Diagnostic::new(
                 "E0201",
                 None,
                 "coarser domain release is only valid for suppression",
             ));
         }
-        active_releases.insert(
-            reason.clone(),
-            ActiveRelease {
+        let (plan_idx, sink_opt) = match &key.target {
+            ReleaseTarget::SinkPlan { sink, plan } => {
+                if !program.sinks.iter().any(|s| s.name == *sink) {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        None,
+                        format!("allow release references unknown sink '{sink}'"),
+                    ));
+                }
+                if *plan >= program.plans.len() {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        None,
+                        format!("allow release references out-of-range plan p{plan}"),
+                    ));
+                }
+                if !plan_consumers[*plan].contains(sink) {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        None,
+                        format!("allow release sink '{sink}' does not consume plan p{plan}"),
+                    ));
+                }
+                (*plan, Some(sink.clone()))
+            }
+            ReleaseTarget::UnattachedPlan(plan) => {
+                if *plan >= program.plans.len() {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        None,
+                        format!("allow release references out-of-range plan p{plan}"),
+                    ));
+                }
+                if !plan_consumers[*plan].is_empty() {
+                    let sinks: Vec<&str> =
+                        plan_consumers[*plan].iter().map(String::as_str).collect();
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        None,
+                        format!(
+                            "allow release for plan p{plan} must target every consuming sink [{}] using 'sink <name> plan {plan}'",
+                            sinks.join(", ")
+                        ),
+                    ));
+                }
+                (*plan, None)
+            }
+        };
+        if release_reason(&program.plans[plan_idx].1) != Some(key.reason.as_str()) {
+            return Err(Diagnostic::new(
+                "E0201",
+                lowered.meta.plan_spans.get(plan_idx).copied(),
+                format!(
+                    "allow release for plan p{plan_idx} has unmatched reason '{}'",
+                    key.reason
+                ),
+            ));
+        }
+        per_plan_entries
+            .entry(plan_idx)
+            .or_default()
+            .push(PlanReleaseEntry {
+                sink: sink_opt,
+                reason: key.reason.as_str(),
                 grant,
-                matched_any: false,
-                first_span: None,
-                first_op: None,
-                exercised_tags: BTreeSet::new(),
-                exercised_coarser: BTreeSet::new(),
-            },
-        );
+            });
+    }
+
+    let mut active_by_plan: BTreeMap<usize, (&str, &ReleaseGrant)> = BTreeMap::new();
+    for (&plan_idx, entries) in &per_plan_entries {
+        let first_reason = entries[0].reason;
+        let first_grant = entries[0].grant;
+        let mut approved_sinks = BTreeSet::new();
+        for entry in entries {
+            if entry.reason != first_reason || entry.grant != first_grant {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    lowered.meta.plan_spans.get(plan_idx).copied(),
+                    format!("conflicting allow release directives for shared plan p{plan_idx}"),
+                ));
+            }
+            if let Some(sink_name) = &entry.sink {
+                approved_sinks.insert(sink_name.clone());
+            }
+        }
+        for required_sink in &plan_consumers[plan_idx] {
+            if !approved_sinks.contains(required_sink) {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    lowered.meta.plan_spans.get(plan_idx).copied(),
+                    format!(
+                        "allow release for shared plan p{plan_idx} does not cover consuming sink '{required_sink}'"
+                    ),
+                ));
+            }
+        }
+        active_by_plan.insert(plan_idx, (first_reason, first_grant));
     }
 
     let mut ctx = Context {
@@ -137,7 +232,7 @@ pub fn apply_releases(
         coarser: Vec::new(),
     };
 
-    if !active_releases.is_empty() {
+    if !active_by_plan.is_empty() {
         for i in 0..program.plans.len() {
             let mut op = program.plans[i].1.clone();
             let span = lowered.meta.plan_spans.get(i).copied();
@@ -148,29 +243,19 @@ pub fn apply_releases(
                 })?;
             }
 
-            if let Some(reason) = release_reason(&op).map(str::to_owned)
-                && let Some(ar) = active_releases.get_mut(&reason)
-            {
-                ar.matched_any = true;
-                if ar.first_op.is_none() {
-                    ar.first_op = Some(op.clone());
-                }
-                if ar.first_span.is_none() {
-                    ar.first_span = span;
-                }
-
+            if let Some(&(reason, grant)) = active_by_plan.get(&i) {
                 let mut node_coarser: Vec<String> = Vec::new();
                 if matches!(op, Op::Groups(..)) {
-                    for col in &ar.grant.coarser {
+                    for col in &grant.coarser {
                         let mut probe_c = node_coarser.clone();
                         probe_c.push(col.clone());
                         probe_c.sort_by_cached_key(Wire::render);
                         let mut accepted = false;
-                        for tag in &ar.grant.tags {
+                        for tag in &grant.tags {
                             let mut probe_ctx = ctx.clone();
                             probe_ctx
                                 .approvals
-                                .push((i, reason.clone(), vec![tag.clone()]));
+                                .push((i, reason.to_owned(), vec![tag.clone()]));
                             probe_ctx.coarser.push((i, probe_c.clone()));
                             if plan::infer_with(&program, i, &op, Some(&probe_ctx)).is_ok() {
                                 accepted = true;
@@ -184,14 +269,14 @@ pub fn apply_releases(
                 }
 
                 let mut node_tags: Vec<String> = Vec::new();
-                for tag in &ar.grant.tags {
+                for tag in &grant.tags {
                     let mut probe_t = node_tags.clone();
                     probe_t.push(tag.clone());
                     probe_t.sort_by_cached_key(Wire::render);
                     let mut probe_ctx = ctx.clone();
                     probe_ctx
                         .approvals
-                        .push((i, reason.clone(), probe_t.clone()));
+                        .push((i, reason.to_owned(), probe_t.clone()));
                     if !node_coarser.is_empty() {
                         probe_ctx.coarser.push((i, node_coarser.clone()));
                     }
@@ -200,40 +285,28 @@ pub fn apply_releases(
                     }
                 }
 
-                if !node_tags.is_empty() {
-                    for t in &node_tags {
-                        ar.exercised_tags.insert(t.clone());
-                    }
-                    for c in &node_coarser {
-                        ar.exercised_coarser.insert(c.clone());
-                    }
-                    ctx.approvals.push((i, reason.clone(), node_tags));
-                    if !node_coarser.is_empty() {
-                        ctx.coarser.push((i, node_coarser));
-                    }
+                let exercised_tags: BTreeSet<String> = node_tags.iter().cloned().collect();
+                let exercised_coarser: BTreeSet<String> = node_coarser.iter().cloned().collect();
+                if exercised_tags != grant.tags || exercised_coarser != grant.coarser {
+                    return Err(release_err_diag(
+                        &op,
+                        i,
+                        &plan_consumers[i],
+                        span,
+                        &digest_hex,
+                    ));
+                }
+
+                ctx.approvals.push((i, reason.to_owned(), node_tags));
+                if !node_coarser.is_empty() {
+                    ctx.coarser.push((i, node_coarser));
                 }
             }
 
-            let ty = plan::infer_detailed(&program, i, &op, Some(&ctx))
-                .map_err(|err| plan_diagnostic(&op, span, &ctx, &digest_hex, &err))?;
+            let ty = plan::infer_detailed(&program, i, &op, Some(&ctx)).map_err(|err| {
+                plan_diagnostic(&op, i, &plan_consumers[i], span, &ctx, &digest_hex, &err)
+            })?;
             program.plans[i] = crate::ir::Plan(ty, op);
-        }
-    }
-
-    for (reason, ar) in &active_releases {
-        if !ar.matched_any {
-            return Err(Diagnostic::new(
-                "E0201",
-                None,
-                format!("allow release for current plan digest has unmatched reason '{reason}'"),
-            ));
-        }
-        if ar.exercised_tags != ar.grant.tags || ar.exercised_coarser != ar.grant.coarser {
-            let err_diag = match &ar.first_op {
-                Some(op) => release_err_diag(op, ar.first_span, &digest_hex),
-                None => Diagnostic::new("E0201", ar.first_span, "plan clearance check failed"),
-            };
-            return Err(err_diag);
         }
     }
 
@@ -251,6 +324,8 @@ pub fn apply_releases(
 
 pub(super) fn plan_diagnostic(
     op: &Op,
+    plan_idx: usize,
+    consumers: &BTreeSet<String>,
     span: Option<super::Span>,
     ctx: &Context,
     digest_hex: &str,
@@ -275,7 +350,9 @@ pub(super) fn plan_diagnostic(
             span,
             format!("pseudonymize key '{key}' is not authorized by allow secret in policy"),
         ),
-        (CheckErr::Core(Code::Denied), _) => release_err_diag(op, span, digest_hex),
+        (CheckErr::Core(Code::Denied), _) => {
+            release_err_diag(op, plan_idx, consumers, span, digest_hex)
+        }
         _ => Diagnostic::new(
             "E0203",
             span,
@@ -287,31 +364,50 @@ pub(super) fn plan_diagnostic(
     }
 }
 
-fn release_err_diag(op: &Op, span: Option<super::Span>, digest_hex: &str) -> Diagnostic {
+fn target_hint(plan_idx: usize, consumers: &BTreeSet<String>) -> String {
+    if consumers.is_empty() {
+        format!("plan {plan_idx}")
+    } else {
+        let parts: Vec<String> = consumers
+            .iter()
+            .map(|s| format!("sink {s} plan {plan_idx}"))
+            .collect();
+        parts.join(", ")
+    }
+}
+
+fn release_err_diag(
+    op: &Op,
+    plan_idx: usize,
+    consumers: &BTreeSet<String>,
+    span: Option<super::Span>,
+    digest_hex: &str,
+) -> Diagnostic {
+    let target = target_hint(plan_idx, consumers);
     match op {
         Op::Declassify(_, col, reason) => Diagnostic::new(
             "E0201",
             span,
             format!(
-                "declassify(.{col}, reason: \"{reason}\") lacks valid allow release approval on current plan digest {digest_hex}"
+                "declassify(.{col}, reason: \"{reason}\") at {target} lacks valid allow release approval on current plan digest {digest_hex}"
             ),
         ),
         Op::Groups(..) | Op::Cells(..) => Diagnostic::new(
             "E0201",
             span,
             format!(
-                "suppression clearance denied on plan digest {digest_hex} (requires blending aggregates and genuinely coarser grouping keys)"
+                "suppression clearance denied at {target} on plan digest {digest_hex} (requires blending aggregates and genuinely coarser grouping keys)"
             ),
         ),
         Op::Shuffle(_) => Diagnostic::new(
             "E0201",
             span,
-            format!("shuffle release approval denied on plan digest {digest_hex}"),
+            format!("shuffle release approval denied at {target} on plan digest {digest_hex}"),
         ),
         Op::Pseudonymize(..) => Diagnostic::new(
             "E0201",
             span,
-            format!("pseudonymize clearance denied on plan digest {digest_hex}"),
+            format!("pseudonymize clearance denied at {target} on plan digest {digest_hex}"),
         ),
         _ => Diagnostic::new("E0201", span, "plan clearance check failed"),
     }

@@ -213,7 +213,8 @@ pub(super) fn check_parameterized_templates<'a>(
             let span = scratch.meta.plan_spans.get(idx).copied();
             let op = &plan_node.1;
             if let Some(err) = template_policy_violation(op, &context) {
-                return Err(plan_diagnostic(op, span, &context, "", &err));
+                let empty = BTreeSet::new();
+                return Err(plan_diagnostic(op, idx, &empty, span, &context, "", &err));
             }
         }
     }
