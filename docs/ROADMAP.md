@@ -1,6 +1,6 @@
 # Dana Roadmap
 
-Current baseline: **`0.9.1-alpha`**. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
+Current baseline: **`0.9.2-alpha`**. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
 > **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
@@ -24,7 +24,7 @@ Highest trust-impact fixes first.
   - Classified post-check runtime failures via canonical error codes with host-path scrubbing in `eval/phase5_outputs.py` (`T14` reproduced as `duplicate_key`).
   - Added `Makefile` `check-env` skip warnings (Linux + macOS Homebrew Postgres binaries and `pyarrow.parquet`, wired into `oracle`, `check-phase3`, `check-phase4`, `check-phase5`) and `check-all-strict` target.
 
-### Phase 1 (`0.9.2-alpha`) — Aggressive Pruning & Code Consolidation *(implemented; awaiting cross-vendor review and human sign-off)*
+### Phase 1 (`0.9.2-alpha`) — Aggressive Pruning & Code Consolidation *(complete; cross-vendor review READY and human-approved)*
 Cut dead weight accumulated during Phase 1.5 and chronological slice delivery.
 
 - [x] **Prune `eval/` (-6.4k LOC / 46 files):** Deleted committed `eval/results/` logs (24 files), all 10 single-use `eval/agent_*.py` runners, `eval/agent_session.py`, `eval/chat_adapter.py`, `eval/heldout_free.py`, `eval/contract_filter.py`, the 3 hardcoded report parsers (`contract_report.py`, `destination_report.py`, `heldout_report.py`), and the 5 static-log `test_agent_*.py` CI gates (migrating their 4 unique live-module unit checks into `eval/phase5_guide_eval.py --unit-test`). Retained only the reusable synthetic output grader, fixtures, and Phase 4 review study scaffold (`12` files total).
