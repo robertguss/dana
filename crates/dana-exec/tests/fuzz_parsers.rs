@@ -10,21 +10,14 @@ use dana_core::ir::{
     Adapter, Base, ColGrain, Column as IrColumn, Field, Gen, Grain, Label, Risk, ScalarTy, Source,
     SourceTy, TableTy, Trust,
 };
-use dana_exec::db::sqlite::{stream_sqlite_source, verify_sqlite_table_lock};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{
+    SqliteConn, SqliteOpenMode, stream_sqlite_source, verify_sqlite_table_lock,
+};
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::compress::{CompressionKind, StreamDecoder};
 use dana_exec::formats::csv::stream_csv_source;
 use dana_exec::formats::json_io::{stream_json_array_source, stream_jsonl_source};
-use dana_exec::formats::parquet::decode::ColDecodeSpec;
-use dana_exec::formats::parquet::delta::{
-    decode_delta_binary_packed_values, decode_delta_byte_array_values,
-    decode_delta_length_byte_array_values,
-};
-use dana_exec::formats::parquet::reader::read_parquet_metadata;
-use dana_exec::formats::parquet::rle::decode_rle_hybrid;
-use dana_exec::formats::parquet::snappy::snappy_decompress;
-use dana_exec::formats::parquet::thrift::CompactReader;
+use dana_exec::formats::parquet::reader::{parquet_bytes, read_parquet_metadata};
 use dana_exec::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use parquet_test::read_parquet_fields;
 use std::error::Error;
@@ -299,24 +292,8 @@ fn fuzz_parquet_thrift_and_rle_decoders() -> Result<(), Box<dyn Error>> {
             buf[len - 8..len - 4].copy_from_slice(&(fl as u32).to_le_bytes());
             buf[len - 4..len].copy_from_slice(b"PAR1");
         }
-        let mut cur = Cursor::new(&buf);
-        let _ = read_parquet_metadata(&mut cur);
-        let _ = read_parquet_fields(&mut cur, &fields);
-
-        let mut cr1 = CompactReader::new(&buf);
-        let _ = cr1.read_file_metadata();
-        let mut cr2 = CompactReader::new(&buf);
-        let _ = cr2.read_page_header();
-
-        let bw = (rng.next_u64() % 35) as u8;
-        let count = (rng.next_u64() % 128) as usize;
-        let _ = decode_rle_hybrid(&buf, bw, count);
-        let _ = snappy_decompress(&buf, count, 64 * 1024);
-        let _ = decode_delta_binary_packed_values(ColDecodeSpec::Int32, &buf, count);
-        let _ = decode_delta_binary_packed_values(ColDecodeSpec::Int64, &buf, count);
-        let _ = decode_delta_length_byte_array_values(ColDecodeSpec::Bytes, &buf, count);
-        let _ = decode_delta_byte_array_values(ColDecodeSpec::Text, &buf, count);
-        let _ = decode_delta_byte_array_values(ColDecodeSpec::DecimalFixed(8, 2), &buf, count);
+        let _ = read_parquet_metadata(parquet_bytes(&buf));
+        let _ = read_parquet_fields(parquet_bytes(&buf), &fields);
     }
     Ok(())
 }

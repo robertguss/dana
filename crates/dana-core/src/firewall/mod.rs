@@ -198,12 +198,12 @@ pub fn extract_pg_uri_file_paths(uri: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
         if let Some((k, v)) = pair.split_once('=')
             && !v.is_empty()
         {
-            if k.eq_ignore_ascii_case("password_file") {
+            if k.eq_ignore_ascii_case("password_file") || k.eq_ignore_ascii_case("sslkey") {
                 let decoded = percent_decode_lossy(v);
                 if !decoded.is_empty() {
                     pw_paths.push(PathBuf::from(decoded));
                 }
-            } else if k.eq_ignore_ascii_case("sslrootcert") {
+            } else if k.eq_ignore_ascii_case("sslrootcert") || k.eq_ignore_ascii_case("sslcert") {
                 let decoded = percent_decode_lossy(v);
                 if !decoded.is_empty() {
                     cert_paths.push(PathBuf::from(decoded));

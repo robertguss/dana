@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::ffi::SecretBuf;
+use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::rel::eval_shuffle_checked;

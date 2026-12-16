@@ -8,8 +8,8 @@ use dana_core::ir::{
     TableTy, Trust, Value,
 };
 use dana_exec::db::postgres::PostgresClient;
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::db::{SqlParam, parse_postgres_uri};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::RunConfig;
 use dana_exec::runtime::dry_run::{
@@ -40,12 +40,12 @@ fn write_only_and_confidential_order_target_upsert_diff_withheld()
         let mut s = c.prepare("INSERT INTO src VALUES (?, ?)")?;
         s.bind_int64(1, 1)?;
         s.bind_text(2, "probe")?;
-        assert_eq!(s.step()?, StepResult::Done);
+        s.execute()?;
         for (id, v) in dst_rows {
             let mut d = c.prepare("INSERT INTO dst VALUES (?, ?)")?;
             d.bind_int64(1, *id)?;
             d.bind_text(2, v)?;
-            assert_eq!(d.step()?, StepResult::Done);
+            d.execute()?;
         }
         Ok(())
     };
@@ -230,13 +230,13 @@ fn non_null_sink_into_nullable_db_column_with_existing_null()
         let mut st = sq.prepare("INSERT INTO src VALUES (?, ?)")?;
         st.bind_int64(1, id)?;
         st.bind_text(2, bio)?;
-        assert_eq!(st.step()?, StepResult::Done);
+        st.execute()?;
     }
     {
         let mut st = sq.prepare("INSERT INTO dst VALUES (1, NULL)")?;
-        assert_eq!(st.step()?, StepResult::Done);
+        st.execute()?;
         let mut st2 = sq.prepare("INSERT INTO dst VALUES (2, 'same')")?;
-        assert_eq!(st2.step()?, StepResult::Done);
+        st2.execute()?;
     }
 
     let dana_src = r#"schema Note {

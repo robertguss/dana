@@ -185,6 +185,12 @@ pub fn generate_self_signed_cert(cert_path: &Path, key_path: &Path) -> Result<()
             "-subj",
             "/CN=localhost",
             "-addext",
+            "basicConstraints=critical,CA:FALSE",
+            "-addext",
+            "keyUsage=critical,digitalSignature,keyEncipherment",
+            "-addext",
+            "extendedKeyUsage=serverAuth",
+            "-addext",
             "subjectAltName=DNS:localhost,IP:127.0.0.1",
             "-keyout",
         ])

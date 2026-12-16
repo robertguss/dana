@@ -22,8 +22,8 @@ use dana_core::host::lock::{SchemaLock, parse_lock};
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Input, Record};
 use dana_exec::db::postgres::PostgresClient;
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::db::{SqlDialect, SqlParam, parse_postgres_uri};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
 use dana_exec::plan::{StepDecision, analyze_program};
 use helpers::{
     oracle_stdout_csv, run_live_both_modes, temp_dir, val_bool, val_dec, val_int, val_opt_int,

@@ -15,15 +15,14 @@ use dana_exec::db::postgres::PostgresClient;
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::formats::parquet::reader::{read_parquet_metadata, stream_parquet_source};
-use dana_exec::formats::parquet::thrift::CompressionCodec;
 use dana_exec::mcp::McpConfig;
 use dana_exec::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config};
 use dana_exec::runtime::explain::explain_source;
 use dana_exec::runtime::{RunConfig, run_with_config};
 use dana_exec::vm::batch::{ColumnBatch, batches_to_rows};
+use parquet::basic::Compression;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::BufReader;
 
 fn enrollment_verify_source() -> Source {
     Source {
@@ -269,16 +268,12 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert_mode(&root.join("reports"), 0o700)?;
     assert_mode(&pq_path, 0o600)?;
 
-    let mut meta_reader = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    let pq_meta = read_parquet_metadata(&mut meta_reader)?;
-    assert_eq!(pq_meta.num_rows, 3);
-    assert!(!pq_meta.row_groups.is_empty());
-    for rg in &pq_meta.row_groups {
-        for col in &rg.columns {
-            assert_eq!(
-                col.meta_data.as_ref().map(|m| m.codec),
-                Some(CompressionCodec::Zstd)
-            );
+    let pq_meta = read_parquet_metadata(File::open(&pq_path).map_err(|e| e.to_string())?)?;
+    assert_eq!(pq_meta.file_metadata().num_rows(), 3);
+    assert!(pq_meta.num_row_groups() > 0);
+    for rg in pq_meta.row_groups() {
+        for col in rg.columns() {
+            assert!(matches!(col.compression(), Compression::ZSTD(_)));
         }
     }
 
@@ -295,8 +290,12 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
         on_ok: &mut on_ok,
         on_bad: &mut on_bad,
     };
-    let mut br = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    stream_parquet_source(&mut br, &pq_source, None, &mut sinks)?;
+    stream_parquet_source(
+        File::open(&pq_path).map_err(|e| e.to_string())?,
+        &pq_source,
+        None,
+        &mut sinks,
+    )?;
     let pq_rows = batches_to_rows(&batches);
     assert_eq!(pq_rows.len(), 3);
     let actual: Vec<(Payload, Payload, Payload, Payload)> = pq_rows

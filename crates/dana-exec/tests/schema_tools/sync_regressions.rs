@@ -2,7 +2,7 @@
 
 use crate::temp::TempDir;
 use dana_core::host::lock::parse_lock;
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::runtime::schema_sync::{SchemaSyncConfig, run_schema_sync};
 use std::collections::BTreeMap;
 use std::error::Error;

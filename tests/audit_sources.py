@@ -1,35 +1,25 @@
 from pathlib import Path
-import hashlib
 import io
 import re
 import subprocess
 import tokenize
 import tomllib
 
-FFI_ALLOWLIST = {
-    Path("crates/dana-exec/src/ffi/sqlite.rs"),
-    Path("crates/dana-exec/src/ffi/zlib.rs"),
-    Path("crates/dana-exec/src/ffi/zstd.rs"),
-    Path("crates/dana-exec/src/ffi/crypto.rs"),
-    Path("crates/dana-exec/src/ffi/tls.rs"),
-}
-
-MOD_TREE_ROOTS = {
-    Path("crates/dana-exec/src/lib.rs"),
-    Path("crates/dana-exec/src/ffi/mod.rs"),
-}
-
 if Path("build.rs").exists() or Path("src").exists():
     raise SystemExit("Legacy root build.rs or src/ directory must not exist after workspace split")
 
-if Path("crates/dana-core/build.rs").exists():
-    raise SystemExit("crates/dana-core must not have a build.rs")
+if Path("crates/dana-core/build.rs").exists() or Path("crates/dana-exec/build.rs").exists():
+    raise SystemExit("Workspace crates must not have custom C build.rs scripts")
+
+if Path("crates/dana-exec/src/ffi").exists() or Path("third_party/sqlite").exists():
+    raise SystemExit("Legacy hand-rolled FFI or vendored SQLite amalgamation must not exist")
 
 for required in [
     Path("crates/dana-core/src/lib.rs"),
-    Path("crates/dana-exec/build.rs"),
-    *MOD_TREE_ROOTS,
-    *FFI_ALLOWLIST,
+    Path("crates/dana-exec/src/lib.rs"),
+    Path("supply-chain/config.toml"),
+    Path("supply-chain/audits.toml"),
+    Path("supply-chain/imports.lock"),
 ]:
     if not required.is_file():
         raise SystemExit(f"Missing required workspace file: {required}")
@@ -75,27 +65,18 @@ for language, paths in [("Rust", rust), ("Lean", lean)]:
             )
             if allow_attrs:
                 raise SystemExit(f"Forbidden #[allow] attribute in {path}")
+            if expect_attrs:
+                allowed_tls_dep = (
+                    path == Path("crates/dana-exec/src/db/postgres/tls.rs")
+                    and len(expect_attrs) == 1
+                    and "#[expect(deprecated," in compact
+                )
+                if not allowed_tls_dep:
+                    raise SystemExit(f"Unexpected #[expect] attribute in {path}")
             if cfg_lint_attrs:
                 raise SystemExit(f"Forbidden #[cfg_attr] lint/unsafe override in {path}")
-            if path in FFI_ALLOWLIST:
-                if not source.startswith("#![expect(\n    unsafe_code,"):
-                    raise SystemExit(f"Allowlisted FFI file missing #![expect(unsafe_code, ...)]: {path}")
-                if len(expect_attrs) != 1:
-                    raise SystemExit(f"Extra #[expect] attribute in {path}")
-            elif path in MOD_TREE_ROOTS:
-                if not source.startswith("#![deny(unsafe_code)]"):
-                    raise SystemExit(f"Module root must start with #![deny(unsafe_code)]: {path}")
-                if re.search(r"\b(fn|struct|enum|impl|trait|static|const)\b", source):
-                    raise SystemExit(f"Module root must declare modules/re-exports only: {path}")
-                if re.search(r"\bunsafe\b", source):
-                    raise SystemExit(f"Unexpected unsafe token in {path}")
-                if expect_attrs:
-                    raise SystemExit(f"Unexpected #[expect] attribute in {path}")
-            else:
-                if not source.startswith("#![forbid(unsafe_code)]"):
-                    raise SystemExit(f"Missing unsafe prohibition in {path}")
-                if expect_attrs:
-                    raise SystemExit(f"Unexpected #[expect] attribute in {path}")
+            if not source.startswith("#![forbid(unsafe_code)]"):
+                raise SystemExit(f"Missing unsafe prohibition in {path}")
         elif re.search(r"--|/-", source):
             raise SystemExit(f"Review comment in {path}")
     print(language, total)
@@ -122,6 +103,7 @@ for path in sorted(Path("grammar").glob("*")):
 
 for path in [
     Path("Cargo.toml"),
+    Path(".cargo/config.toml"),
     Path("crates/dana-core/Cargo.toml"),
     Path("crates/dana-exec/Cargo.toml"),
     Path("formal/lakefile.toml"),
@@ -203,12 +185,7 @@ exec_runtime_deps = {
     for k, v in collect_deps(exec_toml, ("dependencies", "build-dependencies")).items()
     if k != "dana-core"
 }
-exec_dev_deps = collect_deps(exec_toml, ("dev-dependencies",))
 if exec_runtime_deps:
-    if not (Path("supply-chain/config.toml").is_file() and Path("supply-chain/audits.toml").is_file()):
-        raise SystemExit(
-            f"Runtime/build dependencies in crates/dana-exec require cargo-vet supply-chain/: {sorted(exec_runtime_deps)}"
-        )
     vet_res = subprocess.run(["cargo", "vet", "--locked"], check=False)
     if vet_res.returncode != 0:
         raise SystemExit("cargo vet --locked failed for crates/dana-exec runtime dependencies")
@@ -221,27 +198,5 @@ if len(core_pkgs) != 1 or core_pkgs[0].get("dependencies") or "source" in core_p
     raise SystemExit("dana-core must have exactly one local entry with strictly zero dependencies in Cargo.lock")
 if len(exec_pkgs) != 1 or "source" in exec_pkgs[0]:
     raise SystemExit("dana-exec must have exactly one local entry in Cargo.lock")
-if not exec_runtime_deps and not exec_dev_deps:
-    if len(lock_pkgs) != 2:
-        raise SystemExit("Unexpected external crates in Cargo.lock")
-    if exec_pkgs[0].get("dependencies") != ["dana-core"]:
-        raise SystemExit("Unexpected dana-exec dependencies in Cargo.lock")
 
-sums_path = Path("third_party/sqlite/SHA256SUMS")
-if not sums_path.is_file():
-    raise SystemExit("Missing third_party/sqlite/SHA256SUMS")
-expected = {}
-for line in sums_path.read_text().splitlines():
-    stripped = line.strip()
-    if not stripped:
-        continue
-    digest, name = stripped.split()
-    expected[name] = digest.lower()
-for name in ["sqlite3.c", "sqlite3.h"]:
-    if name not in expected:
-        raise SystemExit(f"Missing {name} in {sums_path}")
-    actual = hashlib.sha256(Path("third_party/sqlite", name).read_bytes()).hexdigest()
-    if actual != expected[name]:
-        raise SystemExit(f"SHA-256 mismatch for third_party/sqlite/{name}")
-
-print("Source size, FFI boundary, zero-crate, SHA-256, and comment checks passed")
+print("Source size, zero-unsafe, zero-crate core, cargo-vet, and comment checks passed")

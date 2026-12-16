@@ -2,7 +2,7 @@
 
 use crate::temp::TempDir;
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::{RunConfig, run_with_config, run_with_config_opts};
 use dana_exec::vm::fixtures::run_tests;

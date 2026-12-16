@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use crate::ffi::SecretBuf;
 use crate::plan::PlanAnalysis;
+use crate::secret::SecretBuf;
 use crate::vm::agg::{HashAggregateState, SummaryResult};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::join_stream::{

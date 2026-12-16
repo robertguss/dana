@@ -7,18 +7,10 @@ mod temp;
 use common::EphemeralPostgres;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::{Policy, parse_policy};
-use dana_core::ir::sha256::{hmac_sha256, sha256};
 use dana_core::ir::{Base, Payload};
 use dana_exec::db::postgres::PostgresClient;
-use dana_exec::db::postgres::auth::{
-    base64_decode, base64_encode, parse_scram_server_first, scram_pbkdf2_hmac_sha256,
-    verify_scram_server_final,
-};
 use dana_exec::db::postgres::codec::{
     decode_binary_numeric, decode_pg_binary, decode_pg_text, oid,
-};
-use dana_exec::db::postgres::wire::{
-    parse_data_row, parse_error_response_sanitized, parse_param_description, parse_row_description,
 };
 use dana_exec::db::{SslMode, parse_postgres_uri, redact_uri_credentials};
 use dana_exec::formats::parquet::ParquetCompression;
@@ -92,75 +84,6 @@ fn uri_parsing_redaction_and_fail_closed_defaults() -> Result<(), Box<dyn std::e
 }
 
 #[test]
-fn scram_rfc7677_and_adversarial_wire_checks() -> Result<(), Box<dyn std::error::Error>> {
-    let client_nonce = "rOprNGfwEbeRWgbNEkqO";
-    let server_first =
-        "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
-    let (combined_nonce, salt, iterations) = parse_scram_server_first(server_first, client_nonce)?;
-    assert_eq!(iterations, 4096);
-    let salted = scram_pbkdf2_hmac_sha256(b"pencil", &salt, iterations);
-    let client_key = hmac_sha256(&salted, b"Client Key");
-    let stored_key = sha256(&client_key);
-    let client_first_bare = "n=user,r=rOprNGfwEbeRWgbNEkqO";
-    let client_final_no_proof = format!("c=biws,r={combined_nonce}");
-    let auth_msg = format!("{client_first_bare},{server_first},{client_final_no_proof}");
-    let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
-    let mut client_proof = [0u8; 32];
-    for i in 0..32 {
-        client_proof[i] = client_key[i] ^ client_sig[i];
-    }
-    assert_eq!(
-        base64_encode(&client_proof),
-        "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
-    );
-    let server_key = hmac_sha256(&salted, b"Server Key");
-    let expected_server_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
-    let server_final = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
-    verify_scram_server_final(server_final, &expected_server_sig)?;
-    assert!(
-        verify_scram_server_final(
-            "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            &expected_server_sig
-        )
-        .is_err()
-    );
-    assert!(
-        verify_scram_server_final(
-            &format!("{server_final},{server_final}"),
-            &expected_server_sig
-        )
-        .is_err()
-    );
-    assert!(
-        verify_scram_server_final(&format!("m=crit,{server_final}"), &expected_server_sig).is_err()
-    );
-
-    assert!(parse_scram_server_first("m=crit,r=abc123,s=AAAA,i=4096", "abc").is_err());
-    assert!(parse_scram_server_first("r=abc1,r=abc2,s=AAAA,i=4096", "abc").is_err());
-    assert!(parse_scram_server_first("r=abc1,s=,i=4096", "abc").is_err());
-    assert!(parse_scram_server_first("r=abc1,s=AAAA,i=100", "abc").is_err());
-    assert!(parse_scram_server_first("r=abc1,s=AAAA,i=600001", "abc").is_err());
-    assert!(parse_scram_server_first("r=wrongprefix,s=AAAA,i=4096", "abc").is_err());
-    assert!(parse_scram_server_first("r=abc\x01,s=AAAA,i=4096", "abc").is_err());
-
-    assert!(base64_decode("AA==AAAA").is_err());
-    assert!(base64_decode("AB==").is_err());
-    assert_eq!(base64_decode("YWJj")?, b"abc");
-
-    let mut err_frame = Vec::new();
-    err_frame.extend_from_slice(b"VERROR\0C42601\0MSecret table row leaked\0DKey=(42)\0\0");
-    let sanitized = parse_error_response_sanitized(&err_frame);
-    assert_eq!(sanitized, "PostgreSQL ERROR [SQLSTATE 42601]");
-    assert!(!sanitized.contains("Secret"));
-    assert!(!sanitized.contains("Key=(42)"));
-
-    assert!(parse_param_description(&[0, 0, 99]).is_err());
-    assert!(parse_row_description(&[0, 0, 99]).is_err());
-    assert!(parse_data_row(&[0, 0, 99]).is_err());
-    Ok(())
-}
-
-#[test]
 fn codec_adversarial_edge_cases() -> Result<(), Box<dyn std::error::Error>> {
     let huge_weight_numeric: [u8; 10] =
         [0x00, 0x01, 0x7F, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
@@ -211,8 +134,14 @@ fn codec_adversarial_edge_cases() -> Result<(), Box<dyn std::error::Error>> {
         Payload::Duration(2 * 86_400_000_000 + (3 * 3600 + 4 * 60 + 5) * 1_000_000 + 123_456)
     );
 
-    assert!(decode_pg_text(1042, b"abc ", "c", Base::Text).is_err());
-    assert!(decode_pg_binary(1042, b"abc ", "c", Base::Text).is_err());
+    assert_eq!(
+        decode_pg_text(oid::BPCHAR, b"abc ", "c", Base::Text)?,
+        Payload::Text("abc ".into())
+    );
+    assert_eq!(
+        decode_pg_binary(oid::BPCHAR, b"abc ", "c", Base::Text)?,
+        Payload::Text("abc ".into())
+    );
     assert_eq!(
         decode_pg_text(oid::INT2, b"-32768", "s", Base::Int)?,
         Payload::Int(-32768)

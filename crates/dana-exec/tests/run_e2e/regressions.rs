@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{TempDir, assert_err, assert_ok, run_cmd};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use std::error::Error;
 use std::fs;
 
@@ -416,9 +416,9 @@ sink out = stdout from u
 
     let db_path = dir.path.join("before_trust.db");
     {
-        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+        let conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
             db_path.to_str().ok_or("utf8")?,
-            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+            dana_exec::db::sqlite::SqliteOpenMode::ReadWriteCreate,
         )?;
         conn.execute_batch(
             "CREATE TABLE dst (id INTEGER PRIMARY KEY NOT NULL, bio TEXT NOT NULL);
@@ -602,9 +602,9 @@ sink out = stdout from p
 
     let extra_uk_db = dir.path.join("extra_uk.db");
     {
-        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+        let conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
             extra_uk_db.to_str().ok_or("utf8")?,
-            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+            dana_exec::db::sqlite::SqliteOpenMode::ReadWriteCreate,
         )?;
         conn.execute_batch(
             "CREATE TABLE src (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);
@@ -651,9 +651,9 @@ sink out = db_upsert(Store, "dst", key: .id, allows: []) from s
 
     let view_alias_db = dir.path.join("view_alias.db");
     {
-        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+        let conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
             view_alias_db.to_str().ok_or("utf8")?,
-            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+            dana_exec::db::sqlite::SqliteOpenMode::ReadWriteCreate,
         )?;
         conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL);

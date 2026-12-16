@@ -4,7 +4,6 @@
 mod render;
 
 use crate::db::DbBinding;
-use crate::ffi::SecretBuf;
 use crate::formats::fs_safe::{FileIdentity, HostFs};
 use crate::formats::{ExactKeySet, StreamSinks, encode_payload_key};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
@@ -17,6 +16,7 @@ use crate::runtime::preflight::{
 use crate::runtime::{
     build_operator_secret_rules, redact_operator_diagnostic_with, redact_operator_error_with,
 };
+use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};

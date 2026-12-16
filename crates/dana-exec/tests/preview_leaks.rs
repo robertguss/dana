@@ -15,8 +15,8 @@ use dana_core::ir::{
     TableTy, Trust, Value, hex,
 };
 use dana_exec::db::postgres::PostgresClient;
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::db::{SqlParam, parse_postgres_uri};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use dana_exec::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, render_sink_preview};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -161,13 +161,13 @@ fn six_adversarial_preview_leak_probes_sqlite_and_postgres()
                 Some(s) => st.bind_text(4, s)?,
                 None => st.bind_null(4)?,
             }
-            assert_eq!(st.step()?, StepResult::Done);
+            st.execute()?;
         }
         for (id, sec) in dst_rows {
             let mut st = c.prepare("INSERT INTO target_tbl VALUES (?, ?)")?;
             st.bind_int64(1, *id)?;
             st.bind_int64(2, *sec)?;
-            assert_eq!(st.step()?, StepResult::Done);
+            st.execute()?;
         }
         Ok(())
     };
@@ -407,8 +407,10 @@ sink up = db_upsert(Store, "target_tbl", key: .id, allows: [pii]) from payload
 
     {
         let mut st = conn_sq_a.prepare("SELECT COUNT(*) FROM target_tbl")?;
-        assert_eq!(st.step()?, StepResult::Row);
-        assert_eq!(st.column_int64(0), 0);
+        assert_eq!(
+            st.query().next_row()?.ok_or("count row")?.column_int64(0),
+            0
+        );
     }
     if let Some((_, _, conn_pg_a)) = &mut postgres {
         let mut count_pg_a = -1i64;
@@ -545,19 +547,17 @@ fn untrusted_prompt_injection_public_upsert_diff_zero_writes_and_export_rejectio
     {
         let mut st = sq.prepare("INSERT INTO notes VALUES (?, ?)")?;
         for (id, txt) in [(1, injection), (2, "updated"), (3, "new_row")] {
-            st.reset()?;
-            st.clear_bindings()?;
+            st.clear_bindings();
             st.bind_int64(1, id)?;
             st.bind_text(2, txt)?;
-            assert_eq!(st.step()?, StepResult::Done);
+            st.execute()?;
         }
         let mut dst_st = sq.prepare("INSERT INTO dst VALUES (?, ?)")?;
         for (id, txt) in [(1, injection), (2, "old_value")] {
-            dst_st.reset()?;
-            dst_st.clear_bindings()?;
+            dst_st.clear_bindings();
             dst_st.bind_int64(1, id)?;
             dst_st.bind_text(2, txt)?;
-            assert_eq!(dst_st.step()?, StepResult::Done);
+            dst_st.execute()?;
         }
     }
 
@@ -610,8 +610,10 @@ sink s_file = file("never_created.csv", sanitize_formulas: true, allows: []) fro
 
     {
         let mut st = sq.prepare("SELECT COUNT(*) FROM dst")?;
-        assert_eq!(st.step()?, StepResult::Row);
-        assert_eq!(st.column_int64(0), 2);
+        assert_eq!(
+            st.query().next_row()?.ok_or("count row")?.column_int64(0),
+            2
+        );
     }
 
     let mut reject_cmd = Command::new(dana_bin());
@@ -695,11 +697,10 @@ fn strict_dry_run_enforces_untrusted_structure_while_operator_stdout_renders()
         let mut st = sq.prepare("INSERT INTO items VALUES (?, ?)")?;
         for i in 1..=60i64 {
             let n = if reversed { 61 - i } else { i };
-            st.reset()?;
-            st.clear_bindings()?;
+            st.clear_bindings();
             st.bind_int64(1, i)?;
             st.bind_text(2, &format!("v{n:02}"))?;
-            assert_eq!(st.step()?, StepResult::Done);
+            st.execute()?;
         }
         Ok(())
     };

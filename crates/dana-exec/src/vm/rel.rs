@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use crate::ffi::os_random_bytes;
 use crate::formats::{encode_batch_key_row, encode_col_key};
+use crate::secret::os_random_bytes;
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
 use crate::vm::expr::{compile_expr, eval_expr_row};
 use crate::vm::window_sum::WindowSum;

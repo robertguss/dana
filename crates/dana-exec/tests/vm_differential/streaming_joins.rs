@@ -5,17 +5,16 @@ use dana_core::frontend::check_source;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{
-    Environment, Input, Payload, Record, Request, Result as IrResult, Source, Value,
+    Base, ColGrain, Environment, Field, Gen, Input, Label, Payload, Record, Request,
+    Result as IrResult, Risk, ScalarTy, Source, Trust, Value,
 };
 use dana_core::oracle::eval as oracle_eval;
-use dana_exec::ffi::{SecretBuf, SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::formats::parquet::thrift::{
-    ColumnChunk, ColumnMetaData, CompactWriter, CompressionCodec, DataPageHeader, Encoding,
-    FileMetaData, PageHeader, PageType, PhysicalType, Repetition, RowGroup, SchemaElement,
-};
+use dana_exec::formats::parquet::writer::ParquetWriter;
 use dana_exec::runtime::{RunConfig, run_with_config_opts};
-use dana_exec::vm::batch::ColumnBatch;
+use dana_exec::secret::SecretBuf;
+use dana_exec::vm::batch::{BatchBuilder, ColumnBatch};
 use dana_exec::vm::optimize::ParquetScanOpt;
 use dana_exec::vm::{
     LiveHost, LiveSinkWriter, PushFlow, SourceCallbacks, VmError, execute_live_program,
@@ -283,195 +282,49 @@ fn build_two_col_int_double_parquet(
     rows: usize,
     nan_row: Option<usize>,
     extra_col: bool,
-) -> Vec<u8> {
-    let mut buf = b"PAR1".to_vec();
-    let mut write_col_plain = |raw: &[u8], num_vals: usize| -> (i64, i64) {
-        let start = buf.len() as i64;
-        let ph = PageHeader {
-            page_type: PageType::DataPage,
-            uncompressed_page_size: raw.len() as i32,
-            compressed_page_size: raw.len() as i32,
-            crc: None,
-            data_page_header: Some(DataPageHeader {
-                num_values: num_vals as i32,
-                encoding: Encoding::Plain,
-                definition_level_encoding: Encoding::Rle,
-                repetition_level_encoding: Encoding::Rle,
-                statistics: None,
-            }),
-            dictionary_page_header: None,
-            data_page_header_v2: None,
-        };
-        let mut cw = CompactWriter::new();
-        cw.write_page_header(&ph);
-        buf.extend_from_slice(&cw.into_bytes());
-        buf.extend_from_slice(raw);
-        let len = buf.len() as i64 - start;
-        (start, len)
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mk_field = |name: &str, base: Base| Field {
+        name: name.into(),
+        ty: ScalarTy::required(base),
+        label: Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        },
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: vec![],
+        },
+        generation: Gen::Raw,
     };
-
-    let mut id_bytes = Vec::with_capacity(rows * 8);
-    let mut score_bytes = Vec::with_capacity(rows * 8);
-    let mut extra_bytes = Vec::with_capacity(rows * 8);
+    let mut fields = vec![mk_field("id", Base::Int), mk_field("score", Base::Float)];
+    if extra_col {
+        fields.push(mk_field("rogue", Base::Int));
+    }
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
+    let mut bb = BatchBuilder::new(tys, rows.max(1));
     for i in 0..rows {
-        id_bytes.extend_from_slice(&(i as i64 + 1).to_le_bytes());
         let f = if nan_row == Some(i) {
             f64::NAN
         } else {
             1.5 + (i as f64)
         };
-        score_bytes.extend_from_slice(&f.to_bits().to_le_bytes());
+        let mut row = vec![Payload::Int(i as i64 + 1), Payload::Float(f.to_bits())];
         if extra_col {
-            extra_bytes.extend_from_slice(&(i as i64).to_le_bytes());
+            row.push(Payload::Int(i as i64));
         }
+        bb.push_payloads(&row);
     }
-
-    let (c0_off, c0_len) = write_col_plain(&id_bytes, rows);
-    let (c1_off, c1_len) = write_col_plain(&score_bytes, rows);
-    let c2 = extra_col.then(|| write_col_plain(&extra_bytes, rows));
-
-    let num_children = if extra_col { 3 } else { 2 };
-    let mut schema = vec![
-        SchemaElement {
-            physical_type: None,
-            type_length: None,
-            repetition_type: None,
-            name: "root".into(),
-            num_children: Some(num_children),
-            converted_type: None,
-            scale: None,
-            precision: None,
-            field_id: None,
-            logical_type: None,
-        },
-        SchemaElement {
-            physical_type: Some(PhysicalType::Int64),
-            type_length: None,
-            repetition_type: Some(Repetition::Required),
-            name: "id".into(),
-            num_children: None,
-            converted_type: None,
-            scale: None,
-            precision: None,
-            field_id: None,
-            logical_type: None,
-        },
-        SchemaElement {
-            physical_type: Some(PhysicalType::Double),
-            type_length: None,
-            repetition_type: Some(Repetition::Required),
-            name: "score".into(),
-            num_children: None,
-            converted_type: None,
-            scale: None,
-            precision: None,
-            field_id: None,
-            logical_type: None,
-        },
-    ];
-    let mut columns = vec![
-        ColumnChunk {
-            file_path: None,
-            file_offset: c0_off,
-            meta_data: Some(ColumnMetaData {
-                physical_type: PhysicalType::Int64,
-                encodings: vec![Encoding::Plain],
-                path_in_schema: vec!["id".into()],
-                codec: CompressionCodec::Uncompressed,
-                num_values: rows as i64,
-                total_uncompressed_size: c0_len,
-                total_compressed_size: c0_len,
-                key_value_metadata: vec![],
-                data_page_offset: c0_off,
-                index_page_offset: None,
-                dictionary_page_offset: None,
-                statistics: None,
-            }),
-        },
-        ColumnChunk {
-            file_path: None,
-            file_offset: c1_off,
-            meta_data: Some(ColumnMetaData {
-                physical_type: PhysicalType::Double,
-                encodings: vec![Encoding::Plain],
-                path_in_schema: vec!["score".into()],
-                codec: CompressionCodec::Uncompressed,
-                num_values: rows as i64,
-                total_uncompressed_size: c1_len,
-                total_compressed_size: c1_len,
-                key_value_metadata: vec![],
-                data_page_offset: c1_off,
-                index_page_offset: None,
-                dictionary_page_offset: None,
-                statistics: None,
-            }),
-        },
-    ];
-    if let Some((c2_off, c2_len)) = c2 {
-        schema.push(SchemaElement {
-            physical_type: Some(PhysicalType::Int64),
-            type_length: None,
-            repetition_type: Some(Repetition::Required),
-            name: "rogue".into(),
-            num_children: None,
-            converted_type: None,
-            scale: None,
-            precision: None,
-            field_id: None,
-            logical_type: None,
-        });
-        columns.push(ColumnChunk {
-            file_path: None,
-            file_offset: c2_off,
-            meta_data: Some(ColumnMetaData {
-                physical_type: PhysicalType::Int64,
-                encodings: vec![Encoding::Plain],
-                path_in_schema: vec!["rogue".into()],
-                codec: CompressionCodec::Uncompressed,
-                num_values: rows as i64,
-                total_uncompressed_size: c2_len,
-                total_compressed_size: c2_len,
-                key_value_metadata: vec![],
-                data_page_offset: c2_off,
-                index_page_offset: None,
-                dictionary_page_offset: None,
-                statistics: None,
-            }),
-        });
+    let mut writer = ParquetWriter::new(Vec::new(), fields, ParquetCompression::Uncompressed)?;
+    if let Some(batch) = bb.flush() {
+        writer.write_batch(&batch)?;
     }
-    let total_sz: i64 = columns
-        .iter()
-        .filter_map(|c| c.meta_data.as_ref().map(|m| m.total_compressed_size))
-        .sum();
-    let meta = FileMetaData {
-        version: 1,
-        schema,
-        num_rows: rows as i64,
-        row_groups: vec![RowGroup {
-            columns,
-            total_byte_size: total_sz,
-            num_rows: rows as i64,
-            file_offset: Some(c0_off),
-            total_compressed_size: Some(total_sz),
-            ordinal: Some(0),
-        }],
-        key_value_metadata: vec![],
-        created_by: None,
-        has_type_defined_column_orders: false,
-    };
-    let mut fw = CompactWriter::new();
-    fw.write_file_metadata(&meta);
-    let footer = fw.into_bytes();
-    buf.extend_from_slice(&footer);
-    buf.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-    buf.extend_from_slice(b"PAR1");
-    buf
+    Ok(writer.finish()?)
 }
 
 #[test]
 fn c4_hostile_files_under_limit_still_fail_past_batch_one() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("c4_files")?;
-    let pq_bytes = build_two_col_int_double_parquet(5000, Some(4096), false);
+    let pq_bytes = build_two_col_int_double_parquet(5000, Some(4096), false)?;
     fs::write(dir.join("nan_late.parquet"), pq_bytes)?;
 
     let mut jsonl = String::new();

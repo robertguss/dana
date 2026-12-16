@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use crate::ffi::SecretBuf;
 use crate::formats::ExactKeySet;
+use crate::secret::SecretBuf;
 use crate::vm::agg::{HashAggregateState, SummaryResult};
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnBuilder};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row, eval_filter_mask};

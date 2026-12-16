@@ -10,8 +10,8 @@ use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Input, Record};
 use dana_exec::db::postgres::PostgresClient;
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::db::{SqlDialect, parse_postgres_uri};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
 use dana_exec::plan::{StepDecision, analyze_program};
 use dana_exec::runtime::{RunConfig, run_with_config_opts};
 use std::collections::BTreeMap;
@@ -455,8 +455,9 @@ sink w = db_upsert(Store, "out_tbl", key: .id, allows: []) from p"#;
     let mut sq_cnt = 0i64;
     {
         let mut stmt = sq.prepare("SELECT COUNT(*) FROM out_tbl WHERE m = '2026-03-01'")?;
-        if stmt.step()? == dana_exec::ffi::StepResult::Row {
-            sq_cnt = stmt.column_int64(0);
+        let mut rows = stmt.query();
+        if let Some(row) = rows.next_row()? {
+            sq_cnt = row.column_int64(0);
         }
     }
     assert_eq!(sq_cnt, 2);

@@ -8,6 +8,13 @@ use crate::formats::{
 use dana_core::host::lock::NativeType;
 use dana_core::ir::{Base, Payload, ScalarTy};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgFieldDesc {
+    pub name: String,
+    pub type_oid: u32,
+    pub format_code: i16,
+}
+
 pub mod oid {
     pub const BOOL: u32 = 16;
     pub const BYTEA: u32 = 17;
@@ -17,8 +24,10 @@ pub mod oid {
     pub const INT2: u32 = 21;
     pub const INT4: u32 = 23;
     pub const TEXT: u32 = 25;
+    pub const OID: u32 = 26;
     pub const FLOAT4: u32 = 700;
     pub const FLOAT8: u32 = 701;
+    pub const BPCHAR: u32 = 1042;
     pub const VARCHAR: u32 = 1043;
     pub const DATE: u32 = 1082;
     pub const TIMESTAMP: u32 = 1114;
@@ -67,6 +76,7 @@ pub fn oid_matches_native_type(type_oid: u32, nt: NativeType) -> bool {
         NativeType::Boolean => type_oid == oid::BOOL,
         NativeType::Text => matches!(type_oid, oid::TEXT | oid::VARCHAR),
         NativeType::TextSized(_) => type_oid == oid::VARCHAR,
+        NativeType::Bpchar | NativeType::BpcharSized(_) => type_oid == oid::BPCHAR,
         NativeType::Uuid => type_oid == oid::UUID,
         NativeType::Bytea => type_oid == oid::BYTEA,
         NativeType::Blob => false,
@@ -88,6 +98,7 @@ pub fn native_type_from_pg_oid(type_oid: u32) -> Option<NativeType> {
         oid::FLOAT4 => Some(NativeType::Real),
         oid::BOOL => Some(NativeType::Boolean),
         oid::TEXT | oid::VARCHAR => Some(NativeType::Text),
+        oid::BPCHAR => Some(NativeType::Bpchar),
         oid::UUID => Some(NativeType::Uuid),
         oid::BYTEA => Some(NativeType::Bytea),
         oid::DATE => Some(NativeType::Date),
@@ -113,7 +124,7 @@ pub fn oid_compatible_with_base(type_oid: u32, base: Base) -> bool {
         ),
         Base::Text => matches!(
             type_oid,
-            oid::TEXT | oid::VARCHAR | oid::CHAR | oid::NAME | oid::UUID
+            oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::CHAR | oid::NAME | oid::UUID
         ),
         Base::Bytes => type_oid == oid::BYTEA,
         Base::Date => type_oid == oid::DATE,
@@ -133,7 +144,10 @@ pub fn pg_binary_supported(type_oid: u32, base: Base) -> bool {
                 oid::NUMERIC | oid::INT2 | oid::INT4 | oid::INT8,
                 Base::Decimal
             )
-            | (oid::TEXT | oid::VARCHAR | oid::UUID, Base::Text)
+            | (
+                oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::UUID,
+                Base::Text
+            )
             | (oid::BYTEA, Base::Bytes)
             | (oid::DATE, Base::Date)
             | (oid::TIMESTAMPTZ | oid::TIMESTAMP, Base::Timestamp)
@@ -274,7 +288,26 @@ pub fn decode_pg_binary(
             let f = f64::from_be_bytes(arr);
             normalize_float(f, col_name)
         }
-        (oid::TEXT | oid::VARCHAR | oid::CHAR | oid::NAME, Base::Text) => {
+        (oid::INT2, Base::Float) => {
+            let arr: [u8; 2] = bytes.try_into().map_err(|_| invalid())?;
+            normalize_float(f64::from(i16::from_be_bytes(arr)), col_name)
+        }
+        (oid::INT4, Base::Float) => {
+            let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
+            normalize_float(f64::from(i32::from_be_bytes(arr)), col_name)
+        }
+        (oid::INT8, Base::Float) => {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_| invalid())?;
+            let i = i64::from_be_bytes(arr);
+            let f = i as f64;
+            if (f as i128) != i128::from(i) {
+                return Err(format!(
+                    "PostgreSQL integer in Float column '{col_name}' is not exact in binary64"
+                ));
+            }
+            normalize_float(f, col_name)
+        }
+        (oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::CHAR | oid::NAME, Base::Text) => {
             let s = std::str::from_utf8(bytes).map_err(|_| invalid())?;
             Ok(Payload::Text(s.to_owned()))
         }

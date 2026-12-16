@@ -325,8 +325,8 @@ fn extra_columns_csv_tsv_json_jsonl_and_parquet() -> Result<(), Box<dyn Error>> 
             on_ok: &mut on_ok,
             on_bad: &mut on_bad,
         };
-        let mut rf = fs::File::open(&pq_path).map_err(|e| e.to_string())?;
-        stream_parquet_source(&mut rf, &src, proj, &mut sinks)?;
+        let rf = fs::File::open(&pq_path).map_err(|e| e.to_string())?;
+        stream_parquet_source(rf, &src, proj, &mut sinks)?;
         let ok_rows = batches_to_rows(&ok_b)
             .into_iter()
             .map(|r| r.into_iter().map(|v| v.1).collect())

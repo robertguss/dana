@@ -34,8 +34,16 @@ jobs:
           name: danacore
           path: formal/.lake/build/bin
       - run: chmod +x formal/.lake/build/bin/danacore
-      - run: sudo apt-get update && sudo apt-get install -y bison gcc clang gzip libzstd-dev zlib1g-dev libssl-dev pkg-config postgresql openssl python3-venv sqlite3 unzip zstd
+      - run: sudo apt-get update && sudo apt-get install -y bison gcc clang gzip postgresql openssl python3-venv sqlite3 unzip zstd
       - run: rustup component add clippy rustfmt
+      - name: Install cargo-vet
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --output cargo-vet.tar.xz https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz
+          tar -xf cargo-vet.tar.xz
+          mkdir -p "$HOME/.cargo/bin"
+          cp cargo-vet-x86_64-unknown-linux-gnu/cargo-vet "$HOME/.cargo/bin/cargo-vet"
+          cargo vet --version
       - name: Install Parquet interoperability tools
         run: |
           cd "$RUNNER_TEMP"
@@ -65,7 +73,7 @@ jobs:
       DANA_REQUIRE_BISON: '1'
     steps:
       - uses: actions/checkout@v4
-      - run: brew install bison zstd openssl@3 pkg-config
+      - run: brew install bison
       - run: make grammar CC=clang
       - run: cargo test --locked -p dana-core --lib --test frontend_grammar
       - run: cargo test --locked -p dana-exec --lib --test mcp_firewall --test preview_leaks --test dos_regressions --test run_e2e

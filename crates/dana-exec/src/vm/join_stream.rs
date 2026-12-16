@@ -460,7 +460,7 @@ fn topo_sort_schedule(adj: &BTreeMap<SchedNode, BTreeSet<SchedNode>>) -> Vec<Exe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::SecretBuf;
+    use crate::secret::SecretBuf;
     use crate::vm::batch::ColumnBatch;
     use crate::vm::live::execute_live_program;
     use crate::vm::optimize::ParquetScanOpt;

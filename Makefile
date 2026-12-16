@@ -83,7 +83,7 @@ check-phase3: lean-bin check-env
 	cargo fmt --all -- --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
-	cargo test --locked -p dana-exec --test ffi_smoke
+	cargo test --locked -p dana-exec --test adapter_smoke
 	cargo test --locked -p dana-exec --test codec_interop
 	cargo test --locked -p dana-exec --test fuzz_parsers
 	cargo test --locked -p dana-exec --test vm_differential

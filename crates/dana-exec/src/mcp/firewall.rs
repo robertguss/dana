@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::db::parse_postgres_uri;
-use crate::ffi::{SecretBuf, cleanse};
 use crate::formats::fs_safe::read_private_secret_file;
+use crate::secret::{SecretBuf, cleanse};
 use dana_core::firewall::{
     FirewallRules, extract_raw_uri_password, is_postgres_uri, strip_trailing_slashes,
 };

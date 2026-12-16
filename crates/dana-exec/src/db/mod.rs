@@ -2,11 +2,12 @@
 
 pub mod postgres;
 pub mod sqlite;
+mod sqlite_conn;
 pub mod sqlite_ext;
 mod sqlite_lock;
 
-use crate::ffi::SecretBuf;
 use crate::formats::fs_safe::{FileIdentity, read_private_secret_file};
+use crate::secret::SecretBuf;
 use dana_core::firewall::hex_nibble;
 pub use dana_core::firewall::{is_postgres_uri, redact_uri_credentials};
 use dana_core::ir::Payload;
@@ -87,6 +88,27 @@ impl SslMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PgChannelBinding {
+    Disable,
+    #[default]
+    Prefer,
+    Require,
+}
+
+impl PgChannelBinding {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "disable" => Ok(Self::Disable),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            other => Err(format!(
+                "unsupported channel_binding '{other}' (expected disable, prefer, or require)"
+            )),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PostgresUri {
     pub host: String,
@@ -97,6 +119,10 @@ pub struct PostgresUri {
     pub database: String,
     pub sslmode: SslMode,
     pub sslrootcert: Option<String>,
+    pub sslcert: Option<String>,
+    pub sslkey: Option<Rc<SecretBuf>>,
+    pub sslkey_file_identity: Option<(PathBuf, FileIdentity)>,
+    pub channel_binding: PgChannelBinding,
     pub search_path: Option<String>,
     pub connect_timeout_secs: Option<u64>,
     pub io_timeout_secs: Option<u64>,
@@ -109,6 +135,11 @@ impl PartialEq for PostgresUri {
             (None, None) => true,
             _ => false,
         };
+        let key_eq = match (&self.sslkey, &other.sslkey) {
+            (Some(a), Some(b)) => a.as_bytes() == b.as_bytes(),
+            (None, None) => true,
+            _ => false,
+        };
         self.host == other.host
             && self.port == other.port
             && self.user == other.user
@@ -116,6 +147,9 @@ impl PartialEq for PostgresUri {
             && self.database == other.database
             && self.sslmode == other.sslmode
             && self.sslrootcert == other.sslrootcert
+            && self.sslcert == other.sslcert
+            && key_eq
+            && self.channel_binding == other.channel_binding
             && self.search_path == other.search_path
             && self.connect_timeout_secs == other.connect_timeout_secs
             && self.io_timeout_secs == other.io_timeout_secs
@@ -137,6 +171,9 @@ impl fmt::Debug for PostgresUri {
             .field("database", &self.database)
             .field("sslmode", &self.sslmode)
             .field("sslrootcert", &self.sslrootcert)
+            .field("sslcert", &self.sslcert)
+            .field("sslkey", &self.sslkey.as_ref().map(|_| "[REDACTED:secret]"))
+            .field("channel_binding", &self.channel_binding)
             .field("search_path", &self.search_path)
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field("io_timeout_secs", &self.io_timeout_secs)
@@ -147,7 +184,7 @@ impl fmt::Debug for PostgresUri {
 #[derive(Clone, Debug)]
 pub enum DbBinding {
     SqlitePath(PathBuf),
-    PostgresUri(PostgresUri),
+    PostgresUri(Box<PostgresUri>),
 }
 
 pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
@@ -204,6 +241,9 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
 
     let mut sslmode = SslMode::VerifyFull;
     let mut sslrootcert: Option<String> = None;
+    let mut sslcert: Option<String> = None;
+    let mut sslkey_path: Option<PathBuf> = None;
+    let mut channel_binding = PgChannelBinding::Prefer;
     let mut search_path: Option<String> = None;
     let mut connect_timeout_secs: Option<u64> = None;
     let mut io_timeout_secs: Option<u64> = None;
@@ -229,6 +269,19 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
                     }
                     sslrootcert = Some(val);
                 }
+                "sslcert" => {
+                    if val.is_empty() {
+                        return Err("empty sslcert in PostgreSQL URI".into());
+                    }
+                    sslcert = Some(val);
+                }
+                "sslkey" => {
+                    if val.is_empty() {
+                        return Err("empty sslkey in PostgreSQL URI".into());
+                    }
+                    sslkey_path = Some(PathBuf::from(val));
+                }
+                "channel_binding" => channel_binding = PgChannelBinding::parse(&val)?,
                 "connect_timeout" => {
                     let secs = val
                         .parse::<u64>()
@@ -296,6 +349,21 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
                 .into(),
         );
     }
+    if sslcert.is_some() != sslkey_path.is_some() {
+        return Err("sslcert and sslkey must both be specified for PostgreSQL mTLS".into());
+    }
+    if sslcert.is_some() && sslmode == SslMode::Disable {
+        return Err("sslcert/sslkey cannot be used with sslmode=disable".into());
+    }
+
+    let mut sslkey: Option<Rc<SecretBuf>> = None;
+    let mut sslkey_file_identity = None;
+    if let Some(kp) = sslkey_path {
+        let (raw_key, id) = read_private_secret_file(&kp)?;
+        let canon = fs::canonicalize(&kp).unwrap_or(kp);
+        sslkey_file_identity = Some((canon, id));
+        sslkey = Some(Rc::new(SecretBuf::new(raw_key)));
+    }
 
     let mut password_file_identity = None;
     if let Some(pf) = password_file {
@@ -329,6 +397,10 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
         database,
         sslmode,
         sslrootcert,
+        sslcert,
+        sslkey,
+        sslkey_file_identity,
+        channel_binding,
         search_path,
         connect_timeout_secs,
         io_timeout_secs,

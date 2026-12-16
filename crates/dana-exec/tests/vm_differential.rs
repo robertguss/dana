@@ -21,7 +21,7 @@ use dana_core::ir::*;
 use dana_core::oracle;
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::formats::parquet::reader::stream_parquet_source;
+use dana_exec::formats::parquet::reader::{parquet_bytes, stream_parquet_source};
 use dana_exec::formats::parquet::writer::ParquetWriter;
 use dana_exec::vm;
 use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, batches_to_rows};
@@ -29,7 +29,6 @@ use dana_exec::vm::optimize::optimize_parquet_read;
 use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::result::Result;
@@ -600,15 +599,13 @@ sink out_f = file(\"out.parquet\") from q
             on_ok: &mut on_ok,
             on_bad: &mut on_bad,
         };
-        let mut cur = Cursor::new(&buf);
         stream_parquet_source(
-            &mut cur,
+            parquet_bytes(&buf),
             &unit.program.sources[0],
             opt.projected_source_cols.as_deref(),
             &mut sinks,
         )?;
-        let mut cur2 = Cursor::new(&buf);
-        full_b = read_parquet_fields(&mut cur2, &src_fields)?;
+        full_b = read_parquet_fields(parquet_bytes(&buf), &src_fields)?;
     }
 
     let projected_all: Vec<_> = batches_to_rows(&full_b)
@@ -690,9 +687,8 @@ impl dana_exec::vm::LiveHost for MemParquetHost<'_> {
             on_ok: &mut ok_fn,
             on_bad: &mut bad_fn,
         };
-        let mut cur = Cursor::new(self.parquet_bytes);
         stream_parquet_source(
-            &mut cur,
+            parquet_bytes(self.parquet_bytes),
             source,
             opt.projected_source_cols.as_deref(),
             &mut sinks,
@@ -709,7 +705,7 @@ impl dana_exec::vm::LiveHost for MemParquetHost<'_> {
         ))))
     }
 
-    fn secret(&self, _key_name: &str) -> Option<std::rc::Rc<dana_exec::ffi::SecretBuf>> {
+    fn secret(&self, _key_name: &str) -> Option<std::rc::Rc<dana_exec::secret::SecretBuf>> {
         None
     }
 }

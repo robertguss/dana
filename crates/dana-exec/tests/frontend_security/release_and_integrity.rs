@@ -5,7 +5,7 @@ use dana_core::frontend::json::{self, Json};
 use dana_core::frontend::{check_source, check_source_with_export};
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_core::ir::{Code, check};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::explain::{explain_source, explain_source_json};
 use dana_exec::runtime::{RunConfig, run_with_config};

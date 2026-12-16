@@ -1,8 +1,8 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 pub mod db;
-pub mod ffi;
 pub mod formats;
 pub mod mcp;
 pub mod plan;
 pub mod runtime;
+pub mod secret;
 pub mod vm;

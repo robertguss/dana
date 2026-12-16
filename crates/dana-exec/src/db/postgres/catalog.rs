@@ -158,7 +158,12 @@ impl PostgresClient {
             }
             if matches!(
                 live.type_oid,
-                oid::NUMERIC | oid::TIMESTAMPTZ | oid::TIMESTAMP | oid::VARCHAR | oid::TEXT
+                oid::NUMERIC
+                    | oid::TIMESTAMPTZ
+                    | oid::TIMESTAMP
+                    | oid::VARCHAR
+                    | oid::BPCHAR
+                    | oid::TEXT
             ) && native_catalog_type(live.type_oid, live.type_modifier)? != Some(lk.native_type)
             {
                 return Err(format!(
@@ -632,11 +637,23 @@ fn native_catalog_type(oid: u32, modifier: i32) -> Result<Option<NativeType>, St
             }
             Ok(Some(NativeType::TextSized(max_len)))
         }
-        (oid::NUMERIC | oid::TIMESTAMPTZ | oid::TIMESTAMP | oid::VARCHAR | oid::TEXT, m)
-            if m != -1 =>
-        {
-            Err("invalid PostgreSQL type modifier".into())
+        (oid::BPCHAR, m) if m >= 5 => {
+            let max_len = u32::try_from(m - 4)
+                .map_err(|_| "invalid PostgreSQL bpchar modifier".to_owned())?;
+            if max_len > 10_485_760 {
+                return Err("unsupported PostgreSQL bpchar modifier".into());
+            }
+            Ok(Some(NativeType::BpcharSized(max_len)))
         }
+        (
+            oid::NUMERIC
+            | oid::TIMESTAMPTZ
+            | oid::TIMESTAMP
+            | oid::VARCHAR
+            | oid::BPCHAR
+            | oid::TEXT,
+            m,
+        ) if m != -1 => Err("invalid PostgreSQL type modifier".into()),
         _ => Ok(native_type_from_pg_oid(oid)),
     }
 }

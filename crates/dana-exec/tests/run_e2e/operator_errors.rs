@@ -5,7 +5,7 @@ use dana_core::host::lock::{DbEngine, parse_lock};
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, ColGrain, Field, Gen, Label, Risk, ScalarTy, Trust};
 use dana_exec::db::sqlite::SqliteUpsertTx;
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::{RunConfig, run_with_config, run_with_config_opts};
 use std::collections::BTreeMap;

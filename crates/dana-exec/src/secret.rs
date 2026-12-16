@@ -1,15 +1,7 @@
-#![expect(
-    unsafe_code,
-    reason = "isolated FFI bindings to allowlisted system OpenSSL libcrypto"
-)]
+#![forbid(unsafe_code)]
 
-use std::ffi::{c_int, c_void};
 use std::fmt;
-
-unsafe extern "C" {
-    fn RAND_bytes(buf: *mut u8, num: c_int) -> c_int;
-    fn OPENSSL_cleanse(ptr: *mut c_void, len: usize);
-}
+use zeroize::Zeroize;
 
 pub struct SecretBuf(Vec<u8>);
 
@@ -49,25 +41,17 @@ impl fmt::Debug for SecretBuf {
 
 impl Drop for SecretBuf {
     fn drop(&mut self) {
-        cleanse(&mut self.0);
+        self.0.zeroize();
     }
 }
 
 pub fn os_random_bytes(out: &mut [u8]) -> Result<(), String> {
-    let len = c_int::try_from(out.len()).map_err(|_| "random buffer too large".to_string())?;
-    if len == 0 {
+    if out.is_empty() {
         return Ok(());
     }
-    let rc = unsafe { RAND_bytes(out.as_mut_ptr(), len) };
-    if rc == 1 {
-        Ok(())
-    } else {
-        Err("OpenSSL RAND_bytes failed".to_string())
-    }
+    getrandom::fill(out).map_err(|e| format!("os_random_bytes failed: {e}"))
 }
 
 pub fn cleanse(bytes: &mut [u8]) {
-    if !bytes.is_empty() {
-        unsafe { OPENSSL_cleanse(bytes.as_mut_ptr().cast(), bytes.len()) };
-    }
+    bytes.zeroize();
 }

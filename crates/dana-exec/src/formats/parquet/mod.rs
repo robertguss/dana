@@ -1,19 +1,9 @@
 #![forbid(unsafe_code)]
 
-mod cursor;
-pub mod decode;
-pub mod delta;
 pub mod reader;
-pub mod rle;
-pub mod snappy;
-pub mod stats;
-pub mod thrift;
-mod thrift_meta;
-mod thrift_read;
-mod thrift_write;
 pub mod writer;
 
-use thrift::CompressionCodec;
+use parquet::basic::{Compression, GzipLevel, ZstdLevel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParquetCompression {
@@ -24,11 +14,11 @@ pub enum ParquetCompression {
 
 impl ParquetCompression {
     #[must_use]
-    pub const fn to_codec(self) -> CompressionCodec {
+    pub fn to_parquet_compression(self) -> Compression {
         match self {
-            Self::Uncompressed => CompressionCodec::Uncompressed,
-            Self::Gzip => CompressionCodec::Gzip,
-            Self::Zstd => CompressionCodec::Zstd,
+            Self::Uncompressed => Compression::UNCOMPRESSED,
+            Self::Gzip => Compression::GZIP(GzipLevel::default()),
+            Self::Zstd => Compression::ZSTD(ZstdLevel::default()),
         }
     }
 

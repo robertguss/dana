@@ -21,6 +21,8 @@ pub enum NativeType {
     Boolean,
     Text,
     TextSized(u32),
+    Bpchar,
+    BpcharSized(u32),
     Uuid,
     Blob,
     Bytea,
@@ -39,7 +41,9 @@ impl NativeType {
             Self::Numeric | Self::NumericSized { .. } => Base::Decimal,
             Self::Double | Self::Real => Base::Float,
             Self::Boolean => Base::Bool,
-            Self::Text | Self::TextSized(_) | Self::Uuid => Base::Text,
+            Self::Text | Self::TextSized(_) | Self::Bpchar | Self::BpcharSized(_) | Self::Uuid => {
+                Base::Text
+            }
             Self::Blob | Self::Bytea => Base::Bytes,
             Self::Date => Base::Date,
             Self::Timestamptz
@@ -53,7 +57,13 @@ impl NativeType {
     #[must_use]
     pub fn narrows_postgres_write(self) -> bool {
         match self {
-            Self::Integer | Self::Smallint | Self::Real | Self::TextSized(_) | Self::Uuid => true,
+            Self::Integer
+            | Self::Smallint
+            | Self::Real
+            | Self::TextSized(_)
+            | Self::Bpchar
+            | Self::BpcharSized(_)
+            | Self::Uuid => true,
             Self::TimestamptzSized(precision) | Self::TimestampSized(precision) => precision < 6,
             Self::NumericSized { precision, scale } => {
                 scale < 18 || i32::from(precision) - i32::from(scale) < 21
@@ -453,6 +463,7 @@ fn parse_native_type(
         "real" => NativeType::Real,
         "boolean" => NativeType::Boolean,
         "text" => NativeType::Text,
+        "bpchar" => NativeType::Bpchar,
         "uuid" => NativeType::Uuid,
         "blob" => NativeType::Blob,
         "bytea" => NativeType::Bytea,
@@ -490,6 +501,12 @@ fn parse_native_type(
             return Err(HostError::new(
                 s.line,
                 "native type 'uuid' is only valid in postgres lock entries",
+            ));
+        }
+        (Some(DbEngine::Sqlite) | None, NativeType::Bpchar) => {
+            return Err(HostError::new(
+                s.line,
+                "native type 'bpchar' is only valid in postgres lock entries",
             ));
         }
         (Some(DbEngine::Sqlite) | None, NativeType::Timestamp) => {
@@ -549,6 +566,17 @@ fn parse_native_type(
                     ));
                 }
                 NativeType::TextSized(max_len as u32)
+            }
+            NativeType::Bpchar => {
+                s.skip_hspace();
+                let max_len = s.read_pos_usize()?;
+                if max_len > 10_485_760 {
+                    return Err(HostError::new(
+                        s.line,
+                        "PostgreSQL bpchar length modifier out of range",
+                    ));
+                }
+                NativeType::BpcharSized(max_len as u32)
             }
             _ => {
                 return Err(HostError::new(

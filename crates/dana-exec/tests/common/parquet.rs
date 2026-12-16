@@ -6,10 +6,10 @@ use dana_core::ir::{
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::parquet::reader::stream_parquet_source;
 use dana_exec::vm::batch::ColumnBatch;
-use std::io::{Read, Seek};
+use parquet::file::reader::ChunkReader;
 
-pub fn read_parquet_fields<R: Read + Seek>(
-    reader: &mut R,
+pub fn read_parquet_fields<R: ChunkReader + 'static>(
+    reader: R,
     fields: &[Field],
 ) -> Result<Vec<ColumnBatch>, String> {
     let columns: Vec<Column> = fields

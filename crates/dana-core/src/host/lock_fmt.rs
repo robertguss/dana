@@ -192,7 +192,7 @@ fn write_col_line(out: &mut String, col: &ColLock) {
         NativeType::TimestamptzSized(precision) | NativeType::TimestampSized(precision) => {
             format!("({precision})")
         }
-        NativeType::TextSized(max_len) => format!("({max_len})"),
+        NativeType::TextSized(max_len) | NativeType::BpcharSized(max_len) => format!("({max_len})"),
         _ => String::new(),
     };
     let qmark = if col.nullable { "?" } else { "" };
@@ -236,6 +236,7 @@ pub fn native_type_spelling(nt: NativeType) -> &'static str {
         NativeType::Real => "real",
         NativeType::Boolean => "boolean",
         NativeType::Text | NativeType::TextSized(_) => "text",
+        NativeType::Bpchar | NativeType::BpcharSized(_) => "bpchar",
         NativeType::Uuid => "uuid",
         NativeType::Blob => "blob",
         NativeType::Bytea => "bytea",

@@ -5,11 +5,10 @@ use crate::db::postgres::{
     query_postgres_source_in_tx, query_postgres_sql_group_in_tx,
 };
 use crate::db::sqlite::{
-    decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
+    SqliteConn, SqliteOpenMode, decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
     verify_sqlite_table_lock_for_upsert, verify_sqlite_table_lock_with_covered,
 };
 use crate::db::{DbBinding, quote_pg_table_ref, quote_sql_ident};
-use crate::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use crate::formats::fs_safe::{FileIdentity, resolve_host_sqlite_path};
 use crate::plan::SqlGroup;
 use crate::vm::batch::ColumnBatch;
@@ -401,10 +400,11 @@ impl DbReadSessions {
                 let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
                 let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
                 let mut rows = Vec::new();
-                while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                let mut qrows = stmt.query();
+                while let Some(qrow) = qrows.next_row().map_err(map_sqlite_err)? {
                     let mut row = Vec::with_capacity(tys.len());
                     for (ci, (f, &ty)) in fields.iter().zip(&tys).enumerate() {
-                        let p = decode_sqlite_cell(&stmt, ci, &f.name, ty)?;
+                        let p = decode_sqlite_cell(&qrow, ci, &f.name, ty)?;
                         if !Value(ty, p.clone()).valid() {
                             return Err(format!(
                                 "SQLite column '{table}.{}' value out of Dana domain",
@@ -451,6 +451,8 @@ fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
                 | NativeType::Boolean
                 | NativeType::Text
                 | NativeType::TextSized(_)
+                | NativeType::Bpchar
+                | NativeType::BpcharSized(_)
                 | NativeType::Uuid
                 | NativeType::Bytea
         );

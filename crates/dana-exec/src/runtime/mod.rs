@@ -18,11 +18,11 @@ pub(crate) use args::{HostConfigKind, read_host_policy_and_lock};
 pub use loader::load_entry_workspace;
 
 use crate::db::{DbBinding, parse_postgres_uri};
-use crate::ffi::{SecretBuf, cleanse};
 use crate::formats::StreamSinks;
 use crate::formats::fs_safe::{FileIdentity, HostFs, read_private_secret_file};
 use crate::formats::parquet::ParquetCompression;
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
+use crate::secret::{SecretBuf, cleanse};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};

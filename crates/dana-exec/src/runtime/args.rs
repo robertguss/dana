@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::db::redact_uri_credentials;
-use crate::ffi::SecretBuf;
 use crate::formats::parquet::ParquetCompression;
+use crate::secret::SecretBuf;
 use dana_core::firewall::FirewallRules;
 use dana_core::host::lock::{SchemaLock, parse_lock};
 use dana_core::host::policy::{Policy, intersect_policies, parse_policy};

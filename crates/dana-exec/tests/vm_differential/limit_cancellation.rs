@@ -5,11 +5,12 @@ use dana_core::frontend::check_source;
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Payload, Source, Value};
-use dana_exec::ffi::{SecretBuf, SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::csv::stream_csv_source;
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::{RunConfig, run_with_config_opts};
+use dana_exec::secret::SecretBuf;
 use dana_exec::vm::batch::ColumnBatch;
 use dana_exec::vm::optimize::ParquetScanOpt;
 use dana_exec::vm::{

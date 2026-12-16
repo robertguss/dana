@@ -3,7 +3,7 @@
 use crate::temp::TempDir;
 use dana_core::frontend::check_source_with_export;
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use crate::ffi::SecretBuf;
 use crate::plan::{PlanAnalysis, SqlGroup};
+use crate::secret::SecretBuf;
 use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};

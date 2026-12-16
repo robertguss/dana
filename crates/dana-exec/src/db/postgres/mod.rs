@@ -1,45 +1,245 @@
 #![forbid(unsafe_code)]
 
-pub mod auth;
 pub mod catalog;
 pub mod codec;
 mod codec_text;
+pub mod tls;
 pub mod upsert;
-pub mod wire;
 
 pub use catalog::{PgClusterId, PgIntrospectedColumn, PgIntrospectedTable, PgTableIdentity};
 
-use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
+use crate::db::{
+    PgChannelBinding, PostgresUri, SqlParam, SslMode, quote_pg_table_ref, quote_sql_ident,
+};
 use crate::formats::ExactKeySet;
 use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::stream::{IntoPushFlow, PushFlow};
-use auth::complete_auth;
-use codec::{decode_pg_cell, encode_pg_param, oid_compatible_with_base, pg_binary_supported};
+use codec::{PgFieldDesc, decode_pg_cell, encode_pg_param, oid, oid_compatible_with_base};
 use dana_core::host::lock::{EntryLock, NativeType};
+use dana_core::host::sanitize_display;
 use dana_core::ir::{Base, Payload, ScalarTy, Source, Value};
 use dana_core::oracle::scalar::eval_expr;
-use wire::{
-    PgFieldDesc, PgWire, append_tagged, parse_command_complete_rows, parse_data_row,
-    parse_error_response_sanitized, parse_param_description, parse_param_status,
-    parse_row_description, parse_single_cstr, push_cstr,
-};
+use postgres::config::{ChannelBinding, SslMode as PgSslMode};
+use postgres::fallible_iterator::FallibleIterator;
+use postgres::types::private::BytesMut;
+use postgres::types::{Format, FromSql, IsNull, ToSql, Type, to_sql_checked};
+use postgres::{Client, Config, Error as PgError, NoTls};
+use std::error::Error as StdError;
+use std::fmt;
+use std::time::Duration;
 
-#[derive(Debug)]
+struct PgParamValue<'a>(&'a SqlParam);
+
+impl fmt::Debug for PgParamValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgParamValue([REDACTED])")
+    }
+}
+
+impl ToSql for PgParamValue<'_> {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn StdError + Sync + Send>> {
+        let (_, encoded) = encode_pg_param(self.0, ty.oid());
+        match encoded {
+            None => Ok(IsNull::Yes),
+            Some(bytes) => {
+                out.extend_from_slice(&bytes);
+                Ok(IsNull::No)
+            }
+        }
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, ty: &Type) -> Format {
+        let (fmt_code, _) = encode_pg_param(self.0, ty.oid());
+        if fmt_code == 1 {
+            Format::Binary
+        } else {
+            Format::Text
+        }
+    }
+
+    to_sql_checked!();
+}
+
+struct PgRawBytes<'a>(&'a [u8]);
+
+impl<'a> FromSql<'a> for PgRawBytes<'a> {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        Ok(Self(raw))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+fn sanitize_pg_error(err: PgError) -> String {
+    if let Some(db) = err.as_db_error() {
+        let safe_sev = match db.severity() {
+            "ERROR" => Some("ERROR"),
+            "FATAL" => Some("FATAL"),
+            "PANIC" => Some("PANIC"),
+            _ => None,
+        };
+        let raw_code = db.code().code();
+        let safe_code = (raw_code.len() == 5
+            && raw_code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        .then_some(raw_code);
+        return match (safe_sev, safe_code) {
+            (Some(sev), Some(c)) => format!("PostgreSQL {sev} [SQLSTATE {}]", sanitize_display(c)),
+            (Some(sev), None) => format!("PostgreSQL {sev}"),
+            (None, Some(c)) => format!("PostgreSQL error [SQLSTATE {}]", sanitize_display(c)),
+            (None, None) => "PostgreSQL database error".into(),
+        };
+    }
+    let msg = err.to_string();
+    if msg.contains("certificate")
+        || msg.contains("TLS")
+        || msg.contains("tls")
+        || msg.contains("ssl")
+    {
+        format!("PostgreSQL TLS error: {}", sanitize_display(&msg))
+    } else if err.is_closed() {
+        "PostgreSQL connection closed".into()
+    } else {
+        format!("PostgreSQL client error: {}", sanitize_display(&msg))
+    }
+}
+
+fn binary_cell_to_text(type_oid: u32, raw: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    let text = match type_oid {
+        oid::BOOL => match bytes {
+            [0] => b"f".to_vec(),
+            [1] => b"t".to_vec(),
+            _ => return Err("invalid binary boolean in PostgreSQL row".into()),
+        },
+        oid::INT2 => {
+            let arr: [u8; 2] = bytes
+                .try_into()
+                .map_err(|_| "invalid binary int2 in PostgreSQL row".to_owned())?;
+            i16::from_be_bytes(arr).to_string().into_bytes()
+        }
+        oid::INT4 => {
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_| "invalid binary int4 in PostgreSQL row".to_owned())?;
+            i32::from_be_bytes(arr).to_string().into_bytes()
+        }
+        oid::INT8 => {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| "invalid binary int8 in PostgreSQL row".to_owned())?;
+            i64::from_be_bytes(arr).to_string().into_bytes()
+        }
+        oid::OID => {
+            let arr: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_| "invalid binary oid in PostgreSQL row".to_owned())?;
+            u32::from_be_bytes(arr).to_string().into_bytes()
+        }
+        oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::CHAR | oid::NAME => bytes.to_vec(),
+        _ => bytes.to_vec(),
+    };
+    Ok(Some(text))
+}
+
 pub struct PostgresClient {
-    wire: PgWire,
+    client: Client,
     cluster_id: PgClusterId,
+    in_tls: bool,
+}
+
+impl fmt::Debug for PostgresClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresClient")
+            .field("cluster_id", &self.cluster_id)
+            .field("in_tls", &self.in_tls)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PostgresClient {
     pub fn connect(uri: &PostgresUri) -> Result<Self, String> {
-        let mut wire = PgWire::connect(uri)?;
-        wire.send_startup(uri)?;
-        complete_auth(&mut wire, uri)?;
-        wire.set_query_io_timeout(uri)?;
-        let mut client = Self {
-            wire,
-            cluster_id: PgClusterId::Unknown,
+        let mut cfg = Config::new();
+        cfg.host(&uri.host);
+        cfg.port(uri.port);
+        cfg.user(&uri.user);
+        cfg.dbname(&uri.database);
+        cfg.application_name("dana");
+        if let Some(ref pw) = uri.password {
+            cfg.password(pw.as_bytes());
+        }
+        let mut opts = String::from("-c TimeZone=UTC -c client_encoding=UTF8");
+        if let Some(secs) = uri.io_timeout_secs {
+            let ms = secs.saturating_mul(1_000).min(i32::MAX as u64);
+            opts.push_str(&format!(" -c statement_timeout={ms}"));
+        }
+        cfg.options(&opts);
+        if let Some(secs) = uri.connect_timeout_secs {
+            cfg.connect_timeout(Duration::from_secs(secs));
+        }
+        cfg.channel_binding(match uri.channel_binding {
+            PgChannelBinding::Disable => ChannelBinding::Disable,
+            PgChannelBinding::Prefer => ChannelBinding::Prefer,
+            PgChannelBinding::Require => ChannelBinding::Require,
+        });
+
+        let (client, mut in_tls) = match uri.sslmode {
+            SslMode::Disable => {
+                cfg.ssl_mode(PgSslMode::Disable);
+                let c = cfg.connect(NoTls).map_err(sanitize_pg_error)?;
+                (c, false)
+            }
+            SslMode::Prefer => {
+                cfg.ssl_mode(PgSslMode::Prefer);
+                let connector = tls::build_pg_tls_connector(uri)?;
+                let c = cfg.connect(connector).map_err(sanitize_pg_error)?;
+                (c, true)
+            }
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+                cfg.ssl_mode(PgSslMode::Require);
+                let connector = tls::build_pg_tls_connector(uri)?;
+                let c = cfg.connect(connector).map_err(sanitize_pg_error)?;
+                (c, true)
+            }
         };
+
+        let mut pg = Self {
+            client,
+            cluster_id: PgClusterId::Unknown,
+            in_tls,
+        };
+        if uri.sslmode == SslMode::Prefer {
+            let mut active = false;
+            if pg
+                .query_rows_text(
+                    "SELECT COALESCE(ssl, false) FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()",
+                    &[],
+                    |_, cells| {
+                        if let Some(Some(b)) = cells.first() {
+                            active = matches!(*b, b"t" | b"true");
+                        }
+                        Ok(())
+                    },
+                )
+                .is_ok()
+            {
+                in_tls = active;
+                pg.in_tls = in_tls;
+            }
+        }
         if let Some(ref sp) = uri.search_path {
             let mut parts = Vec::new();
             for raw_seg in sp.split(',') {
@@ -53,9 +253,9 @@ impl PostgresClient {
                 return Err("empty search_path in PostgreSQL URI".into());
             }
             let sql = format!("SET search_path TO {}", parts.join(", "));
-            client.execute(&sql, &[])?;
+            pg.execute(&sql, &[])?;
         }
-        Ok(client)
+        Ok(pg)
     }
 
     pub fn init_cluster_id(&mut self) {
@@ -85,29 +285,71 @@ impl PostgresClient {
 
     #[must_use]
     pub fn is_tls(&self) -> bool {
-        self.wire.in_tls
+        self.in_tls
     }
 
     #[must_use]
     pub fn server_param(&self, key: &str) -> Option<&str> {
-        self.wire.server_params.get(key).map(String::as_str)
+        match key {
+            "client_encoding" => Some("UTF8"),
+            "TimeZone" => Some("UTC"),
+            _ => None,
+        }
     }
 
     pub fn execute(&mut self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
-        let (_, affected) = self.run_extended_query(sql, params, None, |_, _| Ok(()))?;
-        Ok(affected)
+        if params.is_empty() {
+            return self
+                .client
+                .execute_typed(sql, &[])
+                .map_err(sanitize_pg_error);
+        }
+        let wrapped: Vec<PgParamValue<'_>> = params.iter().map(PgParamValue).collect();
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            wrapped.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        self.client.execute(sql, &refs).map_err(sanitize_pg_error)
     }
 
     pub fn query_rows_text<F>(
         &mut self,
         sql: &str,
         params: &[SqlParam],
-        on_row: F,
+        mut on_row: F,
     ) -> Result<Vec<PgFieldDesc>, String>
     where
         F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), String>,
     {
-        let (fields, _) = self.run_extended_query(sql, params, None, on_row)?;
+        let mut iter = if params.is_empty() {
+            self.client
+                .query_typed_raw(sql, std::iter::empty::<(PgParamValue<'_>, Type)>())
+                .map_err(sanitize_pg_error)?
+        } else {
+            let wrapped: Vec<PgParamValue<'_>> = params.iter().map(PgParamValue).collect();
+            self.client
+                .query_raw(sql, wrapped)
+                .map_err(sanitize_pg_error)?
+        };
+        let mut fields: Vec<PgFieldDesc> = Vec::new();
+        while let Some(row) = iter.next().map_err(sanitize_pg_error)? {
+            if fields.is_empty() {
+                fields = row
+                    .columns()
+                    .iter()
+                    .map(|c| PgFieldDesc {
+                        name: c.name().to_owned(),
+                        type_oid: c.type_().oid(),
+                        format_code: 0,
+                    })
+                    .collect();
+            }
+            let mut owned: Vec<Option<Vec<u8>>> = Vec::with_capacity(fields.len());
+            for (ci, field) in fields.iter().enumerate() {
+                let raw: Option<PgRawBytes<'_>> = row.try_get(ci).map_err(sanitize_pg_error)?;
+                owned.push(binary_cell_to_text(field.type_oid, raw.map(|b| b.0))?);
+            }
+            let refs: Vec<Option<&[u8]>> = owned.iter().map(|o| o.as_deref()).collect();
+            on_row(&fields, &refs)?;
+        }
         Ok(fields)
     }
 
@@ -122,224 +364,55 @@ impl PostgresClient {
         let mut row_payloads = vec![Payload::None; col_tys.len()];
         let mut checked = false;
 
-        let (fields, _) =
-            self.run_extended_query(sql, params, Some(col_tys), |fields, raw_cells| {
-                if !checked {
-                    validate_pg_result_schema(fields, col_tys)?;
-                    checked = true;
-                }
-                if raw_cells.len() != col_tys.len() {
-                    return Err("PostgreSQL DataRow column count mismatch".into());
-                }
-                for (ci, ((field, raw), &ty)) in
-                    fields.iter().zip(raw_cells).zip(col_tys).enumerate()
-                {
-                    let p =
-                        decode_pg_cell(field.type_oid, field.format_code, *raw, &field.name, ty)?;
-                    if !Value(ty, p.clone()).valid() {
-                        return Err(format!(
-                            "PostgreSQL column '{}' value out of Dana domain",
-                            field.name
-                        ));
-                    }
-                    row_payloads[ci] = p;
-                }
-                bb.push_payloads(&row_payloads);
-                if bb.is_full()
-                    && let Some(batch) = bb.flush()
-                {
-                    on_batch(batch)?;
-                }
-                Ok(())
-            })?;
+        let mut iter = if params.is_empty() {
+            self.client
+                .query_typed_raw(sql, std::iter::empty::<(PgParamValue<'_>, Type)>())
+                .map_err(sanitize_pg_error)?
+        } else {
+            let wrapped: Vec<PgParamValue<'_>> = params.iter().map(PgParamValue).collect();
+            self.client
+                .query_raw(sql, wrapped)
+                .map_err(sanitize_pg_error)?
+        };
 
-        if !checked {
-            validate_pg_result_schema(&fields, col_tys)?;
+        let mut fields: Vec<PgFieldDesc> = Vec::new();
+        while let Some(row) = iter.next().map_err(sanitize_pg_error)? {
+            if !checked {
+                fields = row
+                    .columns()
+                    .iter()
+                    .map(|c| PgFieldDesc {
+                        name: c.name().to_owned(),
+                        type_oid: c.type_().oid(),
+                        format_code: 1,
+                    })
+                    .collect();
+                validate_pg_result_schema(&fields, col_tys)?;
+                checked = true;
+            }
+            for (ci, (field, &ty)) in fields.iter().zip(col_tys).enumerate() {
+                let raw: Option<PgRawBytes<'_>> = row.try_get(ci).map_err(sanitize_pg_error)?;
+                let p = decode_pg_cell(field.type_oid, 1, raw.map(|b| b.0), &field.name, ty)?;
+                if !Value(ty, p.clone()).valid() {
+                    return Err(format!(
+                        "PostgreSQL column '{}' value out of Dana domain",
+                        field.name
+                    ));
+                }
+                row_payloads[ci] = p;
+            }
+            bb.push_payloads(&row_payloads);
+            if bb.is_full()
+                && let Some(batch) = bb.flush()
+            {
+                on_batch(batch)?;
+            }
         }
+
         if let Some(batch) = bb.flush() {
             on_batch(batch)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn run_extended_query<F>(
-        &mut self,
-        sql: &str,
-        params: &[SqlParam],
-        expected_tys: Option<&[ScalarTy]>,
-        on_row: F,
-    ) -> Result<(Vec<PgFieldDesc>, u64), String>
-    where
-        F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), String>,
-    {
-        if !self.wire.usable {
-            return Err("PostgreSQL connection is unusable after previous failure".into());
-        }
-        let mut wire_buf = Vec::new();
-        {
-            let mut p = Vec::with_capacity(sql.len() + 4);
-            p.push(0);
-            push_cstr(&mut p, sql)?;
-            p.extend_from_slice(&0i16.to_be_bytes());
-            append_tagged(&mut wire_buf, b'P', &p)?;
-        }
-        let need_describe = expected_tys.is_some()
-            || params
-                .iter()
-                .any(|p| matches!(p, SqlParam::Duration(_) | SqlParam::Timestamp(_)));
-        let (param_oids, result_formats) = if need_describe {
-            append_tagged(&mut wire_buf, b'D', &[b'S', 0])?;
-            append_tagged(&mut wire_buf, b'S', &[])?;
-            let (fields, param_oids, _) = self.exchange_query(&wire_buf, |_, _| Ok(()))?;
-            wire_buf.clear();
-            let formats = if let Some(tys) = expected_tys {
-                validate_pg_result_schema(&fields, tys)?;
-                fields
-                    .iter()
-                    .zip(tys)
-                    .map(|(f, ty)| i16::from(pg_binary_supported(f.type_oid, ty.base)))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (param_oids, formats)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        {
-            let mut b = Vec::new();
-            b.push(0);
-            b.push(0);
-            let n_params = i16::try_from(params.len())
-                .map_err(|_| "too many SQL parameters (> i16::MAX)".to_owned())?;
-            b.extend_from_slice(&n_params.to_be_bytes());
-            let mut encoded = Vec::with_capacity(params.len());
-            for (idx, param) in params.iter().enumerate() {
-                let p_oid = param_oids.get(idx).copied().unwrap_or(0);
-                let (fmt, val) = encode_pg_param(param, p_oid);
-                b.extend_from_slice(&fmt.to_be_bytes());
-                encoded.push(val);
-            }
-            b.extend_from_slice(&n_params.to_be_bytes());
-            for val in encoded {
-                match val {
-                    None => b.extend_from_slice(&(-1i32).to_be_bytes()),
-                    Some(bytes) => {
-                        let len = i32::try_from(bytes.len())
-                            .map_err(|_| "SQL parameter payload exceeds i32::MAX".to_owned())?;
-                        b.extend_from_slice(&len.to_be_bytes());
-                        b.extend_from_slice(&bytes);
-                    }
-                }
-            }
-            let fmt_count = i16::try_from(result_formats.len())
-                .map_err(|_| "too many result columns".to_owned())?;
-            b.extend_from_slice(&fmt_count.to_be_bytes());
-            for fmt in result_formats {
-                b.extend_from_slice(&fmt.to_be_bytes());
-            }
-            append_tagged(&mut wire_buf, b'B', &b)?;
-        }
-        append_tagged(&mut wire_buf, b'D', &[b'P', 0])?;
-        {
-            let mut e = Vec::with_capacity(5);
-            e.push(0);
-            e.extend_from_slice(&0i32.to_be_bytes());
-            append_tagged(&mut wire_buf, b'E', &e)?;
-        }
-        append_tagged(&mut wire_buf, b'S', &[])?;
-
-        let (fields, _, affected) = self.exchange_query(&wire_buf, on_row)?;
-        Ok((fields, affected))
-    }
-
-    fn exchange_query<F>(
-        &mut self,
-        wire_bytes: &[u8],
-        mut on_row: F,
-    ) -> Result<(Vec<PgFieldDesc>, Vec<u32>, u64), String>
-    where
-        F: FnMut(&[PgFieldDesc], &[Option<&[u8]>]) -> Result<(), String>,
-    {
-        self.wire
-            .write_all_flush(wire_bytes)
-            .inspect_err(|_| self.wire.cancel_if_timed_out())?;
-
-        let mut fields: Vec<PgFieldDesc> = Vec::new();
-        let mut param_oids: Vec<u32> = Vec::new();
-        let mut affected: u64 = 0;
-        let mut deferred_err: Option<String> = None;
-
-        loop {
-            let (tag, body) = self
-                .wire
-                .read_message()
-                .inspect_err(|_| self.wire.cancel_if_timed_out())?;
-            match tag {
-                b'1' | b'2' | b'3' | b'n' | b'I' | b'N' | b'A' => {}
-                b't' => match parse_param_description(&body) {
-                    Ok(oids) => param_oids = oids,
-                    Err(e) => {
-                        self.wire.usable = false;
-                        return Err(e);
-                    }
-                },
-                b'S' => {
-                    if let Some((k, v)) = parse_param_status(&body) {
-                        self.wire.insert_server_param(k, v);
-                    }
-                }
-                b'T' => match parse_row_description(&body) {
-                    Ok(desc) => fields = desc,
-                    Err(e) => {
-                        self.wire.usable = false;
-                        return Err(e);
-                    }
-                },
-                b'D' => {
-                    if deferred_err.is_none() {
-                        let raw_cells = match parse_data_row(&body) {
-                            Ok(cells) => cells,
-                            Err(e) => {
-                                self.wire.usable = false;
-                                return Err(e);
-                            }
-                        };
-                        if let Err(e) = on_row(&fields, &raw_cells) {
-                            deferred_err = Some(e);
-                        }
-                    }
-                }
-                b'C' => {
-                    let cmd_tag = parse_single_cstr(&body);
-                    affected = parse_command_complete_rows(&cmd_tag);
-                }
-                b'E' => {
-                    let msg = parse_error_response_sanitized(&body);
-                    if deferred_err.is_none() {
-                        deferred_err = Some(msg);
-                    }
-                }
-                b'Z' => {
-                    if body.len() != 1 || !matches!(body[0], b'I' | b'T' | b'E') {
-                        self.wire.usable = false;
-                        return Err("malformed PostgreSQL ReadyForQuery".into());
-                    }
-                    if let Some(e) = deferred_err {
-                        return Err(e);
-                    }
-                    return Ok((fields, param_oids, affected));
-                }
-                other => {
-                    self.wire.usable = false;
-                    return Err(format!(
-                        "unexpected PostgreSQL message tag '{}' ({other})",
-                        other as char
-                    ));
-                }
-            }
-        }
     }
 }
 
@@ -466,6 +539,8 @@ pub fn plan_pg_sql_admission(
             | NativeType::Boolean
             | NativeType::Text
             | NativeType::TextSized(_)
+            | NativeType::Bpchar
+            | NativeType::BpcharSized(_)
             | NativeType::Uuid
             | NativeType::Bytea => None,
             NativeType::DurationUs => {
@@ -621,25 +696,31 @@ fn scan_postgres_source_in_tx(
     let mut checked = false;
     let mut stopped = false;
 
-    let (fields, _) = client.run_extended_query(&sql, &[], Some(&tys), |fields, raw_cells| {
+    let mut iter = client
+        .client
+        .query_typed_raw(&sql, std::iter::empty::<(PgParamValue<'_>, Type)>())
+        .map_err(sanitize_pg_error)?;
+    let mut fields: Vec<PgFieldDesc> = Vec::new();
+    while let Some(row) = iter.next().map_err(sanitize_pg_error)? {
         if stopped {
-            return Ok(());
+            continue;
         }
         if !checked {
-            validate_pg_result_schema(fields, &tys)?;
+            fields = row
+                .columns()
+                .iter()
+                .map(|c| PgFieldDesc {
+                    name: c.name().to_owned(),
+                    type_oid: c.type_().oid(),
+                    format_code: 1,
+                })
+                .collect();
+            validate_pg_result_schema(&fields, &tys)?;
             checked = true;
         }
-        if raw_cells.len() != source.columns.len() {
-            return Err("PostgreSQL DataRow column count mismatch".into());
-        }
-        for (ci, ((field, raw), col)) in fields
-            .iter()
-            .zip(raw_cells)
-            .zip(&source.columns)
-            .enumerate()
-        {
-            let payload =
-                decode_pg_cell(field.type_oid, field.format_code, *raw, &col.raw, col.ty)?;
+        for (ci, (field, col)) in fields.iter().zip(&source.columns).enumerate() {
+            let raw: Option<PgRawBytes<'_>> = row.try_get(ci).map_err(sanitize_pg_error)?;
+            let payload = decode_pg_cell(field.type_oid, 1, raw.map(|b| b.0), &col.raw, col.ty)?;
             row_vals[ci].1 = payload.clone();
             if !row_vals[ci].valid() {
                 return Err(format!(
@@ -679,12 +760,8 @@ fn scan_postgres_source_in_tx(
                 stopped = true;
             }
         }
-        Ok(())
-    })?;
-
-    if !checked {
-        validate_pg_result_schema(&fields, &tys)?;
     }
+
     if !stopped
         && let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch)
         && let Some(batch) = builder.flush()

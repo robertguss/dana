@@ -3,7 +3,7 @@
 use crate::{extract_tool_text, send_rpc_batch, temp_dir, write_mode_0600};
 use dana_core::frontend::json::{self, Json};
 use dana_core::host::policy::Policy;
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::fs_safe::host_file_identity;
 use dana_exec::mcp::firewall::{FirewallContext, scrub_error, scrub_text};
 use dana_exec::mcp::rpc::{MAX_RPC_LINE_BYTES, serve_stdio};

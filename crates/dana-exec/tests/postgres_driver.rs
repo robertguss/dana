@@ -11,15 +11,18 @@ use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, ColGrain, Field, Gen, Payload, Risk, ScalarTy};
 use dana_exec::db::postgres::PostgresClient;
+use dana_exec::db::postgres::tls::build_rustls_client_config;
 use dana_exec::db::postgres::upsert::PostgresUpsertTx;
 use dana_exec::db::{SqlParam, parse_postgres_uri};
-use dana_exec::ffi::{TlsClientConfig, TlsStream};
 use dana_exec::runtime::{RunConfig, run_with_config};
 use dana_exec::vm::batch::BatchBuilder;
+use rustls::{ClientConnection, StreamOwned};
+use rustls_pki_types::ServerName;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use temp::TempDir;
@@ -52,65 +55,45 @@ fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std:
         Ok(())
     });
 
-    let make_cfg = |ca: Option<String>| TlsClientConfig {
-        verify_peer: true,
-        verify_hostname: true,
-        ca_cert_path: ca,
-    };
-    let ca_some = Some(cert.to_string_lossy().into_owned());
+    let connect_rustls =
+        |host: &str,
+         ca: Option<&std::path::Path>,
+         read_timeout: Option<Duration>|
+         -> Result<StreamOwned<ClientConnection, TcpStream>, Box<dyn std::error::Error>> {
+            let mut uri_str = format!(
+                "postgres://u@127.0.0.1:{}/db?sslmode=verify-full",
+                addr.port()
+            );
+            if let Some(ca_path) = ca {
+                uri_str.push_str(&format!("&sslrootcert={}", ca_path.display()));
+            }
+            let cfg = Arc::new(build_rustls_client_config(&parse_postgres_uri(&uri_str)?)?);
+            let conn = ClientConnection::new(cfg, ServerName::try_from(host.to_owned())?)?;
+            let tcp = TcpStream::connect(addr)?;
+            tcp.set_read_timeout(read_timeout)?;
+            let mut stream = StreamOwned::new(conn, tcp);
+            while stream.conn.is_handshaking() {
+                stream.conn.complete_io(&mut stream.sock)?;
+            }
+            Ok(stream)
+        };
 
-    {
-        let mut stream = TlsStream::connect(
-            TcpStream::connect(addr)?,
-            "localhost",
-            &make_cfg(ca_some.clone()),
-        )?;
-        stream.write_all(b"ping")?;
+    for (host, msg) in [("localhost", b"ping"), ("127.0.0.1", b"ipv4")] {
+        let mut stream = connect_rustls(host, Some(&cert), None)?;
+        stream.write_all(msg)?;
         let mut resp = [0u8; 4];
         stream.read_exact(&mut resp)?;
-        assert_eq!(&resp, b"ping");
+        assert_eq!(&resp, msg);
     }
-
+    assert!(connect_rustls("wrong.example.org", Some(&cert), None).is_err());
+    assert!(connect_rustls("localhost", None, None).is_err());
     {
-        let mut stream = TlsStream::connect(
-            TcpStream::connect(addr)?,
-            "127.0.0.1",
-            &make_cfg(ca_some.clone()),
-        )?;
-        stream.write_all(b"ipv4")?;
-        let mut resp = [0u8; 4];
-        stream.read_exact(&mut resp)?;
-        assert_eq!(&resp, b"ipv4");
-    }
-
-    assert!(
-        TlsStream::connect(
-            TcpStream::connect(addr)?,
-            "wrong.example.org",
-            &make_cfg(ca_some.clone())
-        )
-        .is_err()
-    );
-    assert!(TlsStream::connect(TcpStream::connect(addr)?, "localhost", &make_cfg(None)).is_err());
-
-    {
-        let mut stream = TlsStream::connect(
-            TcpStream::connect(addr)?,
-            "localhost",
-            &make_cfg(ca_some.clone()),
-        )?;
-        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let mut stream = connect_rustls("localhost", Some(&cert), Some(Duration::from_millis(50)))?;
         let mut buf = [0u8; 4];
         assert!(stream.read(&mut buf).is_err());
     }
 
-    assert!(TlsStream::connect(TcpStream::connect(addr)?, "", &make_cfg(ca_some)).is_err());
-    let bad_cfg = TlsClientConfig {
-        verify_peer: false,
-        verify_hostname: true,
-        ca_cert_path: None,
-    };
-    assert!(TlsStream::connect(TcpStream::connect(addr)?, "localhost", &bad_cfg).is_err());
+    assert!(ServerName::try_from("".to_owned()).is_err());
 
     let _ = server.join();
     Ok(())

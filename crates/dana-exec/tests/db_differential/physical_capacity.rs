@@ -6,8 +6,8 @@ use dana_core::frontend::check_source;
 use dana_core::host::{lock::parse_lock, lock_fmt::format_lock, policy::parse_policy};
 use dana_core::ir::{Base, ColGrain, Field, Gen, Label, Payload, Risk, ScalarTy, Trust};
 use dana_exec::db::postgres::upsert::PostgresUpsertTx;
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::db::{SqlParam, parse_postgres_uri, postgres::PostgresClient};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use dana_exec::runtime::{RunConfig, run_with_config, run_with_config_opts};
 use dana_exec::vm::batch::BatchBuilder;
 use std::collections::BTreeMap;
@@ -262,9 +262,10 @@ sink one = db_upsert(Store, "dest", key: .id, allows: []) from s
     };
     assert!(matches!(run_with_config(&config), Err(e) if e.contains("same SQLite database")));
     let count = |name| -> Result<i64, Box<dyn Error>> {
-        let mut rows = conn.prepare(&format!("SELECT COUNT(*) FROM {name}"))?;
-        assert_eq!(rows.step()?, StepResult::Row);
-        Ok(rows.column_int64(0))
+        let mut stmt = conn.prepare(&format!("SELECT COUNT(*) FROM {name}"))?;
+        let mut rows = stmt.query();
+        let row = rows.next_row()?.ok_or("expected count row")?;
+        Ok(row.column_int64(0))
     };
     assert_eq!(count("dest")?, 0);
     assert_eq!(count("other")?, 0);
@@ -390,11 +391,10 @@ fn sqlite_large_same_db_rollback_journal_upsert_does_not_deadlock() -> Result<()
     {
         let mut ins = conn.prepare("INSERT INTO src (id, payload) VALUES (?1, ?2)")?;
         for id in 1..=3_600i64 {
+            ins.clear_bindings();
             ins.bind_int64(1, id)?;
             ins.bind_text(2, &big)?;
-            assert_eq!(ins.step()?, StepResult::Done);
-            ins.reset()?;
-            ins.clear_bindings()?;
+            ins.execute()?;
         }
     }
     conn.execute_batch("COMMIT")?;
@@ -441,8 +441,10 @@ fn sqlite_large_same_db_rollback_journal_upsert_does_not_deadlock() -> Result<()
     };
     run_with_config(&cfg)?;
     let mut cnt = conn.prepare("SELECT COUNT(*) FROM dst")?;
-    assert_eq!(cnt.step()?, StepResult::Row);
-    assert_eq!(cnt.column_int64(0), 3_600);
+    assert_eq!(
+        cnt.query().next_row()?.ok_or("count row")?.column_int64(0),
+        3_600
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

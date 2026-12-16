@@ -25,7 +25,6 @@ use dana_exec::formats::csv::stream_csv_source;
 use dana_exec::formats::csv_write::{write_csv_batch, write_csv_header};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::formats::parquet::reader::{read_parquet_metadata, stream_parquet_source};
-use dana_exec::formats::parquet::rle::{bit_width_for_max, decode_rle_hybrid, encode_rle_hybrid};
 use dana_exec::formats::parquet::writer::ParquetWriter;
 use dana_exec::formats::{StreamSinks, parse_decimal_strict};
 use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
@@ -517,9 +516,9 @@ INSERT INTO items VALUES
             },
         ],
     };
-    let dummy_conn = dana_exec::ffi::SqliteConn::open_nofollow(
+    let dummy_conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
         bad_db.to_str().ok_or("utf8")?,
-        dana_exec::ffi::SqliteOpenMode::ReadOnly,
+        dana_exec::db::sqlite::SqliteOpenMode::ReadOnly,
     )?;
     let drift_err = verify_sqlite_table_lock(&dummy_conn, "x", &bad_lock);
     drop(dummy_conn);
@@ -570,42 +569,6 @@ INSERT INTO items VALUES
         out_txt.lines().collect::<Vec<_>>(),
         vec!["1|-2.500000000000000001", "2|99.125"]
     );
-    Ok(())
-}
-
-#[test]
-fn parquet_rle_hybrid_all_bitwidths_0_to_32() -> Result<(), Box<dyn Error>> {
-    for bw in 0u8..=32u8 {
-        let mask = if bw == 32 {
-            u32::MAX
-        } else if bw == 0 {
-            0
-        } else {
-            (1u32 << bw) - 1
-        };
-        let mut vals = Vec::new();
-        vals.extend(std::iter::repeat_n(0u32, 11));
-        for i in 0..23u32 {
-            let v = if bw == 0 {
-                0
-            } else {
-                (i.wrapping_mul(0x9E37_79B9).wrapping_add(bw as u32)) & mask
-            };
-            vals.push(v);
-        }
-        vals.extend(std::iter::repeat_n(mask, 9));
-        vals.push(0);
-        let mut buf = Vec::new();
-        encode_rle_hybrid(&vals, bw, &mut buf)?;
-        let (decoded, consumed) = decode_rle_hybrid(&buf, bw, vals.len())?;
-        assert_eq!(consumed, buf.len(), "bw={bw}");
-        assert_eq!(decoded, vals, "bw={bw}");
-    }
-    assert_eq!(bit_width_for_max(0), 0);
-    assert_eq!(bit_width_for_max(1), 1);
-    assert_eq!(bit_width_for_max(u32::MAX), 32);
-    assert!(encode_rle_hybrid(&[1], 0, &mut Vec::new()).is_err());
-    assert!(encode_rle_hybrid(&[16], 4, &mut Vec::new()).is_err());
     Ok(())
 }
 
@@ -686,11 +649,10 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         pw.write_batch(&batches[1])?;
         pw.finish()?;
 
-        let mut rf = fs::File::open(&p)?;
-        let meta = read_parquet_metadata(&mut rf)?;
-        assert_eq!(meta.row_groups.len(), 2);
+        let meta = read_parquet_metadata(fs::File::open(&p)?)?;
+        assert_eq!(meta.num_row_groups(), 2);
 
-        let all_read = parquet_test::read_parquet_fields(&mut rf, &fields)?;
+        let all_read = parquet_test::read_parquet_fields(fs::File::open(&p)?, &fields)?;
         assert_eq!(batches_to_rows(&all_read), batches_to_rows(&batches));
 
         let src_cols: Vec<IrColumn> = fields
@@ -714,7 +676,7 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
             on_ok: &mut on_ok,
             on_bad: &mut on_bad,
         };
-        stream_parquet_source(&mut rf, &src, Some(&[0, 4]), &mut sinks)?;
+        stream_parquet_source(fs::File::open(&p)?, &src, Some(&[0, 4]), &mut sinks)?;
         let proj_rows = batches_to_rows(&proj_batches);
         let projected_all: Vec<_> = batches_to_rows(&all_read)
             .into_iter()

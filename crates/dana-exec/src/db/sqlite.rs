@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
 use super::quote_sql_ident;
+pub use super::sqlite_conn::{
+    SQLITE_AUTH, SqliteConn, SqliteError, SqliteOpenMode, SqliteRow, SqliteRows, SqliteStmt,
+    SqliteValueType,
+};
 pub use super::sqlite_lock::{
     verify_sqlite_table_lock, verify_sqlite_table_lock_for_upsert,
     verify_sqlite_table_lock_with_covered,
-};
-use crate::ffi::{
-    SQLITE_AUTH, SqliteConn, SqliteFfiError, SqliteOpenMode, SqliteStmt, SqliteValueType,
-    StepResult,
 };
 use crate::formats::fs_safe::resolve_host_sqlite_path;
 use crate::formats::{
@@ -23,7 +23,7 @@ use dana_core::oracle::scalar::{compare, eval_expr};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub(crate) fn map_sqlite_err(e: SqliteFfiError) -> String {
+pub(crate) fn map_sqlite_err(e: SqliteError) -> String {
     let primary = e.code & 0xFF;
     match e.code {
         SQLITE_AUTH => "statement not permitted on read-only SQLite connection".to_owned(),
@@ -67,19 +67,19 @@ pub fn stream_sqlite_source(
         ));
     }
     let (resolved, _) = resolve_host_sqlite_path(db_path)?;
-    let conn =
+    let mut conn =
         SqliteConn::open_nofollow(&resolved, SqliteOpenMode::ReadOnly).map_err(map_sqlite_err)?;
     conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
         .map_err(map_sqlite_err)?;
 
-    let res = read_sqlite_snapshot(&conn, table, lock, source, on_batch);
+    let res = read_sqlite_snapshot(&mut conn, table, lock, source, on_batch);
     let _ = conn.set_read_authorizer(false);
     let _ = conn.execute_batch("ROLLBACK;");
     res
 }
 
 fn read_sqlite_snapshot(
-    conn: &SqliteConn,
+    conn: &mut SqliteConn,
     table: &str,
     lock: &EntryLock,
     source: &Source,
@@ -191,9 +191,10 @@ fn scan_sqlite_source_in_tx(
 
     let mut collected_for_sort: Option<Vec<Vec<Value>>> = (emit && !can_sql_order).then(Vec::new);
 
-    while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+    let mut rows = stmt.query();
+    while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
         for (ci, col) in source.columns.iter().enumerate() {
-            let payload = decode_sqlite_cell(&stmt, ci, &col.raw, col.ty)?;
+            let payload = decode_sqlite_cell(&row, ci, &col.raw, col.ty)?;
             row_vals[ci].1 = payload.clone();
             if !row_vals[ci].valid() {
                 return Err(format!(
@@ -270,7 +271,7 @@ fn scan_sqlite_source_in_tx(
 }
 
 pub(crate) fn decode_sqlite_cell(
-    stmt: &SqliteStmt<'_>,
+    stmt: &SqliteRow<'_>,
     col_idx: usize,
     col_name: &str,
     ty: ScalarTy,
@@ -394,7 +395,8 @@ pub(crate) fn decode_sqlite_cell(
 }
 
 pub struct SqliteUpsertTx {
-    stmt: SqliteStmt<'static>,
+    conn: SqliteConn,
+    upsert_sql: String,
     fields: Vec<Field>,
     key_indices: Vec<usize>,
     seen_keys: ExactKeySet,
@@ -494,9 +496,10 @@ impl SqliteUpsertTx {
             )
         };
 
-        let stmt = conn.prepare_owned(&upsert_sql).map_err(map_sqlite_err)?;
+        let _ = conn.prepare(&upsert_sql).map_err(map_sqlite_err)?;
         Ok(Self {
-            stmt,
+            conn,
+            upsert_sql,
             fields: fields.to_vec(),
             key_indices,
             seen_keys: ExactKeySet::new(),
@@ -515,7 +518,10 @@ impl SqliteUpsertTx {
                 batch.cols.len()
             ));
         }
-        let stmt = &mut self.stmt;
+        let mut stmt = self
+            .conn
+            .prepare(&self.upsert_sql)
+            .map_err(map_sqlite_err)?;
         for row in 0..batch.len {
             if !self
                 .seen_keys
@@ -524,23 +530,19 @@ impl SqliteUpsertTx {
                 return Err("duplicate key in db_upsert input".into());
             }
 
-            stmt.reset().map_err(map_sqlite_err)?;
-            stmt.clear_bindings().map_err(map_sqlite_err)?;
+            stmt.clear_bindings();
             for (ci, (col, _field)) in batch.cols.iter().zip(&self.fields).enumerate() {
                 let idx =
                     i32::try_from(ci + 1).map_err(|_| "SQL parameter index overflow".to_owned())?;
-                bind_col_cell(stmt, idx, col, row)?;
+                bind_col_cell(&mut stmt, idx, col, row)?;
             }
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {}
+            stmt.execute().map_err(map_sqlite_err)?;
         }
         Ok(())
     }
 
     pub fn commit(mut self) -> Result<(), String> {
-        self.stmt
-            .connection()
-            .execute_batch("COMMIT;")
-            .map_err(map_sqlite_err)?;
+        self.conn.execute_batch("COMMIT;").map_err(map_sqlite_err)?;
         self.committed = true;
         Ok(())
     }
@@ -549,7 +551,7 @@ impl SqliteUpsertTx {
 impl Drop for SqliteUpsertTx {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.stmt.connection().execute_batch("ROLLBACK;");
+            let _ = self.conn.execute_batch("ROLLBACK;");
         }
     }
 }

@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::quote_sql_ident;
-use super::sqlite::map_sqlite_err;
-use crate::ffi::{SqliteConn, SqliteValueType, StepResult};
+use super::sqlite::{SqliteConn, SqliteValueType, map_sqlite_err};
 use dana_core::host::lock::{EntryLock, NativeType};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,6 +48,8 @@ fn check_declared_type_lossless(
         NativeType::DurationUs => up.contains("DURATION") || up.contains("INT"),
         NativeType::Smallint
         | NativeType::TextSized(_)
+        | NativeType::Bpchar
+        | NativeType::BpcharSized(_)
         | NativeType::Uuid
         | NativeType::NumericSized { .. }
         | NativeType::TimestamptzSized(_)
@@ -108,19 +109,21 @@ fn resolve_sqlite_covered_tables(
                  WHERE type IN ('table', 'index') AND rootpage > 0",
             )
             .map_err(map_sqlite_err)?;
-        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-            let rootpage = stmt.column_int64(0);
-            let tbl = stmt.column_text(1).map_err(map_sqlite_err)?;
+        let mut rows = stmt.query();
+        while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+            let rootpage = row.column_int64(0);
+            let tbl = row.column_text(1).map_err(map_sqlite_err)?;
             rootpage_to_tbl.insert(rootpage, tbl);
         }
     }
     let quoted_table = quote_sql_ident(table)?;
     let explain = format!("EXPLAIN SELECT * FROM main.{quoted_table}");
     let mut stmt = conn.prepare(&explain).map_err(map_sqlite_err)?;
-    while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-        let opcode = stmt.column_text(1).map_err(map_sqlite_err)?;
-        let p2 = stmt.column_int64(3);
-        let p3 = stmt.column_int64(4);
+    let mut rows = stmt.query();
+    while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+        let opcode = row.column_text(1).map_err(map_sqlite_err)?;
+        let p2 = row.column_int64(3);
+        let p3 = row.column_int64(4);
         if opcode == "OpenRead" && p3 == 0 && p2 > 0 {
             if p2 == 1 {
                 covered.insert("sqlite_master".to_owned());
@@ -154,12 +157,13 @@ fn verify_sqlite_table_lock_inner(
             )
             .map_err(map_sqlite_err)?;
         stmt.bind_text(1, table).map_err(map_sqlite_err)?;
-        if stmt.step().map_err(map_sqlite_err)? != StepResult::Row {
+        let mut rows = stmt.query();
+        let Some(row) = rows.next_row().map_err(map_sqlite_err)? else {
             return Err(format!(
                 "SQLite schema drift: table '{table}' does not exist"
             ));
-        }
-        stmt.column_text(0).map_err(map_sqlite_err)?
+        };
+        row.column_text(0).map_err(map_sqlite_err)?
     };
 
     if matches!(mode, SqliteLockMode::Upsert { .. }) && rel_type == "view" {
@@ -173,13 +177,14 @@ fn verify_sqlite_table_lock_inner(
     {
         let pragma = format!("PRAGMA main.table_xinfo({quoted_table})");
         let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
-        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-            let name = stmt.column_text(1).map_err(map_sqlite_err)?;
-            let declared_type = stmt.column_text(2).map_err(map_sqlite_err)?;
-            let notnull = stmt.column_int64(3) != 0;
-            let has_default = stmt.column_type(4) != SqliteValueType::Null;
-            let pk = stmt.column_int64(5);
-            let hidden = stmt.column_int64(6);
+        let mut rows = stmt.query();
+        while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+            let name = row.column_text(1).map_err(map_sqlite_err)?;
+            let declared_type = row.column_text(2).map_err(map_sqlite_err)?;
+            let notnull = row.column_int64(3) != 0;
+            let has_default = row.column_type(4) != SqliteValueType::Null;
+            let pk = row.column_int64(5);
+            let hidden = row.column_int64(6);
             live_cols.push(LiveColInfo {
                 name,
                 declared_type,
@@ -262,10 +267,11 @@ fn verify_sqlite_table_lock_inner(
         {
             let pragma = format!("PRAGMA main.index_list({quoted_table})");
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let idx_name = stmt.column_text(1).map_err(map_sqlite_err)?;
-                let unique = stmt.column_int64(2) != 0;
-                let partial = stmt.column_int64(4) != 0;
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let idx_name = row.column_text(1).map_err(map_sqlite_err)?;
+                let unique = row.column_int64(2) != 0;
+                let partial = row.column_int64(4) != 0;
                 if unique {
                     if partial {
                         if is_upsert {
@@ -285,13 +291,14 @@ fn verify_sqlite_table_lock_inner(
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
             let mut cols = BTreeSet::new();
             let mut valid = true;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let cid = stmt.column_int64(1);
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let cid = row.column_int64(1);
                 if cid < 0 {
                     valid = false;
                     break;
                 }
-                let col_name = stmt.column_text(2).map_err(map_sqlite_err)?;
+                let col_name = row.column_text(2).map_err(map_sqlite_err)?;
                 cols.insert(col_name);
             }
             if valid && !cols.is_empty() {

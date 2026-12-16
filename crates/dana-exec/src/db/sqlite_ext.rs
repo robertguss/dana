@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::db::quote_sql_ident;
-use crate::db::sqlite::map_sqlite_err;
-use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteValueType, StepResult};
+use crate::db::sqlite::{SqliteConn, SqliteOpenMode, SqliteValueType, map_sqlite_err};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
 use dana_core::host::lock::NativeType;
 use dana_core::ir::quote;
@@ -46,10 +45,11 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
                  ORDER BY name",
             )
             .map_err(map_sqlite_err)?;
-        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-            let name = stmt.column_text(0).map_err(map_sqlite_err)?;
-            let is_virtual = if stmt.column_type(1) != SqliteValueType::Null {
-                let ddl = stmt.column_text(1).map_err(map_sqlite_err)?;
+        let mut rows = stmt.query();
+        while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+            let name = row.column_text(0).map_err(map_sqlite_err)?;
+            let is_virtual = if row.column_type(1) != SqliteValueType::Null {
+                let ddl = row.column_text(1).map_err(map_sqlite_err)?;
                 ddl.trim_start()
                     .to_ascii_uppercase()
                     .starts_with("CREATE VIRTUAL TABLE")
@@ -69,12 +69,13 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
         {
             let pragma = format!("PRAGMA main.table_xinfo({quoted_table})");
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let name = stmt.column_text(1).map_err(map_sqlite_err)?;
-                let declared_type = stmt.column_text(2).map_err(map_sqlite_err)?;
-                let notnull = stmt.column_int64(3) != 0;
-                let pk = stmt.column_int64(5);
-                let hidden = stmt.column_int64(6);
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let name = row.column_text(1).map_err(map_sqlite_err)?;
+                let declared_type = row.column_text(2).map_err(map_sqlite_err)?;
+                let notnull = row.column_int64(3) != 0;
+                let pk = row.column_int64(5);
+                let hidden = row.column_int64(6);
                 let native_type = map_sqlite_declared_type(&declared_type);
                 columns.push(SqliteIntrospectedColumn {
                     name,
@@ -110,10 +111,11 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
         {
             let pragma = format!("PRAGMA main.index_list({quoted_table})");
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let idx_name = stmt.column_text(1).map_err(map_sqlite_err)?;
-                let unique = stmt.column_int64(2) != 0;
-                let partial = stmt.column_int64(4) != 0;
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let idx_name = row.column_text(1).map_err(map_sqlite_err)?;
+                let unique = row.column_int64(2) != 0;
+                let partial = row.column_int64(4) != 0;
                 if unique && !partial {
                     idx_names.push(idx_name);
                 }
@@ -125,13 +127,14 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
             let mut cols = Vec::new();
             let mut valid = true;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let cid = stmt.column_int64(1);
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let cid = row.column_int64(1);
                 if cid < 0 {
                     valid = false;
                     break;
                 }
-                let cname = stmt.column_text(2).map_err(map_sqlite_err)?;
+                let cname = row.column_text(2).map_err(map_sqlite_err)?;
                 if !columns
                     .iter()
                     .any(|c| c.name == cname && !c.nullable && c.hidden == 0)
