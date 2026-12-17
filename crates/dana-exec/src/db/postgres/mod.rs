@@ -364,34 +364,26 @@ impl PostgresClient {
     ) -> Result<(), String> {
         let mut bb = BatchBuilder::new(col_tys.to_vec(), DEFAULT_BATCH_SIZE);
         let mut row_payloads = vec![Payload::None; col_tys.len()];
-        let mut checked = false;
 
-        let mut iter = if params.is_empty() {
-            self.client
-                .query_typed_raw(sql, std::iter::empty::<(PgParamValue<'_>, Type)>())
-                .map_err(sanitize_pg_error)?
-        } else {
-            let wrapped: Vec<PgParamValue<'_>> = params.iter().map(PgParamValue).collect();
-            self.client
-                .query_raw(sql, wrapped)
-                .map_err(sanitize_pg_error)?
-        };
+        let stmt = self.client.prepare(sql).map_err(sanitize_pg_error)?;
+        let fields: Vec<PgFieldDesc> = stmt
+            .columns()
+            .iter()
+            .map(|c| PgFieldDesc {
+                name: c.name().to_owned(),
+                type_oid: c.type_().oid(),
+                format_code: 1,
+            })
+            .collect();
+        validate_pg_result_schema(&fields, col_tys)?;
 
-        let mut fields: Vec<PgFieldDesc> = Vec::new();
+        let wrapped: Vec<PgParamValue<'_>> = params.iter().map(PgParamValue).collect();
+        let mut iter = self
+            .client
+            .query_raw(&stmt, wrapped)
+            .map_err(sanitize_pg_error)?;
+
         while let Some(row) = iter.next().map_err(sanitize_pg_error)? {
-            if !checked {
-                fields = row
-                    .columns()
-                    .iter()
-                    .map(|c| PgFieldDesc {
-                        name: c.name().to_owned(),
-                        type_oid: c.type_().oid(),
-                        format_code: 1,
-                    })
-                    .collect();
-                validate_pg_result_schema(&fields, col_tys)?;
-                checked = true;
-            }
             for (ci, (field, &ty)) in fields.iter().zip(col_tys).enumerate() {
                 let raw: Option<PgRawBytes<'_>> = row.try_get(ci).map_err(sanitize_pg_error)?;
                 let p = decode_pg_cell(field.type_oid, 1, raw.map(|b| b.0), &field.name, ty)?;
