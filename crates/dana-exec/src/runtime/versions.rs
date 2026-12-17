@@ -255,6 +255,9 @@ pub fn parse_input_manifest(path: &Path) -> Result<BTreeMap<String, String>, Str
     file.take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("failed to read input manifest '{}': {e}", path.display()))?;
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("input manifest exceeds 16 MiB limit".into());
+    }
     let text =
         String::from_utf8(raw).map_err(|_| "input manifest must be valid UTF-8".to_owned())?;
     let mut entries = BTreeMap::new();

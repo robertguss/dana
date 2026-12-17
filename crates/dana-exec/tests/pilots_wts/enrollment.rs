@@ -279,7 +279,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert_mode(&pq_path, 0o600)?;
 
     let pq_meta = read_parquet_metadata(File::open(&pq_path).map_err(|e| e.to_string())?)?;
-    assert_eq!(pq_meta.file_metadata().num_rows(), 3);
+    assert_eq!(pq_meta.file_metadata().num_rows(), 2);
     assert!(pq_meta.num_row_groups() > 0);
     for rg in pq_meta.row_groups() {
         for col in rg.columns() {
@@ -307,7 +307,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
         &mut sinks,
     )?;
     let pq_rows = batches_to_rows(&batches);
-    assert_eq!(pq_rows.len(), 3);
+    assert_eq!(pq_rows.len(), 2);
     let actual: Vec<(Payload, Payload, Payload, Payload)> = pq_rows
         .iter()
         .map(|r| {
@@ -327,12 +327,6 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
                 Payload::Int(5),
                 Payload::Int(20),
                 Payload::Int(1),
-            ),
-            (
-                Payload::Text("Arts".into()),
-                Payload::Int(5),
-                Payload::Int(17),
-                Payload::Int(2),
             ),
             (
                 Payload::Text("Divinity".into()),

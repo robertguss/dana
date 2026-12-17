@@ -394,6 +394,7 @@ sink out = stdout from p
         db_oid: 1,
         rel_oid: 10,
         covered_oids: BTreeSet::from([10]),
+        has_inherited_children: false,
         interval_cols: BTreeSet::new(),
         validated_checks: BTreeSet::new(),
     };
@@ -405,6 +406,17 @@ sink out = stdout from p
             &u_total.program.sources[0]
         )?,
         PgSqlAdmissionPlan::CatalogProven
+    );
+    let mut inherited_id = base_id.clone();
+    inherited_id.has_inherited_children = true;
+    assert_eq!(
+        plan_pg_sql_admission(
+            "domain_total",
+            total_lock,
+            &inherited_id,
+            &u_total.program.sources[0]
+        )?,
+        PgSqlAdmissionPlan::NeedsFullScan
     );
 
     let src_fin = r#"
@@ -561,6 +573,49 @@ sink out = stdout from p
     assert!(
         run_with_config_opts(&cfg, false).is_err(),
         "filtered-out scale-19 numeric row must fail VM admission"
+    );
+
+    pgc.execute(
+        "CREATE TABLE domain_total (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+        &[],
+    )?;
+    pgc.execute(
+        "CREATE TABLE domain_total_child () INHERITS (domain_total)",
+        &[],
+    )?;
+    pgc.execute("INSERT INTO domain_total VALUES (1, 'parent')", &[])?;
+    pgc.execute("INSERT INTO domain_total_child VALUES (1, 'child')", &[])?;
+    let src_inh_agg = r#"
+schema Total {
+  id: Int
+  name: Text
+  key(.id)
+}
+source s = db(Pg, "domain_total") as Total
+pipeline p = s |> group_by(.name) |> summarize(n: count())
+sink out = stdout from p
+"#;
+    let inh_path = dir.join("inh.dana");
+    fs::write(&inh_path, src_inh_agg)?;
+    let cfg_inh = RunConfig {
+        file: inh_path,
+        policy: pol,
+        lock: Some(lock),
+        root: None,
+        db_bindings: BTreeMap::from([("Pg".to_owned(), pg.uri_verify_full())]),
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
+    };
+    assert!(
+        run_with_config_opts(&cfg_inh, true).is_err(),
+        "duplicate key across inherited PostgreSQL child must fail pushed execution"
+    );
+    assert!(
+        run_with_config_opts(&cfg_inh, false).is_err(),
+        "duplicate key across inherited PostgreSQL child must fail VM execution"
     );
     Ok(())
 }

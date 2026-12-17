@@ -18,10 +18,11 @@ The reference units live in [deploy/systemd/dana-mcp.socket](../deploy/systemd/d
 
 ## Installation
 
-1. Create dedicated system users:
+1. Create dedicated system users (granting `dana-host` read-only `dana-agent` group membership so both `dana-run@.service` and manual `sudo -u dana-host` recovery can read `0750` `/srv/dana/workspace`):
    ```bash
    useradd --system --no-create-home --shell /usr/sbin/nologin dana-agent
    useradd --system --no-create-home --shell /usr/sbin/nologin dana-host
+   usermod -aG dana-agent dana-host
    ```
 2. Create isolated directories with owner-only modes on regulated paths:
    ```bash

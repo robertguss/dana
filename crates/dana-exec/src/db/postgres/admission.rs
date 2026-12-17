@@ -188,6 +188,15 @@ fn collect_top_level_and_conjuncts<'a>(slice: &'a [Tok], out: &mut Vec<&'a [Tok]
                 depth -= 1;
             }
             Tok::Or if depth == 0 => return false,
+            Tok::Ident(w)
+                if depth == 0
+                    && matches!(
+                        w.as_str(),
+                        "case" | "when" | "then" | "else" | "end" | "between"
+                    ) =>
+            {
+                return false;
+            }
             Tok::And if depth == 0 => split_points.push(idx),
             _ => {}
         }
@@ -342,6 +351,9 @@ pub fn plan_pg_sql_admission(
             return Ok(PgSqlAdmissionPlan::NeedsFullScan);
         }
     }
+    if !source.keys.is_empty() && identity.has_inherited_children {
+        return Ok(PgSqlAdmissionPlan::NeedsFullScan);
+    }
     for key in &source.keys {
         let raw_cols: BTreeSet<&str> = key
             .iter()
@@ -490,6 +502,12 @@ mod tests {
             "MixedCol",
             &set(&[
                 "CHECK (mixedcol <> 'NaN'::float8 AND mixedcol <> 'Infinity'::float8 AND mixedcol <> '-Infinity'::float8)",
+            ]),
+        ));
+        assert!(!pg_check_proves_float_finite(
+            "x",
+            &set(&[
+                "CHECK (CASE WHEN false THEN true AND x <> 'NaN'::float8 AND x <> 'Infinity'::float8 AND x <> '-Infinity'::float8 AND true ELSE true END)",
             ]),
         ));
     }

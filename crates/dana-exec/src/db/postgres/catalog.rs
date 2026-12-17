@@ -18,6 +18,7 @@ pub struct PgTableIdentity {
     pub db_oid: i64,
     pub rel_oid: i64,
     pub covered_oids: BTreeSet<i64>,
+    pub has_inherited_children: bool,
     pub interval_cols: BTreeSet<String>,
     pub validated_checks: BTreeSet<String>,
 }
@@ -334,7 +335,7 @@ impl PostgresClient {
         if matches!(mode, PgLockMode::Read) && matches!(relkind.as_str(), "r" | "p") {
             let chk_sql = "SELECT pg_catalog.pg_get_constraintdef(c.oid) \
                            FROM pg_catalog.pg_constraint c \
-                           WHERE c.conrelid = $1::oid AND c.contype = 'c' AND c.convalidated";
+                           WHERE c.conrelid = $1::oid AND c.contype = 'c' AND c.convalidated AND NOT c.connoinherit";
             self.query_rows_text(chk_sql, &[SqlParam::Int(table_oid)], |_, cells| {
                 if let Some(Some(raw)) = cells.first()
                     && let Ok(def) = std::str::from_utf8(raw)
@@ -587,12 +588,14 @@ impl PostgresClient {
             }
             Ok(())
         })?;
+        let has_inherited_children = relkind == "r" && covered_oids.len() > 1;
         Ok((
             PgTableIdentity {
                 cluster,
                 db_oid,
                 rel_oid,
                 covered_oids,
+                has_inherited_children,
                 interval_cols: BTreeSet::new(),
                 validated_checks: BTreeSet::new(),
             },

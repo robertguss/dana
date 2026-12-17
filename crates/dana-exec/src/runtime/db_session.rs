@@ -247,6 +247,12 @@ impl DbReadSessions {
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, target.conn_name, target.binding)?;
         let ids = session.ensure_verified(target.conn_name, &[(target.table, target.lock)])?;
+        let pg_has_inherited_children = ids.first().is_some_and(|id| {
+            matches!(
+                id,
+                DbSourceIdentity::Postgres(pg_id) if pg_id.has_inherited_children
+            )
+        });
         if let Some(id) = ids.into_iter().next() {
             self.record_source_identity(id, source_idx, target.table)?;
         }
@@ -257,7 +263,7 @@ impl DbReadSessions {
             .contains(&source_idx);
         let can_cancel = already_admitted
             || (matches!(session, ReadSession::Postgres { .. })
-                && !pg_table_needs_admission(source, target.lock));
+                && !pg_table_needs_admission(source, target.lock, pg_has_inherited_children));
         let mut gated = |batch: ColumnBatch| -> Result<PushFlow, String> {
             let flow = on_batch(batch)?;
             Ok(if can_cancel { flow } else { PushFlow::Continue })
@@ -523,7 +529,14 @@ impl DbReadSessions {
     }
 }
 
-fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
+fn pg_table_needs_admission(
+    source: &Source,
+    lock: &EntryLock,
+    has_inherited_children: bool,
+) -> bool {
+    if !source.keys.is_empty() && has_inherited_children {
+        return true;
+    }
     for col in &source.columns {
         if col.predicate.is_some() {
             return true;
@@ -583,6 +596,7 @@ mod tests {
             db_oid,
             rel_oid,
             covered_oids: covered.iter().copied().collect(),
+            has_inherited_children: false,
             interval_cols: BTreeSet::new(),
             validated_checks: BTreeSet::new(),
         }
