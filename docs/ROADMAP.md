@@ -42,7 +42,7 @@ Make regulated jobs genuinely operable and eliminate fragile NIH runtime mainten
   - Closed the `1+1=2` / `1+4=5` / `1+1+1+1+1=5` complementary suppression reconstruction holes across Lean (`Relations.lean`), Rust Oracle (`suppress.rs`), and VM (`vm/agg.rs`) (`h >= 2 && S >= k + h - 1`).
   - Replaced file-wide release grants with exact per-sink / per-plan `allow release "<digest>" sink <name> plan <idx> "<reason>"` targeting (plus shared-plan anti-piggyback guard) and added `releases` to `dana explain`.
   - Added mandatory owner-only `dana.ledger` (`0600`/`0700`, `O_NOFOLLOW`, `nlink == 1`, exclusive `File::lock()`) on all regulated `dana run --allow-export` and `release_budget`-governed runs, with pre-effect `prepared` → `sink_committed` → `committed`/`failed` JSONL records, cross-run `release_budget` enforcement debited at `prepared` time, `--resume <run_id>` multi-sink recovery, `--idempotency-key`, `dana ledger status [--json]`, `--expected-policy-sha256`, `--expected-lock-sha256`, `--input-manifest` + post-read file TOCTOU detection, and MCP ledger isolation.
-  - Added Linux reference host deployment with OS isolation (`deploy/systemd/dana-mcp.service`, `deploy/systemd/dana-run@.service`, `deploy/host-run.sh`, [DEPLOYMENT.md](DEPLOYMENT.md)).
+  - Added Linux reference host deployment with OS isolation (`deploy/systemd/dana-mcp.socket`, `deploy/systemd/dana-mcp@.service`, `deploy/systemd/dana-run@.service`, `deploy/host-run.sh`, [DEPLOYMENT.md](DEPLOYMENT.md)).
 
 ### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth
 Remove everyday ETL blockers and replace smoke checks with real verification.

@@ -7,9 +7,10 @@ Type=simple
 User=dana-agent
 Group=dana-agent
 UMask=0077
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
 ExecStart=/usr/local/bin/dana mcp --workspace /srv/dana/workspace --policy /etc/dana/public-meta/dana.policy --lock /etc/dana/public-meta/schema.lock
-Restart=on-failure
-RestartSec=2s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -30,6 +31,3 @@ MemoryMax=768M
 CPUQuota=100%
 ReadOnlyPaths=/srv/dana/workspace /etc/dana/public-meta
 InaccessiblePaths=/var/lib/dana /etc/dana/policy /etc/dana/secrets /etc/dana/jobs
-
-[Install]
-WantedBy=multi-user.target

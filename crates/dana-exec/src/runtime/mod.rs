@@ -65,20 +65,39 @@ use versions::{
 
 pub fn run_cli(rest: &[String]) -> Result<(), String> {
     let cfg = parse_run_args(rest)?;
-    let out = run_with_config(&cfg)?;
-    if !out.is_empty() {
-        io::stdout()
-            .write_all(out.as_bytes())
-            .map_err(|e| format!("write error: {e}"))?;
-    }
-    Ok(())
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    run_with_config_to_writer(&cfg, true, &mut handle)
 }
 
 pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
     run_with_config_opts(cfg, true)
 }
 
+pub fn run_with_config_to_writer(
+    cfg: &RunConfig,
+    enable_pushdown: bool,
+    out_writer: &mut dyn Write,
+) -> Result<(), String> {
+    let trailing = run_with_config_inner(cfg, enable_pushdown, Some(out_writer))?;
+    if !trailing.is_empty() {
+        out_writer
+            .write_all(trailing.as_bytes())
+            .and_then(|_| out_writer.flush())
+            .map_err(|e| format!("write error: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
+    run_with_config_inner(cfg, enable_pushdown, None)
+}
+
+fn run_with_config_inner(
+    cfg: &RunConfig,
+    enable_pushdown: bool,
+    stdout_writer: Option<&mut dyn Write>,
+) -> Result<String, String> {
     let secret_rules = build_operator_secret_rules(cfg);
     let bundle = load_entry_workspace(&cfg.file)
         .map_err(|e| redact_operator_error_with(&e, &secret_rules))?;
@@ -174,7 +193,7 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
         enable_pushdown,
         run_budget_targets,
     };
-    let res = execute_checked(cfg, &ctx);
+    let res = execute_checked(cfg, &ctx, stdout_writer);
     match res {
         Ok(out) => Ok(out),
         Err(failure) => {
@@ -343,7 +362,11 @@ fn prepare_runtime_env<'a>(
     })
 }
 
-fn execute_checked(cfg: &RunConfig, ctx: &ExecuteCtx<'_>) -> Result<String, RunFailure> {
+fn execute_checked(
+    cfg: &RunConfig,
+    ctx: &ExecuteCtx<'_>,
+    stdout_writer: Option<&mut dyn Write>,
+) -> Result<String, RunFailure> {
     let mut ledger = match &cfg.durability.ledger {
         Some(path) => Some(LedgerSession::open_locked(path).map_err(RunFailure::Preflight)?),
         None => None,
@@ -356,11 +379,18 @@ fn execute_checked(cfg: &RunConfig, ctx: &ExecuteCtx<'_>) -> Result<String, RunF
                 .check_resume_preflight(rid)
                 .map_err(RunFailure::Preflight)?;
         } else {
-            let is_known_idem = cfg
-                .durability
-                .idempotency_key
-                .as_deref()
-                .is_some_and(|k| sess.state().idempotency_index.contains_key(k));
+            let is_known_idem = match cfg.durability.idempotency_key.as_deref() {
+                Some(k) => sess
+                    .state()
+                    .check_idempotency_preflight(
+                        k,
+                        &ctx.program_digest,
+                        &ctx.policy_sha256,
+                        ctx.lock_sha256.as_deref(),
+                    )
+                    .map_err(RunFailure::Preflight)?,
+                None => false,
+            };
             if !is_known_idem {
                 sess.state()
                     .check_release_budgets(&cfg.policy, &ctx.run_budget_targets)
@@ -412,7 +442,7 @@ fn execute_checked(cfg: &RunConfig, ctx: &ExecuteCtx<'_>) -> Result<String, RunF
     let sink_names: Vec<String> = ctx.program.sinks.iter().map(|s| s.name.clone()).collect();
     let Some(ref mut sess) = ledger else {
         return taken
-            .commit_all_with_hook(&sink_names, ctx.requires_export, |_| Ok(()))
+            .commit_all_with_hook(&sink_names, ctx.requires_export, stdout_writer, |_| Ok(()))
             .map_err(|e| RunFailure::Commit {
                 sink: e.sink,
                 detail: e.detail,
@@ -500,18 +530,19 @@ fn execute_checked(cfg: &RunConfig, ctx: &ExecuteCtx<'_>) -> Result<String, RunF
         }
         rid
     };
-    let commit_res = taken.commit_all_with_hook(&sink_names, ctx.requires_export, |idx| {
-        let spec = sink_specs
-            .get(idx)
-            .ok_or_else(|| "internal ledger error: missing sink spec".to_owned())?;
-        sess.append(LedgerRecord::SinkCommitted {
-            run_id: run_id.clone(),
-            ts_utc: now_utc_rfc3339(),
-            sink_index: idx,
-            sink_name: spec.name.clone(),
-            target: spec.target.clone(),
-        })
-    });
+    let commit_res =
+        taken.commit_all_with_hook(&sink_names, ctx.requires_export, stdout_writer, |idx| {
+            let spec = sink_specs
+                .get(idx)
+                .ok_or_else(|| "internal ledger error: missing sink spec".to_owned())?;
+            sess.append(LedgerRecord::SinkCommitted {
+                run_id: run_id.clone(),
+                ts_utc: now_utc_rfc3339(),
+                sink_index: idx,
+                sink_name: spec.name.clone(),
+                target: spec.target.clone(),
+            })
+        });
     match commit_res {
         Ok(out) => {
             sess.append(LedgerRecord::Committed {

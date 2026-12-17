@@ -192,6 +192,35 @@ impl LedgerState {
         Ok(())
     }
 
+    pub fn check_idempotency_preflight(
+        &self,
+        key: &str,
+        program_digest: &str,
+        policy_sha256: &str,
+        lock_sha256: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(run_id) = self.idempotency_index.get(key) else {
+            return Ok(false);
+        };
+        let Some(run) = self.runs.get(run_id) else {
+            return Err(format!("corrupt ledger: missing run '{run_id}'"));
+        };
+        if !run.committed {
+            return Err(format!(
+                "idempotency key '{key}' has incomplete run '{run_id}'; inspect with 'dana ledger status' and recover with --resume {run_id}"
+            ));
+        }
+        if run.prepared.program_digest != program_digest
+            || run.prepared.policy_sha256 != policy_sha256
+            || run.prepared.lock_sha256.as_deref() != lock_sha256
+        {
+            return Err(format!(
+                "idempotency key '{key}' already committed for run '{run_id}' with different program, policy, lock, or inputs"
+            ));
+        }
+        Ok(true)
+    }
+
     pub fn check_idempotency(
         &self,
         key: &str,

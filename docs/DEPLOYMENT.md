@@ -14,7 +14,7 @@ Dana separates **agent authoring** (`dana mcp`) from **regulated execution** (`d
 | `/var/lib/dana/data` | `dana-host:dana-host` | `0700` (`0600` files) | `InaccessiblePaths` | Read-write |
 | `/var/lib/dana/ledger` | `dana-host:dana-host` | `0700` (`0600` `dana.ledger`) | `InaccessiblePaths` | Read-write |
 
-The reference units live in [deploy/systemd/dana-mcp.service](../deploy/systemd/dana-mcp.service) and [deploy/systemd/dana-run@.service](../deploy/systemd/dana-run@.service), with the host wrapper in [deploy/host-run.sh](../deploy/host-run.sh).
+The reference units live in [deploy/systemd/dana-mcp.socket](../deploy/systemd/dana-mcp.socket), [deploy/systemd/dana-mcp@.service](../deploy/systemd/dana-mcp@.service), and [deploy/systemd/dana-run@.service](../deploy/systemd/dana-run@.service) (with `SupplementaryGroups=dana-agent` so `dana-host` can read `0750` `/srv/dana/workspace`), with the host wrapper in [deploy/host-run.sh](../deploy/host-run.sh).
 
 ## Installation
 
@@ -35,9 +35,11 @@ The reference units live in [deploy/systemd/dana-mcp.service](../deploy/systemd/
    install -m 0755 target/release/dana /usr/local/bin/dana
    install -d -m 0755 /usr/local/libexec/dana
    install -m 0755 deploy/host-run.sh /usr/local/libexec/dana/host-run.sh
-   install -m 0644 deploy/systemd/dana-mcp.service /etc/systemd/system/dana-mcp.service
+   install -m 0644 deploy/systemd/dana-mcp.socket /etc/systemd/system/dana-mcp.socket
+   install -m 0644 deploy/systemd/dana-mcp@.service /etc/systemd/system/dana-mcp@.service
    install -m 0644 deploy/systemd/dana-run@.service /etc/systemd/system/dana-run@.service
    systemctl daemon-reload
+   systemctl enable --now dana-mcp.socket
    ```
 
 ## Operator Release & Pinning Workflow
@@ -60,7 +62,7 @@ The reference units live in [deploy/systemd/dana-mcp.service](../deploy/systemd/
    DANA_EXPECTED_LOCK_SHA256=<sha256sum of schema.lock>
    DANA_INPUT_MANIFEST=/etc/dana/jobs/job.inputs.sha256
    ```
-   Inject database passwords or HMAC keys via `fnox` (`DANA_USE_FNOX=1`), owner-only `--secret-file`, or PostgreSQL `passfile` (never raw secrets on argv).
+   Inject database passwords or HMAC keys via `fnox` (`DANA_USE_FNOX=1`), owner-only `--secret-file`, or PostgreSQL `password_file` (never raw secrets on argv).
 4. **Run the job:**
    ```bash
    systemctl start dana-run@quarterly-report.service
@@ -92,3 +94,4 @@ If a multi-sink run fails partway through commit (for example, sink 0 commits a 
 - The host Linux kernel, `root`, and the `dana-host` operator account remain in the trusted computing base.
 - `dana mcp` runs under `dana-agent` with `PrivateNetwork=yes`, `InaccessiblePaths` on `/var/lib/dana` and `/etc/dana/secrets`, and explicitly rejects `--ledger`, `--resume`, `--idempotency-key`, `--input-manifest`, and `DANA_LEDGER`.
 - Pre-effect `prepared` accounting ensures a crash or forced failure after preparation still consumes `release_budget`, preventing crash-retry budget exhaustion bypasses.
+- All durable sinks (`file`, `db_upsert`) commit before visible `stdout` sinks are written and acknowledged; `stdout` itself is non-transactional, so a hard crash (`SIGKILL`) between `write(1)` and the `sink_committed` `fsync` leaves an unavoidable delivery ambiguity that operators resolve via `dana ledger status`.

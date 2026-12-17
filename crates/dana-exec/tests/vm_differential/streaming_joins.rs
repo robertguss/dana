@@ -421,7 +421,7 @@ sink out = stdout from p
 }
 
 #[test]
-fn h7_sqlite_pushed_sum_overflow_past_batch_one_under_limit_fails_both_modes()
+fn h7_sqlite_sum_overflow_past_batch_one_under_limit_fails_both_planner_modes()
 -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new("h7_sqlite")?;
     let db_path = dir.join("ovf.sqlite");

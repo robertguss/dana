@@ -418,3 +418,220 @@ sink out = file(\"out/pub.csv\", private: true, sanitize_formulas: true, allows:
     );
     Ok(())
 }
+
+struct FailingWriter;
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated broken pipe",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn stdout_commits_after_durable_sinks_and_failing_writer_never_marks_committed()
+-> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("ledger_stdout_order")?;
+    let root = tmp.path.join("root");
+    mk_private_dir(&root)?;
+    fs::write(root.join("in.csv"), "id,parent_id\n1,100\n2,100\n")?;
+
+    let db_path = tmp.path.join("sink.sqlite");
+    let conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
+        db_path.to_str().ok_or("utf8")?,
+        dana_exec::db::sqlite::SqliteOpenMode::ReadWriteCreate,
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE parent (id BIGINT PRIMARY KEY NOT NULL);\
+         CREATE TABLE child (\
+           id BIGINT PRIMARY KEY NOT NULL,\
+           parent_id BIGINT NOT NULL REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED\
+         );",
+    )?;
+    drop(conn);
+
+    let lock_txt = "\
+database OutDb sqlite
+table \"child\" {
+  row []
+  order []
+  id: bigint []
+  parent_id: bigint []
+  key(.id)
+}
+file \"in.csv\" {
+  row []
+  order []
+  id: bigint []
+  parent_id: bigint []
+  key(.id)
+}
+";
+    let pol_txt = "\
+allow read file \"in.csv\" []
+allow write db OutDb \"child\" []
+release_budget stdout 1
+";
+    let src_txt = "\
+schema Row {
+  id: Int
+  parent_id: Int
+  key(.id)
+}
+source s = file(\"in.csv\") as Row
+sink s_stdout = stdout from s.ok
+sink s_db = db_upsert(OutDb, \"child\", key: .id, allows: []) from s.ok
+";
+    fs::write(tmp.path.join("schema.lock"), lock_txt)?;
+    fs::write(tmp.path.join("dana.policy"), pol_txt)?;
+    fs::write(tmp.path.join("job.dana"), src_txt)?;
+
+    let ldir = tmp.path.join("ledger");
+    mk_private_dir(&ldir)?;
+    let ledger = ldir.join("dana.ledger");
+    let ledger_str = ledger.to_str().ok_or("utf8")?;
+    let db_binding = format!("OutDb={}", db_path.display());
+
+    let run1 = run_dana(
+        &[
+            "run",
+            "--ledger",
+            ledger_str,
+            "--idempotency-key",
+            "stdout-job-1",
+            "--root",
+            root.to_str().ok_or("utf8")?,
+            "--policy",
+            "dana.policy",
+            "--lock",
+            "schema.lock",
+            "--db",
+            &db_binding,
+            "job.dana",
+        ],
+        &tmp.path,
+        &[],
+    )?;
+    assert!(!run1.status.success());
+
+    let status1 = dana_core::frontend::json::parse(&dana_exec::runtime::render_ledger_status(
+        &ledger, true,
+    )?)?;
+    let Some(dana_core::frontend::json::Json::Array(inc1)) = status1.obj_get("incomplete_runs")
+    else {
+        return Err("missing incomplete_runs".into());
+    };
+    assert_eq!(inc1.len(), 1);
+    let Some(dana_core::frontend::json::Json::String(run_id)) = inc1[0].obj_get("run_id") else {
+        return Err("missing run_id".into());
+    };
+    assert_eq!(
+        inc1[0].obj_get("committed_sinks"),
+        Some(&dana_core::frontend::json::Json::Array(vec![])),
+        "stdout must not be marked committed when durable sink failed"
+    );
+
+    let idem_incomplete = run_dana(
+        &[
+            "run",
+            "--ledger",
+            ledger_str,
+            "--idempotency-key",
+            "stdout-job-1",
+            "--root",
+            root.to_str().ok_or("utf8")?,
+            "--policy",
+            "dana.policy",
+            "--lock",
+            "schema.lock",
+            "--db",
+            &db_binding,
+            "job.dana",
+        ],
+        &tmp.path,
+        &[],
+    )?;
+    assert!(!idem_incomplete.status.success());
+    let idem_err = String::from_utf8_lossy(&idem_incomplete.stderr);
+    assert!(
+        idem_err.contains("has incomplete run") && idem_err.contains("--resume"),
+        "expected preflight incomplete-idempotency rejection, got: {idem_err}"
+    );
+
+    {
+        let fix_conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
+            db_path.to_str().ok_or("utf8")?,
+            dana_exec::db::sqlite::SqliteOpenMode::ReadWrite,
+        )?;
+        fix_conn.execute_batch("INSERT INTO parent VALUES (100);")?;
+    }
+
+    let mut cfg = dana_exec::runtime::parse_run_args(&[
+        "--ledger".to_owned(),
+        ledger_str.to_owned(),
+        "--resume".to_owned(),
+        run_id.clone(),
+        "--root".to_owned(),
+        root.to_string_lossy().into_owned(),
+        "--policy".to_owned(),
+        tmp.path.join("dana.policy").to_string_lossy().into_owned(),
+        "--lock".to_owned(),
+        tmp.path.join("schema.lock").to_string_lossy().into_owned(),
+        "--db".to_owned(),
+        db_binding.clone(),
+        tmp.path.join("job.dana").to_string_lossy().into_owned(),
+    ])?;
+    let mut failing = FailingWriter;
+    let fail_res = dana_exec::runtime::run_with_config_to_writer(&cfg, true, &mut failing);
+    assert!(fail_res.is_err(), "broken pipe writer must fail");
+
+    let status2 = dana_core::frontend::json::parse(&dana_exec::runtime::render_ledger_status(
+        &ledger, true,
+    )?)?;
+    assert_eq!(
+        status2.obj_get("committed_runs"),
+        Some(&dana_core::frontend::json::Json::Number("0".into())),
+        "failed stdout delivery must never mark run committed"
+    );
+    let Some(dana_core::frontend::json::Json::Array(inc2)) = status2.obj_get("incomplete_runs")
+    else {
+        return Err("missing incomplete_runs after broken pipe".into());
+    };
+    assert_eq!(
+        inc2[0].obj_get("committed_sinks"),
+        Some(&dana_core::frontend::json::Json::Array(vec![
+            dana_core::frontend::json::Json::String("s_db".into())
+        ]))
+    );
+    assert_eq!(
+        inc2[0].obj_get("pending_sinks"),
+        Some(&dana_core::frontend::json::Json::Array(vec![
+            dana_core::frontend::json::Json::String("s_stdout".into())
+        ]))
+    );
+
+    let mut good_out: Vec<u8> = Vec::new();
+    cfg.durability.resume_run_id = Some(run_id.clone());
+    dana_exec::runtime::run_with_config_to_writer(&cfg, true, &mut good_out)?;
+    let delivered = String::from_utf8(good_out)?;
+    assert!(
+        delivered.contains("== s_stdout =="),
+        "delivered={delivered}"
+    );
+    assert!(delivered.contains("1,100"), "delivered={delivered}");
+
+    let status3 = dana_core::frontend::json::parse(&dana_exec::runtime::render_ledger_status(
+        &ledger, true,
+    )?)?;
+    assert_eq!(
+        status3.obj_get("committed_runs"),
+        Some(&dana_core::frontend::json::Json::Number("1".into()))
+    );
+    Ok(())
+}

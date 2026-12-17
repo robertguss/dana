@@ -1,0 +1,12 @@
+[Unit]
+Description=Dana MCP Agent Compiler Socket
+
+[Socket]
+ListenStream=/run/dana/mcp.sock
+Accept=yes
+SocketUser=dana-agent
+SocketGroup=dana-agent
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

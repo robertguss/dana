@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=oneshot
 User=dana-host
 Group=dana-host
+SupplementaryGroups=dana-agent
 UMask=0077
 ExecStart=/usr/local/libexec/dana/host-run.sh %i
 NoNewPrivileges=yes

@@ -275,7 +275,7 @@ fn validate_column_mapping(node: &SchemaType, base: Base) -> Result<ColDecodeSpe
                 _,
             ) => Ok(ColDecodeSpec::TimestampNanos),
             _ => Err(format!(
-                "Parquet column '{name}' missing UTC TIMESTAMP annotation"
+                "Parquet column '{name}' missing TIMESTAMP annotation"
             )),
         },
         Base::Duration => match (pt, lt, ct) {

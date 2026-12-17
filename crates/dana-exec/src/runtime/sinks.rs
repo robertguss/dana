@@ -5,7 +5,7 @@ use crate::db::postgres::upsert::PostgresUpsertTx;
 use crate::db::sqlite::SqliteUpsertTx;
 use crate::formats::compress::{CompressionKind, StreamEncoder};
 use crate::formats::csv_write::{push_csv_field, write_csv_batch, write_csv_header};
-use crate::formats::fs_safe::HostFs;
+use crate::formats::fs_safe::{HostFs, require_owner_only};
 use crate::formats::json_io::{write_json_array_batch, write_jsonl_batch};
 use crate::formats::parquet::ParquetCompression;
 use crate::formats::parquet::writer::ParquetWriter;
@@ -29,9 +29,6 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 pub enum CommittedEffect {
     File {
@@ -116,6 +113,7 @@ impl PendingCommits {
         mut self,
         sink_names: &[String],
         requires_export: bool,
+        mut stdout_writer: Option<&mut dyn Write>,
         mut on_sink_committed: F,
     ) -> Result<String, CommitFailure>
     where
@@ -123,6 +121,7 @@ impl PendingCommits {
     {
         let mut out = String::new();
         let mut has_visible_stdout = false;
+        let mut deferred_stdout: Vec<(usize, String, bool)> = Vec::new();
         let effects = std::mem::take(&mut self.effects);
         for (idx, maybe_eff) in effects.into_iter().enumerate() {
             let sink = sink_names.get(idx).cloned();
@@ -133,7 +132,6 @@ impl PendingCommits {
                     detail: "internal runtime error: incomplete sink commit state".into(),
                 });
             };
-            let mut record_commit = true;
             match eff {
                 CommittedEffect::File {
                     tmp_path,
@@ -186,16 +184,33 @@ impl PendingCommits {
                     }
                 }
                 CommittedEffect::Stdout { text, withheld } => {
-                    if !withheld {
-                        has_visible_stdout = true;
-                        out.push_str(&text);
-                    }
+                    deferred_stdout.push((idx, text, withheld));
+                    continue;
                 }
-                CommittedEffect::Skipped => {
-                    record_commit = false;
+                CommittedEffect::Skipped => continue,
+            }
+            if let Err(e) = on_sink_committed(idx) {
+                self.rollback_and_cleanup();
+                return Err(CommitFailure { sink, detail: e });
+            }
+        }
+        for (idx, text, withheld) in deferred_stdout {
+            let sink = sink_names.get(idx).cloned();
+            if !withheld {
+                has_visible_stdout = true;
+                if let Some(w) = stdout_writer.as_deref_mut() {
+                    if let Err(e) = w.write_all(text.as_bytes()).and_then(|_| w.flush()) {
+                        self.rollback_and_cleanup();
+                        return Err(CommitFailure {
+                            sink,
+                            detail: format!("stdout write error: {e}"),
+                        });
+                    }
+                } else {
+                    out.push_str(&text);
                 }
             }
-            if record_commit && let Err(e) = on_sink_committed(idx) {
+            if let Err(e) = on_sink_committed(idx) {
                 self.rollback_and_cleanup();
                 return Err(CommitFailure { sink, detail: e });
             }
@@ -229,7 +244,7 @@ fn commit_file_atomic(tmp_path: &Path, final_path: &Path, private: bool) -> Resu
         return Err(format!("staged file '{}' invalid", tmp_path.display()));
     }
     if private {
-        verify_owner_only_meta(&meta, tmp_path)?;
+        require_owner_only(&meta, tmp_path, "private staged file")?;
     }
     fs::rename(tmp_path, final_path).map_err(|e| {
         format!(
@@ -238,24 +253,6 @@ fn commit_file_atomic(tmp_path: &Path, final_path: &Path, private: bool) -> Resu
             final_path.display()
         )
     })
-}
-
-#[cfg(unix)]
-fn verify_owner_only_meta(meta: &fs::Metadata, path: &Path) -> Result<(), String> {
-    let mode = meta.mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(format!(
-            "private file '{}' has insecure mode {:04o}",
-            path.display(),
-            mode
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn verify_owner_only_meta(_meta: &fs::Metadata, _path: &Path) -> Result<(), String> {
-    Ok(())
 }
 
 enum FileEncoderState {

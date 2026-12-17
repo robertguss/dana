@@ -559,20 +559,33 @@ fn expected_digests_input_manifest_and_mcp_ledger_isolation() -> Result<(), Box<
 #[test]
 fn deploy_reference_host_units_and_wrapper_validate() -> Result<(), Box<dyn Error>> {
     let root = repo_root();
-    let mcp_unit = fs::read_to_string(root.join("deploy/systemd/dana-mcp.service"))?;
+    let mcp_socket = fs::read_to_string(root.join("deploy/systemd/dana-mcp.socket"))?;
+    for req in [
+        "ListenStream=/run/dana/mcp.sock",
+        "Accept=yes",
+        "SocketUser=dana-agent",
+        "SocketMode=0660",
+    ] {
+        assert!(mcp_socket.contains(req), "dana-mcp.socket missing {req}");
+    }
+
+    let mcp_unit = fs::read_to_string(root.join("deploy/systemd/dana-mcp@.service"))?;
     for req in [
         "User=dana-agent",
+        "StandardInput=socket",
+        "StandardOutput=socket",
         "PrivateNetwork=yes",
         "ProtectSystem=strict",
         "NoNewPrivileges=yes",
         "InaccessiblePaths=/var/lib/dana",
     ] {
-        assert!(mcp_unit.contains(req), "dana-mcp.service missing {req}");
+        assert!(mcp_unit.contains(req), "dana-mcp@.service missing {req}");
     }
 
     let run_unit = fs::read_to_string(root.join("deploy/systemd/dana-run@.service"))?;
     for req in [
         "User=dana-host",
+        "SupplementaryGroups=dana-agent",
         "UMask=0077",
         "ProtectSystem=strict",
         "NoNewPrivileges=yes",
@@ -605,7 +618,8 @@ fn deploy_reference_host_units_and_wrapper_validate() -> Result<(), Box<dyn Erro
          DANA_LOCK_PATH={}\n\
          DANA_EXPECTED_LOCK_SHA256={lock_hash}\n\
          DANA_LEDGER={}\n\
-         DANA_ROOT={}\n",
+         DANA_ROOT={}\n\
+         DANA_IDEMPOTENCY_KEY=deploy-smoke-key\n",
         tmp.path.join("job.dana").display(),
         tmp.path.join("dana.policy").display(),
         tmp.path.join("schema.lock").display(),
@@ -626,5 +640,19 @@ fn deploy_reference_host_units_and_wrapper_validate() -> Result<(), Box<dyn Erro
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
     assert!(data_root.join("out/pub.csv").exists());
+
+    let fake_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let resume_out = Command::new("bash")
+        .arg(&wrapper)
+        .args(["smoke", "--resume", fake_id])
+        .env("DANA_BIN", dana_bin())
+        .env("DANA_JOBS_DIR", &jobs_dir)
+        .output()?;
+    assert!(!resume_out.status.success());
+    let resume_err = String::from_utf8_lossy(&resume_out.stderr);
+    assert!(
+        resume_err.contains("cannot resume unknown run_id"),
+        "wrapper must omit DANA_IDEMPOTENCY_KEY when --resume is passed; got: {resume_err}"
+    );
     Ok(())
 }

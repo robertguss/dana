@@ -296,7 +296,10 @@ fn postgres_read_timeout_cancels_the_server_query() -> Result<(), Box<dyn Error>
     let pid = pid.ok_or("missing client PID")?;
     let mut observer = PostgresClient::connect(&parse_postgres_uri(&pg.uri_verify_full())?)?;
     let result = client.execute("SELECT pg_sleep(8)", &[]);
-    assert!(matches!(result, Err(e) if e.contains("PostgreSQL read failed")));
+    assert!(
+        matches!(&result, Err(e) if e.contains("SQLSTATE 57014") || e.contains("PostgreSQL read failed")),
+        "expected PostgreSQL timeout cancellation error, got {result:?}"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let mut active = false;
@@ -321,7 +324,7 @@ fn postgres_read_timeout_cancels_the_server_query() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn sqlite_non_strict_invalid_cell_fails_under_pushed_count_and_vm() -> Result<(), Box<dyn Error>> {
+fn sqlite_non_strict_invalid_cell_fails_under_both_planner_modes() -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("sqlite_nonstrict_admit")?;
     let db_path = dir.join("nonstrict.sqlite");
     let conn = SqliteConn::open_nofollow(

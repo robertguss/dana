@@ -50,7 +50,15 @@ if [[ -n "${DANA_INPUT_MANIFEST:-}" ]]; then
   args+=(--input-manifest "${DANA_INPUT_MANIFEST}")
 fi
 
-if [[ -n "${DANA_IDEMPOTENCY_KEY:-}" ]]; then
+has_resume=0
+for arg in "$@"; do
+  if [[ "${arg}" == "--resume" || "${arg}" == --resume=* ]]; then
+    has_resume=1
+    break
+  fi
+done
+
+if [[ "${has_resume}" -eq 0 && -n "${DANA_IDEMPOTENCY_KEY:-}" ]]; then
   args+=(--idempotency-key "${DANA_IDEMPOTENCY_KEY}")
 fi
 
