@@ -112,7 +112,7 @@ FIXTURES = {
     "T08": Fixture(
         {"visits.jsonl": jsonl(*(
             dict(person=person, day=f"2025-{month:02d}-12")
-            for month, people in [(3, [1, 2, 2, 3, 4, 5]), (1, [6, 7]), (2, [8]), (4, range(9, 15))]
+            for month, people in [(3, [1, 2, 2, 3, 4, 5]), (1, [6, 7, 16]), (2, [8, 17, 18]), (4, range(9, 15))]
             for person in people
         ))},
         report="monthly_visits.parquet",

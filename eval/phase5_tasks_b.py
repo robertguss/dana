@@ -56,7 +56,7 @@ TASKS_B: Tuple[EvalTask, ...] = (
             "summarize people: count_distinct(.person), apply suppress_small_groups(min: 5, distinct_by: .person), "
             "and write to private Parquet sink \"reports/monthly_visits.parquet\" with allows [pii, health]. "
             "Include an offline test with 5 distinct people in 2026-01 and two smaller months (2026-02 and 2026-03 "
-            "with 1 person each) verifying only 2026-01-01 survives."
+            "with 3 distinct people each) verifying only 2026-01-01 survives."
         ),
         policy=(
             "min_group_size 5\n"
@@ -98,7 +98,11 @@ TASKS_B: Tuple[EvalTask, ...] = (
             '    | 4 | Date("2026-01-08") |\n'
             '    | 5 | Date("2026-01-09") |\n'
             '    | 6 | Date("2026-02-02") |\n'
-            '    | 7 | Date("2026-03-03") |\n'
+            '    | 7 | Date("2026-02-03") |\n'
+            '    | 8 | Date("2026-02-04") |\n'
+            '    | 9 | Date("2026-03-03") |\n'
+            '    | 10 | Date("2026-03-04") |\n'
+            '    | 11 | Date("2026-03-05") |\n'
             "  })\n"
             "  assert table(monthly) == table {\n"
             "    | month | people |\n"

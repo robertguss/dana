@@ -375,6 +375,9 @@ impl PostgresClient {
                 format_code: 1,
             })
             .collect();
+        if fields.is_empty() {
+            return Err("PostgreSQL query returned no columns (NoData)".to_owned());
+        }
         validate_pg_result_schema(&fields, col_tys)?;
 
         let wrapped: Vec<PgParamValue<'_>> = params.iter().map(PgParamValue).collect();

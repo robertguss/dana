@@ -633,6 +633,16 @@ table "dur_tbl" {
             )
             .is_err()
     );
+    assert!(
+        client
+            .query_batches(
+                "CREATE TEMP TABLE no_data_chk_empty (x INT)",
+                &[],
+                &[],
+                &mut |_| Ok(())
+            )
+            .is_err()
+    );
 
     let plpgsql_err = client
         .execute(
