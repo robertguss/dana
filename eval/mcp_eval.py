@@ -242,12 +242,6 @@ def build_runner_invocation(
             env.pop(k, None)
 
     if runner == "codex":
-        mcp_toml = (
-            "mcp_servers.dana={"
-            f"command={json.dumps(str(dana_bin.resolve()))},"
-            f"args=[{','.join(json.dumps(a) for a in mcp_args)}]"
-            "}"
-        )
         cmd = [
             bin_path,
             "exec",
@@ -260,7 +254,11 @@ def build_runner_invocation(
             str(ws_dir.resolve()),
             "--json",
             "-c",
-            mcp_toml,
+            'approval_policy="never"',
+            "-c",
+            f"mcp_servers.dana.command={json.dumps(str(dana_bin.resolve()))}",
+            "-c",
+            f"mcp_servers.dana.args=[{','.join(json.dumps(a) for a in mcp_args)}]",
         ]
         if model:
             cmd.extend(["-m", model])
@@ -290,9 +288,7 @@ def build_runner_invocation(
         )
         cmd = [
             bin_path,
-            "--print",
-            "--output-format",
-            "stream-json",
+            "--output-format=stream-json",
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
             f"--model={model}",
@@ -339,22 +335,13 @@ def count_mcp_tool_calls(transcript: str) -> int:
     hits = 0
     for line in transcript.splitlines():
         low = line.lower()
-        if any(
-            tok in low
-            for tok in (
-                '"lock_catalog"',
-                '"column_lineage"',
-                'mcp__dana__',
-                '"server":"dana"',
-                '"server": "dana"',
-                '"servername":"dana"',
-                '"servername": "dana"',
-                '"toolname":"lock_catalog"',
-                '"toolname":"check"',
-                '"toolname":"test"',
-                '"toolname":"explain"',
-                '"toolname":"guide"',
-            )
+        if '"state":"error"' in low or '"state":"active"' in low or '"status":"in_progress"' in low:
+            continue
+        if (
+            '"servername":"dana_dana"' in low
+            or '"servername":"dana"' in low
+            or ('"type":"mcp_tool_call"' in low and '"server":"dana"' in low)
+            or "mcp__dana__" in low
         ):
             hits += 1
     return hits
@@ -513,12 +500,14 @@ def run_live_suite(
     grades: list[TrialGrade] = []
     for task in selected:
         t0 = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix=f"dana_live_{task.task_id}_") as tmp:
-            root = Path(tmp)
-            host = root / "host"
-            ws = root / "ws"
-            host.mkdir(mode=0o700)
-            ws.mkdir(mode=0o700)
+        with (
+            tempfile.TemporaryDirectory(prefix=f"dana_host_{task.task_id}_") as host_tmp,
+            tempfile.TemporaryDirectory(prefix=f"dana_ws_{task.task_id}_") as ws_tmp,
+        ):
+            host = Path(host_tmp)
+            ws = Path(ws_tmp)
+            host.chmod(0o700)
+            ws.chmod(0o700)
             (host / "dana.policy").write_text(task.policy, encoding="utf-8")
             (host / "schema.lock").write_text(task.lock, encoding="utf-8")
             cmd, env, cwd = build_runner_invocation(

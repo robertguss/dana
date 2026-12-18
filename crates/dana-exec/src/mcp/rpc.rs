@@ -190,11 +190,21 @@ fn require_optional_object_params(
 fn require_empty_object_params(params: Option<&Json>, method: &str) -> Result<(), (i64, String)> {
     match params {
         None | Some(Json::Null) => Ok(()),
-        Some(Json::Object(entries)) if entries.is_empty() => Ok(()),
-        Some(Json::Object(_)) => Err((
-            -32602,
-            format!("{method} does not accept unexpected parameters"),
-        )),
+        Some(Json::Object(entries)) => {
+            for (k, v) in entries {
+                if k == "_meta" {
+                    if !matches!(v, Json::Object(_) | Json::Null) {
+                        return Err((-32602, format!("{method} '_meta' must be an object")));
+                    }
+                } else {
+                    return Err((
+                        -32602,
+                        format!("{method} does not accept unexpected parameters"),
+                    ));
+                }
+            }
+            Ok(())
+        }
         Some(_) => Err((-32602, format!("{method} params must be an object"))),
     }
 }
@@ -203,12 +213,20 @@ fn dispatch_tool_call(cfg: &McpConfig, params: Option<&Json>) -> Result<Json, (i
     let Some(Json::Object(entries)) = params else {
         return Err((-32602, "tools/call params must be an object".into()));
     };
-    for (k, _) in entries {
-        if !matches!(k.as_str(), "name" | "arguments") {
-            return Err((
-                -32602,
-                format!("unexpected parameter '{}' in tools/call", truncate_ident(k)),
-            ));
+    for (k, v) in entries {
+        match k.as_str() {
+            "name" | "arguments" => {}
+            "_meta" => {
+                if !matches!(v, Json::Object(_) | Json::Null) {
+                    return Err((-32602, "tools/call '_meta' must be an object".into()));
+                }
+            }
+            _ => {
+                return Err((
+                    -32602,
+                    format!("unexpected parameter '{}' in tools/call", truncate_ident(k)),
+                ));
+            }
         }
     }
     let Some(Json::String(name)) = params.and_then(|p| p.obj_get("name")) else {

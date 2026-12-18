@@ -520,11 +520,14 @@ sink out = stdout from clean
     let resps = send_rpc_batch(
         &cfg,
         &[
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"},"_meta":{"progressToken":"tok-1"}}}"#,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana","show_constants":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"trace":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":{"_meta":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"},"_meta":"bad"}}"#,
         ],
     )?;
-    assert_eq!(resps.len(), 2);
+    assert_eq!(resps.len(), 5);
     let (txt, is_err) = extract_tool_text(&resps[0])?;
     assert!(!is_err, "explain failed: {txt}");
     assert!(txt.contains("validate_pattern(.code, <Text>)"), "{txt}");
@@ -534,6 +537,21 @@ sink out = stdout from clean
 
     let err = resps[1].obj_get("error").ok_or("expected JSON-RPC error")?;
     assert_eq!(err.obj_get("code"), Some(&Json::Number("-32602".into())));
+    assert!(
+        resps[2].obj_get("result").is_some(),
+        "tools/list with _meta must succeed"
+    );
+    assert!(
+        resps[3].obj_get("result").is_some(),
+        "ping with _meta must succeed"
+    );
+    let bad_meta = resps[4]
+        .obj_get("error")
+        .ok_or("expected non-object _meta error")?;
+    assert_eq!(
+        bad_meta.obj_get("code"),
+        Some(&Json::Number("-32602".into()))
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
