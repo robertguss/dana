@@ -2,18 +2,19 @@
 
 use crate::db::{DbBinding, is_postgres_uri, parse_postgres_uri, split_pg_table_ref};
 use crate::formats::compress::{CompressionKind, StreamDecoder};
-use crate::formats::csv::stream_csv_source;
+use crate::formats::csv::stream_csv_source_budgeted;
 use crate::formats::fs_safe::{
     FileIdentity, HostFs, read_private_secret_file, resolve_host_sqlite_path,
 };
-use crate::formats::json_io::{stream_json_array_source, stream_jsonl_source};
-use crate::formats::parquet::reader::stream_parquet_source;
+use crate::formats::json_io::{stream_json_array_source_budgeted, stream_jsonl_source_budgeted};
+use crate::formats::parquet::reader::stream_parquet_source_budgeted;
 use crate::formats::{FileFormat, StreamSinks, detect_file_format};
 use crate::runtime::args::{
     RunConfig, collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret,
 };
 use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::budget::VmMemoryBudget;
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::IntoPushFlow;
 use dana_core::host::lock::DbEngine;
@@ -440,6 +441,7 @@ pub(super) fn read_file_source<FOk, FBad, ROk>(
     rel: &str,
     source: &Source,
     opt: &ParquetScanOpt,
+    budget: &VmMemoryBudget,
     sinks: &mut StreamSinks<'_, FOk, FBad>,
 ) -> Result<(), String>
 where
@@ -453,27 +455,31 @@ where
         FileFormat::Csv => {
             let dec = StreamDecoder::with_kind(file, comp)
                 .map_err(|e| format!("failed to open CSV stream '{rel}': {e}"))?;
-            stream_csv_source(dec, source, b',', DEFAULT_BATCH_SIZE, sinks)
+            stream_csv_source_budgeted(dec, source, b',', DEFAULT_BATCH_SIZE, Some(budget), sinks)
         }
         FileFormat::Tsv => {
             let dec = StreamDecoder::with_kind(file, comp)
                 .map_err(|e| format!("failed to open TSV stream '{rel}': {e}"))?;
-            stream_csv_source(dec, source, b'\t', DEFAULT_BATCH_SIZE, sinks)
+            stream_csv_source_budgeted(dec, source, b'\t', DEFAULT_BATCH_SIZE, Some(budget), sinks)
         }
         FileFormat::Json => {
             if comp != CompressionKind::Plain {
                 return Err(format!("compressed JSON input unsupported: '{rel}'"));
             }
-            stream_json_array_source(file, source, DEFAULT_BATCH_SIZE, sinks)
+            stream_json_array_source_budgeted(file, source, DEFAULT_BATCH_SIZE, Some(budget), sinks)
         }
         FileFormat::Jsonl => {
             if comp != CompressionKind::Plain {
                 return Err(format!("compressed JSONL input unsupported: '{rel}'"));
             }
-            stream_jsonl_source(file, source, DEFAULT_BATCH_SIZE, sinks)
+            stream_jsonl_source_budgeted(file, source, DEFAULT_BATCH_SIZE, Some(budget), sinks)
         }
-        FileFormat::Parquet => {
-            stream_parquet_source(file, source, opt.projected_source_cols.as_deref(), sinks)
-        }
+        FileFormat::Parquet => stream_parquet_source_budgeted(
+            file,
+            source,
+            opt.projected_source_cols.as_deref(),
+            Some(budget),
+            sinks,
+        ),
     }
 }

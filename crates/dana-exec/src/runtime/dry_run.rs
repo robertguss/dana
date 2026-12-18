@@ -18,6 +18,7 @@ use crate::runtime::{
 };
 use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
+use crate::vm::budget::{DEFAULT_MAX_MEMORY_BYTES, MemoryReservation, VmMemoryBudget, batch_bytes};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
@@ -181,6 +182,7 @@ struct DryRunHost<'a> {
     preview: PreviewMode,
     sink_diff_allowed: Vec<bool>,
     collected: Rc<RefCell<Vec<CollectedSink>>>,
+    budget: VmMemoryBudget,
 }
 
 struct DryRunSinkWriter {
@@ -193,6 +195,7 @@ struct DryRunSinkWriter {
     preview_rows: Vec<Vec<Value>>,
     diff_batches: Vec<ColumnBatch>,
     collected: Rc<RefCell<Vec<CollectedSink>>>,
+    mem: MemoryReservation,
 }
 
 impl LiveSinkWriter for DryRunSinkWriter {
@@ -202,16 +205,18 @@ impl LiveSinkWriter for DryRunSinkWriter {
         }
         if let Some(ref key_indices) = self.key_indices {
             for row in 0..batch.len {
-                if !self
+                match self
                     .seen_keys
-                    .insert_batch_row(&batch.cols, key_indices, row)
+                    .insert_batch_row_tracked(&batch.cols, key_indices, row)
                 {
-                    return Err(VmError::Code(Code::Duplicate));
+                    None => return Err(VmError::Code(Code::Duplicate)),
+                    Some(added) => self.mem.reserve(added)?,
                 }
             }
         }
         self.total_rows = self.total_rows.saturating_add(batch.len);
         if self.collect_diff_batches || self.collect_all_for_sort {
+            self.mem.reserve(batch_bytes(batch))?;
             self.diff_batches.push(batch.clone());
         } else if self.preview_rows.len() < MAX_PREVIEW_ROWS {
             let need = MAX_PREVIEW_ROWS - self.preview_rows.len();
@@ -366,6 +371,7 @@ fn prepare_dry_run_host<'a>(
         preview,
         sink_diff_allowed,
         collected,
+        budget: VmMemoryBudget::new(cfg.max_memory_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES)),
     })
 }
 
@@ -638,7 +644,7 @@ impl LiveHost for DryRunHost<'_> {
                     .fs_host
                     .as_ref()
                     .ok_or_else(|| VmError::Host("missing --root directory".into()))?;
-                read_file_source(host, rel, source, opt, &mut sinks)
+                read_file_source(host, rel, source, opt, &self.budget, &mut sinks)
             }
             Adapter::Db(conn, table) => {
                 let Some((binding, _)) = self.db_resolved.get(conn) else {
@@ -712,6 +718,7 @@ impl LiveHost for DryRunHost<'_> {
             preview_rows: Vec::new(),
             diff_batches: Vec::new(),
             collected: Rc::clone(&self.collected),
+            mem: self.budget.reservation(),
         }))
     }
 
@@ -721,6 +728,10 @@ impl LiveHost for DryRunHost<'_> {
 
     fn sql_plan(&self) -> Option<&PlanAnalysis> {
         Some(&self.plan_analysis)
+    }
+
+    fn memory_budget(&self) -> VmMemoryBudget {
+        self.budget.clone()
     }
 
     fn execute_sql_group(

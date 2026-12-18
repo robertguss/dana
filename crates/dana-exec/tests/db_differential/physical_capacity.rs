@@ -259,6 +259,7 @@ sink one = db_upsert(Store, "dest", key: .id, allows: []) from s
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     assert!(matches!(run_with_config(&config), Err(e) if e.contains("same SQLite database")));
@@ -364,6 +365,7 @@ fn sqlite_non_strict_invalid_cell_fails_under_both_planner_modes() -> Result<(),
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let pushed_err = run_with_config_opts(&cfg, true)
@@ -443,6 +445,7 @@ fn sqlite_large_same_db_rollback_journal_upsert_does_not_deadlock() -> Result<()
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     run_with_config(&cfg)?;

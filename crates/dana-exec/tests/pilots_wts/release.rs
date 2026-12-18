@@ -210,6 +210,7 @@ allow release \"{digest}\" sink linked_notes plan 7 \"pseudonymize\" [pii]\n"
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: dana_exec::runtime::DurabilityConfig {
             ledger: Some(ledger_dir.join("dana.ledger")),
             ..Default::default()

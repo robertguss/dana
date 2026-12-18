@@ -331,6 +331,7 @@ table "items_int4" {
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         };
         let pushed = run_with_config_opts(&cfg, true)?;
@@ -554,6 +555,7 @@ sink out = stdout from p
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let pushed_ok = run_with_config_opts(&cfg, true)?;
@@ -607,6 +609,7 @@ sink out = stdout from p
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     assert!(

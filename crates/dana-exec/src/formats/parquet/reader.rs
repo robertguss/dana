@@ -2,6 +2,7 @@
 
 use crate::formats::{AdmissionState, RowOutcome, StreamSinks, source_extra_columns};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::budget::VmMemoryBudget;
 use crate::vm::stream::IntoPushFlow;
 use dana_core::ir::{Base, ExtraColumns, Payload, Source};
 use parquet::basic::{
@@ -645,6 +646,21 @@ where
     FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
+    stream_parquet_source_budgeted(reader, source, projected_source_cols, None, sinks)
+}
+
+pub fn stream_parquet_source_budgeted<R: ChunkReader + 'static, FOk, FBad, ROk>(
+    reader: R,
+    source: &Source,
+    projected_source_cols: Option<&[usize]>,
+    budget: Option<&VmMemoryBudget>,
+    sinks: &mut StreamSinks<'_, FOk, FBad>,
+) -> Result<(), String>
+where
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
+    FBad: FnMut(ColumnBatch) -> Result<(), String>,
+{
     check_parquet_framing(&reader)?;
     let pq = SerializedFileReader::new(reader)
         .map_err(|e| format!("malformed Parquet FileMetaData: {e}"))?;
@@ -665,6 +681,9 @@ where
         sinks.collect_bad,
         DEFAULT_BATCH_SIZE,
     );
+    if let Some(b) = budget {
+        admit = admit.with_budget(b);
+    }
     let mut rec_line = 0usize;
     let mut col_batches: Vec<Vec<DecodedCell>> = (0..plan.specs.len())
         .map(|_| Vec::with_capacity(DEFAULT_BATCH_SIZE))

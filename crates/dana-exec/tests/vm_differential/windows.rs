@@ -3,6 +3,7 @@
 use dana_core::ir::*;
 use dana_exec::vm::{
     batch::{BatchBuilder, batches_to_rows},
+    budget::{BatchLimits, VmMemoryBudget},
     rel::eval_window,
 };
 use std::time::Instant;
@@ -54,8 +55,9 @@ fn rank_and_running_sum_over_sixteen_thousand_rows() -> Parsed<()> {
             ("rank".into(), Win::Rank),
             ("total".into(), Win::RunningSum(id)),
         ],
-        1024,
-    )?;
+        BatchLimits::new(1024, &VmMemoryBudget::default()),
+    )
+    .map_err(|e| e.into_code())?;
     eprintln!("16,000-row rank and running_sum: {:?}", started.elapsed());
     let rows = batches_to_rows(&result);
     assert_eq!(rows.len(), 16_000);

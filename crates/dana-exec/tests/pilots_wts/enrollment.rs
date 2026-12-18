@@ -228,6 +228,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let denied = run_with_config(&cfg_enr)
@@ -380,6 +381,7 @@ fn pilot_expenses_e2e() -> Result<(), String> {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let exp_out = run_with_config(&cfg_exp)?;

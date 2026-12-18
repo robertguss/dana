@@ -4,6 +4,7 @@ use crate::formats::ExactKeySet;
 use crate::secret::SecretBuf;
 use crate::vm::agg::{HashAggregateState, SummaryResult};
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnBuilder};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row, eval_filter_mask};
 use crate::vm::rel::{col_indices, col_pos, eval_longer_batch};
 use dana_core::ir::sha256::hmac_sha256;
@@ -265,6 +266,7 @@ pub enum UnaryStage {
         key_indices: Vec<usize>,
         seen: ExactKeySet,
         builder: BatchBuilder,
+        mem: MemoryReservation,
     },
 }
 
@@ -381,6 +383,7 @@ impl UnaryStage {
         in_ty: &TableTy,
         keys: Option<&[String]>,
         batch_size: usize,
+        budget: &VmMemoryBudget,
     ) -> Result<Self, VmError> {
         let key_indices = match keys {
             Some(ns) => col_indices(in_ty, ns)?,
@@ -391,6 +394,7 @@ impl UnaryStage {
             key_indices,
             seen: ExactKeySet::new(),
             builder: BatchBuilder::new(tys, batch_size.max(1)),
+            mem: budget.reservation(),
         })
     }
 
@@ -507,9 +511,12 @@ impl UnaryStage {
                 key_indices,
                 seen,
                 builder,
+                mem,
             } => {
                 for r in 0..batch.len {
-                    if seen.insert_batch_row(&batch.cols, key_indices, r) {
+                    if let Some(added) = seen.insert_batch_row_tracked(&batch.cols, key_indices, r)
+                    {
+                        mem.reserve(added)?;
                         builder.push_batch_row(&batch, r);
                         if builder.is_full()
                             && let Some(full) = builder.flush()
@@ -660,12 +667,9 @@ impl SummarizeConsumer {
 impl BatchConsumer for SummarizeConsumer {
     fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
         if let Some(st) = self.state.as_mut() {
-            st.push_batch(&batch).map_err(|e| {
-                let err = VmError::from(e);
-                match self.step {
-                    Some(s) => err.at_step(s),
-                    None => err,
-                }
+            st.push_batch(&batch).map_err(|err| match self.step {
+                Some(s) => err.at_step(s),
+                None => err,
             })?;
         }
         Ok(PushFlow::Continue)

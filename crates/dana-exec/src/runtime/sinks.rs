@@ -16,6 +16,7 @@ use crate::formats::{
 use crate::runtime::versions::sha256_file_nofollow;
 use crate::vm::LiveSinkWriter;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget, batch_bytes};
 use crate::vm::stream::VmError;
 use dana_core::host::lock::EntryLock;
 use dana_core::host::sanitize_display;
@@ -293,6 +294,7 @@ enum SinkTargetWriter {
         key_indices: Vec<usize>,
         seen_keys: ExactKeySet,
         batches: Vec<ColumnBatch>,
+        mem: MemoryReservation,
     },
     Postgres {
         tx: Option<PostgresUpsertTx>,
@@ -303,6 +305,7 @@ enum SinkTargetWriter {
         withhold_stdout: bool,
         rows_buf: Vec<String>,
         buf: String,
+        mem: MemoryReservation,
     },
     Skipped,
 }
@@ -320,6 +323,7 @@ pub struct SinkOpenCtx<'a> {
     pub defer_sqlite_write: bool,
     pub skip_sink: bool,
     pub pending: Rc<RefCell<PendingCommits>>,
+    pub budget: VmMemoryBudget,
 }
 
 impl RuntimeSinkWriter {
@@ -338,7 +342,9 @@ impl RuntimeSinkWriter {
         }
         let fields = sink.ty.1.fields.clone();
         let inner = match &sink.ty.0 {
-            Destination::Stdout => open_stdout_writer(sink, fields, ctx.withhold_stdout),
+            Destination::Stdout => {
+                open_stdout_writer(sink, fields, ctx.withhold_stdout, &ctx.budget)
+            }
             Destination::File(rel, private, sanitize) => {
                 let host = ctx
                     .fs_host
@@ -377,6 +383,7 @@ impl RuntimeSinkWriter {
                             key_indices,
                             seen_keys: ExactKeySet::new(),
                             batches: Vec::new(),
+                            mem: ctx.budget.reservation(),
                         }
                     }
                     DbBinding::SqlitePath(db_path) => {
@@ -388,12 +395,14 @@ impl RuntimeSinkWriter {
                             &fields,
                             keys,
                         )
-                        .map_err(VmError::Host)?;
+                        .map_err(VmError::Host)?
+                        .with_budget(&ctx.budget);
                         SinkTargetWriter::Sqlite { tx: Some(tx) }
                     }
                     DbBinding::PostgresUri(uri) => {
                         let tx = PostgresUpsertTx::begin(uri, table, lock, &fields, keys)
-                            .map_err(VmError::Host)?;
+                            .map_err(VmError::Host)?
+                            .with_budget(&ctx.budget);
                         SinkTargetWriter::Postgres { tx: Some(tx) }
                     }
                 }
@@ -407,7 +416,12 @@ impl RuntimeSinkWriter {
     }
 }
 
-fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, withhold_stdout: bool) -> SinkTargetWriter {
+fn open_stdout_writer(
+    sink: &Sink,
+    fields: Vec<Field>,
+    withhold_stdout: bool,
+    budget: &VmMemoryBudget,
+) -> SinkTargetWriter {
     let empty_tags = Vec::new();
     let visibility = if withhold_stdout {
         TableVisibility::Withhold
@@ -438,6 +452,7 @@ fn open_stdout_writer(sink: &Sink, fields: Vec<Field>, withhold_stdout: bool) ->
         withhold_stdout,
         rows_buf: Vec::new(),
         buf,
+        mem: budget.reservation(),
     }
 }
 
@@ -556,6 +571,7 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 key_indices,
                 seen_keys,
                 batches,
+                mem,
                 ..
             } => {
                 if batch.cols.len() != fields.len() {
@@ -566,10 +582,14 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                     )));
                 }
                 for row in 0..batch.len {
-                    if !seen_keys.insert_batch_row(&batch.cols, key_indices, row) {
+                    let Some(added) =
+                        seen_keys.insert_batch_row_tracked(&batch.cols, key_indices, row)
+                    else {
                         return Err(VmError::Code(dana_core::ir::Code::Duplicate));
-                    }
+                    };
+                    mem.reserve(added)?;
                 }
+                mem.reserve(batch_bytes(batch))?;
                 batches.push(batch.clone());
                 Ok(())
             }
@@ -591,6 +611,7 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 withhold_stdout,
                 rows_buf,
                 buf,
+                mem,
             } => {
                 if *withhold_stdout || *visibility == TableVisibility::Withhold {
                     return Ok(());
@@ -606,8 +627,10 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                     }
                     row_str.push('\n');
                     if *visibility == TableVisibility::CanonicalSort {
+                        mem.reserve(row_str.len() + std::mem::size_of::<String>())?;
                         rows_buf.push(row_str.clone());
                     } else {
+                        mem.reserve(row_str.len())?;
                         buf.push_str(&row_str);
                     }
                 }
@@ -732,24 +755,17 @@ fn finalize_file_encoder(enc: FileEncoderState) -> Result<File, String> {
 }
 
 fn push_observer_csv_cell(out: &mut String, col: &Column, row: usize, field: &Field) {
-    let empty_tags = Vec::new();
-    let raw_bytes = if col.is_valid(row) {
-        match &col.data {
+    let raw_bytes = col
+        .is_valid(row)
+        .then(|| match &col.data {
             ColumnData::Text { .. } => col.data.text_at(row).map(str::as_bytes),
             ColumnData::Bytes { .. } => col.data.bytes_at(row),
             _ => None,
-        }
-    } else {
-        None
-    };
-    match observe_cell_bytes(field, raw_bytes, &empty_tags, true) {
-        ObservedCell::Redacted(tag) => {
-            push_csv_field(out, &tag, b',', true);
-            return;
-        }
-        ObservedCell::UntrustedHandle(handle) => {
-            push_csv_field(out, &handle, b',', true);
-            return;
+        })
+        .flatten();
+    match observe_cell_bytes(field, raw_bytes, &Vec::new(), true) {
+        ObservedCell::Redacted(tag) | ObservedCell::UntrustedHandle(tag) => {
+            return push_csv_field(out, &tag, b',', true);
         }
         ObservedCell::Visible => {}
     }

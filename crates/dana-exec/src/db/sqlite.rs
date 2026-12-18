@@ -15,6 +15,7 @@ use crate::formats::{
     parse_decimal_strict,
 };
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnData, DEFAULT_BATCH_SIZE};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget};
 use crate::vm::stream::{IntoPushFlow, PushFlow};
 use dana_core::frontend::literal::{parse_date, parse_timestamp};
 use dana_core::host::lock::{DbEngine, EntryLock};
@@ -400,6 +401,7 @@ pub struct SqliteUpsertTx {
     fields: Vec<Field>,
     key_indices: Vec<usize>,
     seen_keys: ExactKeySet,
+    mem: Option<MemoryReservation>,
     committed: bool,
 }
 
@@ -503,8 +505,15 @@ impl SqliteUpsertTx {
             fields: fields.to_vec(),
             key_indices,
             seen_keys: ExactKeySet::new(),
+            mem: None,
             committed: false,
         })
+    }
+
+    #[must_use]
+    pub fn with_budget(mut self, budget: &VmMemoryBudget) -> Self {
+        self.mem = Some(budget.reservation());
+        self
     }
 
     pub fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), String> {
@@ -523,11 +532,14 @@ impl SqliteUpsertTx {
             .prepare(&self.upsert_sql)
             .map_err(map_sqlite_err)?;
         for row in 0..batch.len {
-            if !self
-                .seen_keys
-                .insert_batch_row(&batch.cols, &self.key_indices, row)
-            {
+            let Some(added) =
+                self.seen_keys
+                    .insert_batch_row_tracked(&batch.cols, &self.key_indices, row)
+            else {
                 return Err("duplicate key in db_upsert input".into());
+            };
+            if let Some(ref mut mem) = self.mem {
+                mem.reserve(added).map_err(|e| e.into_message())?;
             }
 
             stmt.clear_bindings();

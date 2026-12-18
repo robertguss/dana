@@ -4,6 +4,7 @@ use crate::db::postgres::PostgresClient;
 use crate::db::{PostgresUri, SqlParam, quote_pg_table_ref, quote_sql_ident};
 use crate::formats::ExactKeySet;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget};
 use dana_core::host::lock::{EntryLock, NativeType};
 use dana_core::ir::Field;
 use std::collections::BTreeSet;
@@ -19,6 +20,7 @@ pub struct PostgresUpsertTx {
     fields: Vec<Field>,
     key_indices: Vec<usize>,
     seen_keys: ExactKeySet,
+    mem: Option<MemoryReservation>,
     committed: bool,
 }
 
@@ -112,8 +114,15 @@ impl PostgresUpsertTx {
             fields: fields.to_vec(),
             key_indices,
             seen_keys: ExactKeySet::new(),
+            mem: None,
             committed: false,
         })
+    }
+
+    #[must_use]
+    pub fn with_budget(mut self, budget: &VmMemoryBudget) -> Self {
+        self.mem = Some(budget.reservation());
+        self
     }
 
     pub fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), String> {
@@ -121,11 +130,14 @@ impl PostgresUpsertTx {
             return Ok(());
         }
         for row in 0..batch.len {
-            if !self
-                .seen_keys
-                .insert_batch_row(&batch.cols, &self.key_indices, row)
-            {
+            let Some(added) =
+                self.seen_keys
+                    .insert_batch_row_tracked(&batch.cols, &self.key_indices, row)
+            else {
                 return Err("duplicate key in db_upsert input".into());
+            };
+            if let Some(ref mut mem) = self.mem {
+                mem.reserve(added).map_err(|e| e.into_message())?;
             }
         }
 

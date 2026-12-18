@@ -137,6 +137,7 @@ sink show = stdout from pre
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let pushed = run_with_config_opts(&cfg, true)?;
@@ -281,6 +282,7 @@ sink out = file("out.parquet", allows: []) from cleaned
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let start_vm = Instant::now();

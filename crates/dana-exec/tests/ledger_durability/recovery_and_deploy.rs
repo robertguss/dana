@@ -717,6 +717,7 @@ file "in/*/*.csv" {
         params: BTreeMap::from([("batch_date".to_owned(), "2026-01-15".to_owned())]),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: DurabilityConfig {
             ledger: Some(ledger_dir.join("dana.ledger")),
             ..Default::default()

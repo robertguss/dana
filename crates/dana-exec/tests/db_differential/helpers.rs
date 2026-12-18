@@ -92,6 +92,7 @@ pub fn run_live_both_modes(
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let vm_out = run_with_config_opts(&cfg, false)?;
@@ -124,6 +125,7 @@ pub fn run_live_both_modes_err(
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let vm_res = run_with_config_opts(&cfg, false);

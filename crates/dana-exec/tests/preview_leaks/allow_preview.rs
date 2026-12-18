@@ -192,6 +192,7 @@ allow export file \"never_written.csv\" [pii]\n";
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     assert_eq!(dry_run_with_config(&sec_cfg)?, PROTECTED_DRY_RUN_ACK);
@@ -312,6 +313,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         PreviewMode::AllowPreview,
@@ -341,6 +343,7 @@ sink out = stdout from s.ok
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         PreviewMode::AllowPreview,
@@ -377,6 +380,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         PreviewMode::AllowPreview,
@@ -392,6 +396,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         PreviewMode::AllowPreview,
@@ -431,6 +436,7 @@ sink out = stdout from s
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         PreviewMode::AllowPreview,
@@ -499,6 +505,7 @@ allow write db Store "dst" []
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
 

@@ -2,6 +2,7 @@
 
 pub mod agg;
 pub mod batch;
+pub mod budget;
 pub mod expr;
 pub mod fixtures;
 mod join_stream;

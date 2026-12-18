@@ -4,6 +4,9 @@ use crate::plan::{PlanAnalysis, SqlGroup};
 use crate::secret::SecretBuf;
 use crate::vm::agg::{HashAggregateState, SummaryResult, eval_suppress};
 use crate::vm::batch::ColumnBatch;
+use crate::vm::budget::{
+    BatchLimits, GuardedBatches, MemoryReservation, VmMemoryBudget, batch_bytes, batches_bytes,
+};
 use crate::vm::optimize::{ParquetScanOpt, optimize_parquet_read};
 use crate::vm::rel::{col_indices, col_pos, eval_shuffle_live};
 use crate::vm::stream::{BatchConsumer, ChainConsumer, MacLookup, PushFlow, UnaryStage, VmError};
@@ -12,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-pub(crate) type BatchSlot = Rc<RefCell<Option<Rc<Vec<ColumnBatch>>>>>;
+pub(crate) type BatchSlot = Rc<RefCell<Option<Rc<GuardedBatches>>>>;
 
 pub(crate) struct LiveSinkConsumer {
     pub(crate) sink_name: String,
@@ -38,13 +41,15 @@ impl BatchConsumer for LiveSinkConsumer {
 pub(crate) struct MatCollectConsumer {
     slot: BatchSlot,
     buf: Vec<ColumnBatch>,
+    mem: MemoryReservation,
 }
 
 impl MatCollectConsumer {
-    pub(crate) fn new(slot: BatchSlot) -> Self {
+    pub(crate) fn new(slot: BatchSlot, budget: &VmMemoryBudget) -> Self {
         Self {
             slot,
             buf: Vec::new(),
+            mem: budget.reservation(),
         }
     }
 }
@@ -52,13 +57,18 @@ impl MatCollectConsumer {
 impl BatchConsumer for MatCollectConsumer {
     fn push(&mut self, batch: ColumnBatch) -> Result<PushFlow, VmError> {
         if !batch.is_empty() {
+            self.mem.reserve(batch_bytes(&batch))?;
             self.buf.push(batch);
         }
         Ok(PushFlow::Continue)
     }
 
     fn finish(&mut self) -> Result<(), VmError> {
-        *self.slot.borrow_mut() = Some(Rc::new(std::mem::take(&mut self.buf)));
+        let mem = std::mem::replace(&mut self.mem, VmMemoryBudget::default().reservation());
+        *self.slot.borrow_mut() = Some(Rc::new(GuardedBatches::new(
+            std::mem::take(&mut self.buf),
+            mem,
+        )));
         Ok(())
     }
 }
@@ -153,6 +163,10 @@ pub trait LiveHost {
         None
     }
 
+    fn memory_budget(&self) -> VmMemoryBudget {
+        VmMemoryBudget::default()
+    }
+
     fn shuffle(
         &self,
         _step: usize,
@@ -160,7 +174,7 @@ pub trait LiveHost {
         ty: &TableTy,
         batch_size: usize,
     ) -> Result<Vec<ColumnBatch>, VmError> {
-        eval_shuffle_live(batches, ty, batch_size).map_err(VmError::Host)
+        eval_shuffle_live(batches, ty, batch_size, &self.memory_budget()).map_err(VmError::Host)
     }
 
     fn sql_plan(&self) -> Option<&PlanAnalysis> {
@@ -185,6 +199,7 @@ pub(crate) fn build_unary_stage<'a>(
     out_ty: &TableTy,
     macs: MacLookup<'a>,
     batch_size: usize,
+    budget: &VmMemoryBudget,
 ) -> Result<Option<UnaryStage>, VmError> {
     match op {
         Op::Where(_, pred) => Ok(Some(UnaryStage::filter(in_ty.fields.clone(), pred.clone()))),
@@ -223,8 +238,13 @@ pub(crate) fn build_unary_stage<'a>(
             out_ty.clone(),
             cols.clone(),
         ))),
-        Op::Distinct(_) => Ok(Some(UnaryStage::dedupe(in_ty, None, batch_size)?)),
-        Op::Dedupe(_, cols) => Ok(Some(UnaryStage::dedupe(in_ty, Some(cols), batch_size)?)),
+        Op::Distinct(_) => Ok(Some(UnaryStage::dedupe(in_ty, None, batch_size, budget)?)),
+        Op::Dedupe(_, cols) => Ok(Some(UnaryStage::dedupe(
+            in_ty,
+            Some(cols),
+            batch_size,
+            budget,
+        )?)),
         _ => Err(VmError::Code(Code::Invalid)),
     }
 }
@@ -418,9 +438,17 @@ pub(crate) fn exec_summarize_batches(
     keys: &[String],
     aggs: &[(String, Agg)],
     pcols: Vec<usize>,
-    batch_size: usize,
+    limits: BatchLimits<'_>,
 ) -> Result<SummaryResult, VmError> {
-    let mut st = HashAggregateState::new(in_ty, out_ty, keys, aggs, pcols, batch_size)?;
+    let mut st = HashAggregateState::new_with_budget(
+        in_ty,
+        out_ty,
+        keys,
+        aggs,
+        pcols,
+        limits.batch_size,
+        limits.budget,
+    )?;
     for b in up {
         st.push_batch(b)?;
     }
@@ -453,13 +481,14 @@ pub(crate) fn exec_suppress_batches(
 }
 
 pub(crate) fn combine_union_batches(
-    left: Rc<Vec<ColumnBatch>>,
-    right: Rc<Vec<ColumnBatch>>,
-) -> Vec<ColumnBatch> {
-    let mut combined = Rc::unwrap_or_clone(left);
-    match Rc::try_unwrap(right) {
-        Ok(rhs) => combined.extend(rhs),
-        Err(rhs) => combined.extend(rhs.iter().cloned()),
-    }
-    combined
+    left: Rc<GuardedBatches>,
+    right: Rc<GuardedBatches>,
+    budget: &VmMemoryBudget,
+) -> Result<GuardedBatches, VmError> {
+    let mut combined = Vec::with_capacity(left.len() + right.len());
+    combined.extend(left.iter().cloned());
+    combined.extend(right.iter().cloned());
+    let mut mem = budget.reservation();
+    mem.reserve(batches_bytes(&combined))?;
+    Ok(GuardedBatches::new(combined, mem))
 }

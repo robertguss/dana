@@ -1,0 +1,205 @@
+#![forbid(unsafe_code)]
+
+use crate::vm::batch::{ColumnBatch, ColumnData};
+use crate::vm::stream::VmError;
+use dana_core::ir::Payload;
+use std::cell::Cell;
+use std::ops::Deref;
+use std::rc::Rc;
+
+pub const DEFAULT_MAX_MEMORY_MB: usize = 512;
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = DEFAULT_MAX_MEMORY_MB * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct VmMemoryBudget {
+    used: Rc<Cell<usize>>,
+    limit_bytes: usize,
+}
+
+impl Default for VmMemoryBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_MEMORY_BYTES)
+    }
+}
+
+impl VmMemoryBudget {
+    #[must_use]
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            used: Rc::new(Cell::new(0)),
+            limit_bytes: limit_bytes.max(1),
+        }
+    }
+
+    pub fn from_mb(mb: usize) -> Result<Self, String> {
+        if mb == 0 {
+            return Err("max memory limit must be at least 1 MiB".into());
+        }
+        let bytes = mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "max memory limit overflows address space".to_owned())?;
+        Ok(Self::new(bytes))
+    }
+
+    #[must_use]
+    pub fn used_bytes(&self) -> usize {
+        self.used.get()
+    }
+
+    #[must_use]
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    pub fn try_reserve(&self, bytes: usize) -> Result<(), VmError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let cur = self.used.get();
+        let Some(next) = cur.checked_add(bytes) else {
+            return Err(VmError::Host(format!(
+                "memory limit exceeded (overflow requesting {bytes} bytes against {} byte cap)",
+                self.limit_bytes
+            )));
+        };
+        if next > self.limit_bytes {
+            return Err(VmError::Host(format!(
+                "memory limit exceeded ({next} bytes > {} byte cap)",
+                self.limit_bytes
+            )));
+        }
+        self.used.set(next);
+        Ok(())
+    }
+
+    pub fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let cur = self.used.get();
+        self.used.set(cur.saturating_sub(bytes));
+    }
+
+    #[must_use]
+    pub fn reservation(&self) -> MemoryReservation {
+        MemoryReservation {
+            budget: self.clone(),
+            reserved: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct MemoryReservation {
+    budget: VmMemoryBudget,
+    reserved: usize,
+}
+
+impl MemoryReservation {
+    pub fn reserve(&mut self, bytes: usize) -> Result<(), VmError> {
+        self.budget.try_reserve(bytes)?;
+        self.reserved = self.reserved.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub fn release(&mut self, bytes: usize) {
+        let drop_bytes = bytes.min(self.reserved);
+        self.reserved -= drop_bytes;
+        self.budget.release(drop_bytes);
+    }
+
+    pub fn clear(&mut self) {
+        let drop_bytes = self.reserved;
+        self.reserved = 0;
+        self.budget.release(drop_bytes);
+    }
+
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved
+    }
+}
+
+impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub struct GuardedBatches {
+    batches: Vec<ColumnBatch>,
+    _mem: MemoryReservation,
+}
+
+impl GuardedBatches {
+    #[must_use]
+    pub fn new(batches: Vec<ColumnBatch>, mem: MemoryReservation) -> Self {
+        Self { batches, _mem: mem }
+    }
+
+    #[must_use]
+    pub fn unguarded(batches: Vec<ColumnBatch>) -> Self {
+        Self {
+            batches,
+            _mem: VmMemoryBudget::default().reservation(),
+        }
+    }
+}
+
+impl Deref for GuardedBatches {
+    type Target = Vec<ColumnBatch>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.batches
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BatchLimits<'a> {
+    pub batch_size: usize,
+    pub budget: &'a VmMemoryBudget,
+}
+
+impl<'a> BatchLimits<'a> {
+    #[must_use]
+    pub const fn new(batch_size: usize, budget: &'a VmMemoryBudget) -> Self {
+        Self { batch_size, budget }
+    }
+}
+
+#[must_use]
+pub fn payload_bytes(p: &Payload) -> usize {
+    let base = std::mem::size_of::<Payload>();
+    match p {
+        Payload::Text(s) => base + s.len(),
+        Payload::Bytes(b) => base + b.len(),
+        _ => base,
+    }
+}
+
+#[must_use]
+pub fn batch_bytes(batch: &ColumnBatch) -> usize {
+    let mut total = std::mem::size_of::<ColumnBatch>();
+    for col in &batch.cols {
+        total += std::mem::size_of_val(col);
+        total += match &col.data {
+            ColumnData::Int(v) | ColumnData::Timestamp(v) | ColumnData::Duration(v) => v.len() * 8,
+            ColumnData::Decimal(v) => v.len() * 16,
+            ColumnData::Float(v) => v.len() * 8,
+            ColumnData::Bool(v) => v.len(),
+            ColumnData::Text { offsets, data } | ColumnData::Bytes { offsets, data } => {
+                offsets.len() * std::mem::size_of::<usize>() + data.len()
+            }
+            ColumnData::Date(v) => v.len() * 4,
+        };
+        if let Some(bm) = &col.validity {
+            total += bm.len().div_ceil(64) * 8;
+        }
+    }
+    total
+}
+
+#[must_use]
+pub fn batches_bytes(batches: &[ColumnBatch]) -> usize {
+    batches.iter().map(batch_bytes).sum()
+}

@@ -158,6 +158,7 @@ sink write_ok = db_upsert(App, "dst_ok", key: .id, allows: []) from p_wide
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let pushed = run_with_config_opts(&cfg, true)?;
@@ -247,15 +248,7 @@ sink bad = db_upsert(App, "dst_missing_req", key: .id, allows: []) from wide
     )?;
     let req_cfg = RunConfig {
         file: req_job,
-        policy: policy.clone(),
-        lock: Some(lock.clone()),
-        root: None,
-        db_bindings: dbs.clone(),
-        secret_files: BTreeMap::new(),
-        params: BTreeMap::new(),
-        allow_export: false,
-        parquet_compression: ParquetCompression::Zstd,
-        durability: Default::default(),
+        ..cfg.clone()
     };
     let dry_req_err = dry_run_with_config(&req_cfg)
         .err()
@@ -308,15 +301,8 @@ sink bad = db_upsert(App, "active_items", key: .id, allows: []) from wide
     )?;
     let view_cfg = RunConfig {
         file: view_job,
-        policy: policy.clone(),
         lock: Some(view_upsert_lock),
-        root: None,
-        db_bindings: dbs.clone(),
-        secret_files: BTreeMap::new(),
-        params: BTreeMap::new(),
-        allow_export: false,
-        parquet_compression: ParquetCompression::Zstd,
-        durability: Default::default(),
+        ..cfg.clone()
     };
     let dry_view_err = dry_run_with_config(&view_cfg)
         .err()
@@ -712,6 +698,7 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let pushed = run_with_config_opts(&cfg, true)?;

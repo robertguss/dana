@@ -49,6 +49,7 @@ pub struct RunConfig {
     pub params: BTreeMap<String, String>,
     pub allow_export: bool,
     pub parquet_compression: ParquetCompression,
+    pub max_memory_bytes: Option<usize>,
     pub durability: DurabilityConfig,
 }
 
@@ -95,6 +96,7 @@ impl fmt::Debug for RunConfig {
             .field("params", &self.params)
             .field("allow_export", &self.allow_export)
             .field("parquet_compression", &self.parquet_compression)
+            .field("max_memory_bytes", &self.max_memory_bytes)
             .field("durability", &self.durability)
             .finish()
     }
@@ -230,6 +232,7 @@ fn parse_exec_args(
     let mut allow_export = false;
     let mut preview = PreviewMode::Strict;
     let mut parquet_compression = ParquetCompression::Zstd;
+    let mut max_memory_bytes: Option<usize> = None;
     let mut ledger: Option<PathBuf> = None;
     let mut resume_run_id: Option<String> = None;
     let mut idempotency_key: Option<String> = None;
@@ -319,6 +322,16 @@ fn parse_exec_args(
                     .get(i)
                     .ok_or_else(|| "missing codec after --parquet-compression".to_owned())?;
                 parquet_compression = ParquetCompression::parse_cli(val)?;
+            }
+            "--max-memory-mb" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "missing MiB integer after --max-memory-mb".to_owned())?;
+                if max_memory_bytes.is_some() {
+                    return Err("duplicate --max-memory-mb flag".into());
+                }
+                max_memory_bytes = Some(parse_max_memory_mb(val, "--max-memory-mb")?);
             }
             "--ledger" if allow_write_flags => {
                 i += 1;
@@ -415,9 +428,9 @@ fn parse_exec_args(
 
     let file = file.ok_or_else(|| {
         if allow_write_flags {
-            "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-export] [--ledger PATH] [--resume RUN_ID] [--idempotency-key KEY] [--expected-policy-sha256 HEX] [--expected-lock-sha256 HEX] [--input-manifest PATH] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
+            "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-export] [--max-memory-mb N] [--ledger PATH] [--resume RUN_ID] [--idempotency-key KEY] [--expected-policy-sha256 HEX] [--expected-lock-sha256 HEX] [--input-manifest PATH] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
         } else {
-            "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-preview] FILE".to_owned()
+            "usage: dana dry-run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--max-memory-mb N] [--allow-preview] FILE".to_owned()
         }
     })?;
 
@@ -443,6 +456,7 @@ fn parse_exec_args(
     let policy_sha256 = Some(hash_policy_raw_snapshots(&policy_snapshots));
 
     let root = effective_root(root)?;
+    let max_memory_bytes = effective_max_memory_bytes(max_memory_bytes)?;
     let ledger = if allow_write_flags {
         effective_ledger_path(ledger)?
     } else {
@@ -460,6 +474,7 @@ fn parse_exec_args(
             params,
             allow_export,
             parquet_compression,
+            max_memory_bytes,
             durability: DurabilityConfig {
                 ledger,
                 resume_run_id,
@@ -657,4 +672,35 @@ pub(crate) fn effective_root(root: Option<PathBuf>) -> Result<Option<PathBuf>, S
         return Err("conflicting --root flag and DANA_ROOT environment variable".into());
     }
     Ok(root.or(env_root))
+}
+
+fn parse_max_memory_mb(raw: &str, source: &str) -> Result<usize, String> {
+    let mb: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid {source}: expected positive integer MiB"))?;
+    if mb == 0 {
+        return Err(format!("invalid {source}: must be at least 1 MiB"));
+    }
+    mb.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("invalid {source}: value overflows memory limit"))
+}
+
+fn effective_max_memory_bytes(cli: Option<usize>) -> Result<Option<usize>, String> {
+    let env_val = match env::var_os("DANA_MAX_MEMORY_MB").filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let s = raw.into_string().map_err(|_| {
+                "invalid DANA_MAX_MEMORY_MB: expected positive integer MiB".to_owned()
+            })?;
+            Some(parse_max_memory_mb(&s, "DANA_MAX_MEMORY_MB")?)
+        }
+        None => None,
+    };
+    if let (Some(c), Some(e)) = (cli, env_val)
+        && c != e
+    {
+        return Err(
+            "conflicting --max-memory-mb flag and DANA_MAX_MEMORY_MB environment variable".into(),
+        );
+    }
+    Ok(cli.or(env_val))
 }

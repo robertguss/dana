@@ -2,7 +2,9 @@
 
 use crate::formats::{ExactKeySet, encode_batch_key_row, encode_col_key};
 use crate::vm::batch::{BatchBuilder, ColumnBatch};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget, payload_bytes};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row};
+use crate::vm::stream::VmError;
 use crate::vm::superacc::FloatSuperAcc;
 use dana_core::ir::bigint::BigInt;
 use dana_core::ir::{
@@ -11,7 +13,7 @@ use dana_core::ir::{
 use dana_core::oracle::aggregate::reduce;
 use dana_core::oracle::scalar::{SCALE, compare};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct CompiledAgg {
     agg: Agg,
@@ -113,7 +115,7 @@ impl AggAcc {
         })
     }
 
-    fn push(&mut self, p: &Payload) -> Parsed<()> {
+    fn push(&mut self, p: &Payload, mem: &mut MemoryReservation) -> Result<(), VmError> {
         if let Self::Count(n) = self {
             *n += 1;
             return Ok(());
@@ -141,16 +143,19 @@ impl AggAcc {
                     *cur = Some(p.clone());
                 }
             }
-            Self::Samples { vals, .. } => vals.push(p.clone()),
+            Self::Samples { vals, .. } => {
+                mem.reserve(payload_bytes(p))?;
+                vals.push(p.clone());
+            }
             Self::SumInt(s) => {
                 let Payload::Int(v) = *p else {
-                    return Err(Code::Invalid);
+                    return Err(VmError::Code(Code::Invalid));
                 };
                 *s += i128::from(v);
             }
             Self::SumDec(small, big) => {
                 let Payload::Decimal(v) = *p else {
-                    return Err(Code::Invalid);
+                    return Err(VmError::Code(Code::Invalid));
                 };
                 if let Some(cur) = *small {
                     if let Some(next) = cur.checked_add(v).filter(|&x| x != i128::MIN) {
@@ -165,13 +170,13 @@ impl AggAcc {
             }
             Self::SumFloat(acc) => {
                 let Payload::Float(bits) = *p else {
-                    return Err(Code::Invalid);
+                    return Err(VmError::Code(Code::Invalid));
                 };
                 acc.add_bits(bits)?;
             }
             Self::MeanInt { count, raw_sum, .. } => {
                 let Payload::Int(v) = *p else {
-                    return Err(Code::Invalid);
+                    return Err(VmError::Code(Code::Invalid));
                 };
                 *count += 1;
                 *raw_sum += i128::from(v);
@@ -183,7 +188,7 @@ impl AggAcc {
                 ..
             } => {
                 let Payload::Decimal(v) = *p else {
-                    return Err(Code::Invalid);
+                    return Err(VmError::Code(Code::Invalid));
                 };
                 *count += 1;
                 if let Some(cur) = *small_sum {
@@ -199,7 +204,7 @@ impl AggAcc {
             }
             Self::MeanFloat { count, sum } => {
                 let Payload::Float(bits) = *p else {
-                    return Err(Code::Invalid);
+                    return Err(VmError::Code(Code::Invalid));
                 };
                 *count += 1;
                 sum.add_bits(bits)?;
@@ -353,10 +358,30 @@ impl DistinctCounter {
         }
     }
 
-    pub fn insert(&mut self, p: &Payload) {
-        if self.set.insert_payloads(std::iter::once(p)) {
+    pub fn insert(&mut self, p: &Payload) -> Option<usize> {
+        let added = self.set.insert_payloads_tracked(std::iter::once(p));
+        if added.is_some() {
             self.count += 1;
         }
+        added
+    }
+}
+
+#[derive(Default)]
+struct PersonInterner {
+    map: HashMap<Box<[u8]>, u32>,
+}
+
+impl PersonInterner {
+    fn intern(&mut self, key: &[u8], mem: &mut MemoryReservation) -> Result<u32, VmError> {
+        if let Some(&id) = self.map.get(key) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.map.len())
+            .map_err(|_| VmError::Host("distinct person count exceeds u32".into()))?;
+        mem.reserve(key.len() + 64)?;
+        self.map.insert(key.into(), id);
+        Ok(id)
     }
 }
 
@@ -383,12 +408,14 @@ pub struct HashAggregateState {
     aggs: Vec<CompiledAgg>,
     out_ty: TableTy,
     tracked_people: Vec<usize>,
+    person_interners: Vec<PersonInterner>,
     group_map: HashMap<Box<[u8]>, usize>,
     group_keys: Vec<Vec<Payload>>,
     group_accs: Vec<Vec<AccBox>>,
-    group_people: Vec<Vec<Vec<(ExactKeySet, usize)>>>,
+    group_people: Vec<Vec<Vec<HashSet<u32>>>>,
     scratch: Vec<u8>,
     batch_size: usize,
+    mem: MemoryReservation,
 }
 
 impl HashAggregateState {
@@ -399,7 +426,27 @@ impl HashAggregateState {
         aggs: &[NamedAgg],
         tracked_people: Vec<usize>,
         batch_size: usize,
-    ) -> Parsed<Self> {
+    ) -> Result<Self, VmError> {
+        Self::new_with_budget(
+            in_ty,
+            out_ty,
+            key_names,
+            aggs,
+            tracked_people,
+            batch_size,
+            &VmMemoryBudget::default(),
+        )
+    }
+
+    pub fn new_with_budget(
+        in_ty: &TableTy,
+        out_ty: &TableTy,
+        key_names: &[String],
+        aggs: &[NamedAgg],
+        tracked_people: Vec<usize>,
+        batch_size: usize,
+        budget: &VmMemoryBudget,
+    ) -> Result<Self, VmError> {
         let mut key_indices = Vec::with_capacity(key_names.len());
         let mut key_tys = Vec::with_capacity(key_names.len());
         for name in key_names {
@@ -431,18 +478,21 @@ impl HashAggregateState {
             });
         }
 
+        let n_people = tracked_people.len();
         let mut state = Self {
             key_indices,
             key_tys,
             aggs: compiled_aggs,
             out_ty: out_ty.clone(),
             tracked_people,
+            person_interners: (0..n_people).map(|_| PersonInterner::default()).collect(),
             group_map: HashMap::new(),
             group_keys: Vec::new(),
             group_accs: Vec::new(),
             group_people: Vec::new(),
             scratch: Vec::with_capacity(64),
             batch_size: batch_size.max(1),
+            mem: budget.reservation(),
         };
         if key_names.is_empty() {
             state.push_new_group(Vec::new(), &[])?;
@@ -450,7 +500,14 @@ impl HashAggregateState {
         Ok(state)
     }
 
-    fn push_new_group(&mut self, keys: Vec<Payload>, key_bytes: &[u8]) -> Parsed<usize> {
+    fn push_new_group(&mut self, keys: Vec<Payload>, key_bytes: &[u8]) -> Result<usize, VmError> {
+        let keys_cost: usize = keys.iter().map(payload_bytes).sum();
+        let group_cost = key_bytes.len()
+            + 64
+            + keys_cost
+            + self.aggs.len() * 128
+            + self.tracked_people.len() * (self.aggs.len() + 1) * 48;
+        self.mem.reserve(group_cost)?;
         let idx = self.group_keys.len();
         if !key_bytes.is_empty() || self.key_indices.is_empty() {
             self.group_map.insert(key_bytes.into(), idx);
@@ -470,19 +527,16 @@ impl HashAggregateState {
         self.group_accs.push(accs);
         if !self.tracked_people.is_empty() {
             let per_person = (0..self.tracked_people.len())
-                .map(|_| {
-                    (0..=self.aggs.len())
-                        .map(|_| (ExactKeySet::new(), 0usize))
-                        .collect()
-                })
+                .map(|_| (0..=self.aggs.len()).map(|_| HashSet::new()).collect())
                 .collect();
             self.group_people.push(per_person);
         }
         Ok(idx)
     }
 
-    pub fn push_batch(&mut self, batch: &ColumnBatch) -> Parsed<()> {
+    pub fn push_batch(&mut self, batch: &ColumnBatch) -> Result<(), VmError> {
         let mut person_key_buf = Vec::with_capacity(32);
+        let mut person_ids = Vec::with_capacity(self.tracked_people.len());
         for r in 0..batch.len {
             let g_idx = if self.key_indices.is_empty() {
                 0
@@ -502,16 +556,16 @@ impl HashAggregateState {
                 }
             };
 
-            let mut person_keys = Vec::with_capacity(self.tracked_people.len());
-            for &p_col in &self.tracked_people {
+            person_ids.clear();
+            for (pi, &p_col) in self.tracked_people.iter().enumerate() {
                 person_key_buf.clear();
                 let _ = encode_col_key(&batch.cols[p_col], r, &mut person_key_buf);
-                person_keys.push(person_key_buf.clone());
+                let pid = self.person_interners[pi].intern(&person_key_buf, &mut self.mem)?;
+                person_ids.push(pid);
             }
-            for (pi, pk) in person_keys.iter().enumerate() {
-                let (set, cnt) = &mut self.group_people[g_idx][pi][0];
-                if set.insert_payloads(std::iter::once(&Payload::Bytes(pk.clone()))) {
-                    *cnt += 1;
+            for (pi, &pid) in person_ids.iter().enumerate() {
+                if self.group_people[g_idx][pi][0].insert(pid) {
+                    self.mem.reserve(8)?;
                 }
             }
 
@@ -522,11 +576,13 @@ impl HashAggregateState {
                 };
                 match &mut self.group_accs[g_idx][m] {
                     AccBox::Distinct(dc) => {
-                        if val != Payload::None {
-                            dc.insert(&val);
+                        if val != Payload::None
+                            && let Some(added) = dc.insert(&val)
+                        {
+                            self.mem.reserve(added)?;
                         }
                     }
-                    AccBox::Std(acc) => acc.push(&val)?,
+                    AccBox::Std(acc) => acc.push(&val, &mut self.mem)?,
                 }
                 if !self.tracked_people.is_empty() {
                     let contributes = spec.arg.is_none()
@@ -534,10 +590,9 @@ impl HashAggregateState {
                             && (!matches!(spec.agg, Agg::CountIf(_))
                                 || val == Payload::Bool(true)));
                     if contributes {
-                        for (pi, pk) in person_keys.iter().enumerate() {
-                            let (set, cnt) = &mut self.group_people[g_idx][pi][m + 1];
-                            if set.insert_payloads(std::iter::once(&Payload::Bytes(pk.clone()))) {
-                                *cnt += 1;
+                        for (pi, &pid) in person_ids.iter().enumerate() {
+                            if self.group_people[g_idx][pi][m + 1].insert(pid) {
+                                self.mem.reserve(8)?;
                             }
                         }
                     }
@@ -596,7 +651,7 @@ impl HashAggregateState {
             let mut matrix = vec![Vec::with_capacity(self.group_people.len()); self.aggs.len() + 1];
             for gp in &self.group_people {
                 for m in 0..=self.aggs.len() {
-                    matrix[m].push(gp[pi][m].1);
+                    matrix[m].push(gp[pi][m].len());
                 }
             }
             person_counts.push((p_col, matrix));

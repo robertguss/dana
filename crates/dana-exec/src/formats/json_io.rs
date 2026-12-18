@@ -5,6 +5,7 @@ use crate::formats::{
     format_duration_iso, format_float_canonical, format_timestamp_iso, source_extra_columns,
 };
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
+use crate::vm::budget::VmMemoryBudget;
 use crate::vm::stream::IntoPushFlow;
 use dana_core::frontend::json::{self, Json};
 use dana_core::ir::{ExtraColumns, Field, Payload, Source, hex};
@@ -56,8 +57,26 @@ where
     FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
+    stream_jsonl_source_budgeted(reader, source, batch_size, None, sinks)
+}
+
+pub fn stream_jsonl_source_budgeted<R: Read, FOk, FBad, ROk>(
+    reader: R,
+    source: &Source,
+    batch_size: usize,
+    budget: Option<&VmMemoryBudget>,
+    sinks: &mut StreamSinks<'_, FOk, FBad>,
+) -> Result<(), String>
+where
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
+    FBad: FnMut(ColumnBatch) -> Result<(), String>,
+{
     let mut br = BufReader::with_capacity(64 * 1024, reader);
     let mut admit = AdmissionState::new(source, sinks.collect_ok, sinks.collect_bad, batch_size);
+    if let Some(b) = budget {
+        admit = admit.with_budget(b);
+    }
     let expected_raw: BTreeSet<&str> = source.columns.iter().map(|c| c.raw.as_str()).collect();
     let mut payloads = vec![Payload::None; source.columns.len()];
     let mut line_buf = Vec::with_capacity(512);
@@ -109,6 +128,21 @@ where
     FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
+    stream_json_array_source_budgeted(reader, source, batch_size, None, sinks)
+}
+
+pub fn stream_json_array_source_budgeted<R: Read, FOk, FBad, ROk>(
+    reader: R,
+    source: &Source,
+    batch_size: usize,
+    budget: Option<&VmMemoryBudget>,
+    sinks: &mut StreamSinks<'_, FOk, FBad>,
+) -> Result<(), String>
+where
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
+    FBad: FnMut(ColumnBatch) -> Result<(), String>,
+{
     let mut scanner = JsonStreamScanner::new(BufReader::with_capacity(64 * 1024, reader));
     scanner.skip_ws()?;
     if scanner.next_byte()? != Some(b'[') {
@@ -117,6 +151,9 @@ where
     scanner.skip_ws()?;
 
     let mut admit = AdmissionState::new(source, sinks.collect_ok, sinks.collect_bad, batch_size);
+    if let Some(b) = budget {
+        admit = admit.with_budget(b);
+    }
     let expected_raw: BTreeSet<&str> = source.columns.iter().map(|c| c.raw.as_str()).collect();
     let mut payloads = vec![Payload::None; source.columns.len()];
 

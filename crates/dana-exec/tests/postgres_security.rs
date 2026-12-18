@@ -76,6 +76,7 @@ fn uri_parsing_redaction_and_fail_closed_defaults() -> Result<(), Box<dyn std::e
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let dbg = format!("{cfg:?}");
@@ -223,6 +224,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let Err(err_def) = run_with_config(&cfg_def) else {
@@ -246,6 +248,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let out_distinct = run_with_config(&cfg_distinct)?;
@@ -284,6 +287,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let Err(err_sp) = run_with_config(&cfg_sp) else {
@@ -338,6 +342,7 @@ sink out = stdout from u
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let Err(err_part) = run_with_config(&cfg_part) else {
@@ -367,6 +372,7 @@ sink out = db_upsert(Store, "part_dst", key: .id, allows: []) from s
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let Err(err_up_part) = run_with_config(&cfg_up_part) else {
@@ -412,6 +418,7 @@ sink out_vw = stdout from p_vw
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     for pushdown in [true, false] {

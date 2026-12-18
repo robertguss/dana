@@ -3,7 +3,11 @@
 use crate::formats::{encode_batch_key_row, encode_col_key};
 use crate::secret::os_random_bytes;
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
+use crate::vm::budget::{
+    BatchLimits, GuardedBatches, MemoryReservation, VmMemoryBudget, batch_bytes, payload_bytes,
+};
 use crate::vm::expr::{compile_expr, eval_expr_row};
+use crate::vm::stream::VmError;
 use crate::vm::window_sum::WindowSum;
 use dana_core::ir::{Code, Field, Kind, NamedWin, Order, Parsed, Payload, ScalarTy, TableTy, Win};
 use dana_core::oracle::scalar::compare;
@@ -27,7 +31,8 @@ pub fn eval_sort(
     in_ty: &TableTy,
     orders: &[Order],
     batch_size: usize,
-) -> Parsed<Vec<ColumnBatch>> {
+    budget: &VmMemoryBudget,
+) -> Result<Vec<ColumnBatch>, VmError> {
     let ord_specs: Vec<(usize, bool)> = orders
         .iter()
         .map(|o| {
@@ -42,6 +47,8 @@ pub fn eval_sort(
     if total == 0 {
         return Ok(Vec::new());
     }
+    let mut mem = budget.reservation();
+    mem.reserve(total.saturating_mul(std::mem::size_of::<(usize, usize)>()))?;
     let mut flat_refs: Vec<(usize, usize)> = Vec::with_capacity(total);
     for (bi, b) in batches.iter().enumerate() {
         for r in 0..b.len {
@@ -65,7 +72,7 @@ pub fn eval_sort(
         Ordering::Equal
     });
 
-    emit_reordered(batches, &in_ty.fields, &flat_refs, batch_size)
+    emit_reordered_budgeted(batches, &in_ty.fields, &flat_refs, batch_size, &mut mem)
 }
 
 fn cmp_col_cells(col_a: &Column, ra: usize, col_b: &Column, rb: usize, desc: bool) -> Ordering {
@@ -80,6 +87,32 @@ fn cmp_col_cells(col_a: &Column, ra: usize, col_b: &Column, rb: usize, desc: boo
             if desc { ord.reverse() } else { ord }
         }
     }
+}
+
+fn emit_reordered_budgeted(
+    batches: &[ColumnBatch],
+    fields: &[Field],
+    refs: &[(usize, usize)],
+    batch_size: usize,
+    mem: &mut MemoryReservation,
+) -> Result<Vec<ColumnBatch>, VmError> {
+    let tys: Vec<ScalarTy> = fields.iter().map(|f| f.ty).collect();
+    let mut bb = BatchBuilder::new(tys, batch_size.max(1));
+    let mut out = Vec::new();
+    for &(bi, r) in refs {
+        bb.push_batch_row(&batches[bi], r);
+        if bb.is_full()
+            && let Some(b) = bb.flush()
+        {
+            mem.reserve(batch_bytes(&b))?;
+            out.push(b);
+        }
+    }
+    if let Some(b) = bb.flush() {
+        mem.reserve(batch_bytes(&b))?;
+        out.push(b);
+    }
+    Ok(out)
 }
 
 fn emit_reordered(
@@ -140,8 +173,12 @@ pub fn eval_shuffle_live(
     batches: &[ColumnBatch],
     in_ty: &TableTy,
     batch_size: usize,
+    budget: &VmMemoryBudget,
 ) -> Result<Vec<ColumnBatch>, String> {
     let total: usize = batches.iter().map(|b| b.len).sum();
+    let mut mem = budget.reservation();
+    mem.reserve(total.saturating_mul(std::mem::size_of::<(usize, usize)>()))
+        .map_err(VmError::into_message)?;
     let mut refs: Vec<(usize, usize)> = Vec::with_capacity(total);
     for (bi, b) in batches.iter().enumerate() {
         for r in 0..b.len {
@@ -152,8 +189,8 @@ pub fn eval_shuffle_live(
         let j = random_usize_below(i + 1)?;
         refs.swap(i, j);
     }
-    emit_reordered(batches, &in_ty.fields, &refs, batch_size)
-        .map_err(|code| format!("shuffle failed: {}", dana_core::ir::Wire::render(&code)))
+    emit_reordered_budgeted(batches, &in_ty.fields, &refs, batch_size, &mut mem)
+        .map_err(VmError::into_message)
 }
 
 fn random_usize_below(bound: usize) -> Result<usize, String> {
@@ -171,13 +208,14 @@ fn random_usize_below(bound: usize) -> Result<usize, String> {
 
 pub struct RightJoinIndex {
     kind: Kind,
-    right_batches: Rc<Vec<ColumnBatch>>,
+    right_batches: Rc<GuardedBatches>,
     l_idx: Vec<usize>,
     r_rest: Vec<usize>,
     r_map: HashMap<Box<[u8]>, Vec<(usize, usize)>>,
     out_tys: Vec<ScalarTy>,
     left_len: usize,
     batch_size: usize,
+    _mem: MemoryReservation,
 }
 
 pub(crate) struct JoinProbeScratch {
@@ -189,30 +227,34 @@ pub(crate) struct JoinProbeScratch {
 impl RightJoinIndex {
     pub fn build(
         kind: Kind,
-        right_batches: impl Into<Rc<Vec<ColumnBatch>>>,
+        right_batches: Rc<GuardedBatches>,
         left_ty: &TableTy,
         right_ty: &TableTy,
         out_ty: &TableTy,
         key_names: &[String],
-        batch_size: usize,
-    ) -> Parsed<Self> {
-        let right_batches = right_batches.into();
+        limits: BatchLimits<'_>,
+    ) -> Result<Self, VmError> {
+        let (batch_size, budget) = (limits.batch_size, limits.budget);
         let l_idx = col_indices(left_ty, key_names)?;
         let r_idx = col_indices(right_ty, key_names)?;
         let r_rest: Vec<usize> = (0..right_ty.fields.len())
             .filter(|j| !r_idx.contains(j))
             .collect();
 
+        let mut mem = budget.reservation();
         let mut r_map: HashMap<Box<[u8]>, Vec<(usize, usize)>> = HashMap::new();
         let mut key_buf = Vec::with_capacity(64);
         for (rbi, rb) in right_batches.iter().enumerate() {
             for rr in 0..rb.len {
                 key_buf.clear();
                 if encode_batch_key_row(&rb.cols, &r_idx, rr, &mut key_buf) {
-                    r_map
-                        .entry(key_buf.as_slice().into())
-                        .or_default()
-                        .push((rbi, rr));
+                    if let Some(bucket) = r_map.get_mut(key_buf.as_slice()) {
+                        mem.reserve(std::mem::size_of::<(usize, usize)>())?;
+                        bucket.push((rbi, rr));
+                    } else {
+                        mem.reserve(key_buf.len() + 64 + std::mem::size_of::<(usize, usize)>())?;
+                        r_map.insert(key_buf.as_slice().into(), vec![(rbi, rr)]);
+                    }
                 }
             }
         }
@@ -226,6 +268,7 @@ impl RightJoinIndex {
             out_tys,
             left_len: left_ty.fields.len(),
             batch_size: batch_size.max(1),
+            _mem: mem,
         })
     }
 
@@ -345,14 +388,16 @@ pub fn eval_wider(
     name_col: &str,
     val_col: &str,
     pivot_cols: &[String],
-    batch_size: usize,
-) -> Parsed<Vec<ColumnBatch>> {
+    limits: BatchLimits<'_>,
+) -> Result<Vec<ColumnBatch>, VmError> {
+    let (batch_size, budget) = (limits.batch_size, limits.budget);
     let a = col_pos(in_ty, name_col)?;
     let b = col_pos(in_ty, val_col)?;
     let keep: Vec<usize> = (0..in_ty.fields.len())
         .filter(|&i| i != a && i != b)
         .collect();
 
+    let mut mem = budget.reservation();
     let mut group_map: HashMap<Box<[u8]>, usize> = HashMap::new();
     let mut rows_out: Vec<Vec<Payload>> = Vec::new();
     let mut seen_cells: HashSet<(usize, usize)> = HashSet::new();
@@ -361,7 +406,7 @@ pub fn eval_wider(
     for batch in batches {
         for r in 0..batch.len {
             let Payload::Text(col_name) = batch.cols[a].get_payload(r) else {
-                return Err(Code::Pivot);
+                return Err(VmError::Code(Code::Pivot));
             };
             let pj = pivot_cols
                 .iter()
@@ -373,9 +418,14 @@ pub fn eval_wider(
                 idx
             } else {
                 let mut row = Vec::with_capacity(keep.len() + pivot_cols.len());
+                let mut row_bytes = key_buf.len() + 64;
                 for &ki in &keep {
-                    row.push(batch.cols[ki].get_payload(r));
+                    let p = batch.cols[ki].get_payload(r);
+                    row_bytes += payload_bytes(&p);
+                    row.push(p);
                 }
+                row_bytes += pivot_cols.len() * std::mem::size_of::<Payload>();
+                mem.reserve(row_bytes)?;
                 row.resize(keep.len() + pivot_cols.len(), Payload::None);
                 let idx = rows_out.len();
                 group_map.insert(key_buf.as_slice().into(), idx);
@@ -383,9 +433,11 @@ pub fn eval_wider(
                 idx
             };
             if !seen_cells.insert((gi, pj)) {
-                return Err(Code::Pivot);
+                return Err(VmError::Code(Code::Pivot));
             }
-            rows_out[gi][keep.len() + pj] = batch.cols[b].get_payload(r);
+            let val = batch.cols[b].get_payload(r);
+            mem.reserve(payload_bytes(&val) + 24)?;
+            rows_out[gi][keep.len() + pj] = val;
         }
     }
 
@@ -397,10 +449,12 @@ pub fn eval_wider(
         if bb.is_full()
             && let Some(full) = bb.flush()
         {
+            mem.reserve(batch_bytes(&full))?;
             out.push(full);
         }
     }
     if let Some(rem) = bb.flush() {
+        mem.reserve(batch_bytes(&rem))?;
         out.push(rem);
     }
     Ok(out)
@@ -449,8 +503,9 @@ pub fn eval_window(
     part_names: &[String],
     orders: &[Order],
     wins: &[NamedWin],
-    batch_size: usize,
-) -> Parsed<Vec<ColumnBatch>> {
+    limits: BatchLimits<'_>,
+) -> Result<Vec<ColumnBatch>, VmError> {
+    let (batch_size, budget) = (limits.batch_size, limits.budget);
     let keys = col_indices(in_ty, part_names)?;
     let ord_specs: Vec<(usize, bool)> = orders
         .iter()
@@ -475,6 +530,16 @@ pub fn eval_window(
         return Ok(Vec::new());
     }
 
+    let mut mem = budget.reservation();
+    let base_cost = total
+        .saturating_mul(std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<usize>())
+        .saturating_add(
+            total
+                .saturating_mul(wins.len())
+                .saturating_mul(std::mem::size_of::<Payload>() * 2),
+        );
+    mem.reserve(base_cost)?;
+
     let mut flat_refs: Vec<(usize, usize)> = Vec::with_capacity(total);
     let mut args: Vec<Vec<Payload>> = Vec::with_capacity(total);
     let mut part_map: HashMap<Box<[u8]>, Vec<usize>> = HashMap::new();
@@ -488,6 +553,10 @@ pub fn eval_window(
                     Some(ce) => eval_expr_row(ce, b, r)?,
                     None => Payload::None,
                 };
+                let extra = payload_bytes(&p).saturating_sub(std::mem::size_of::<Payload>());
+                if extra > 0 {
+                    mem.reserve(extra)?;
+                }
                 row_args.push(p);
             }
             let flat_idx = flat_refs.len();
@@ -498,10 +567,12 @@ pub fn eval_window(
             for &ki in &keys {
                 let _ = encode_col_key(&b.cols[ki], r, &mut key_buf);
             }
-            part_map
-                .entry(key_buf.as_slice().into())
-                .or_default()
-                .push(flat_idx);
+            if let Some(bucket) = part_map.get_mut(key_buf.as_slice()) {
+                bucket.push(flat_idx);
+            } else {
+                mem.reserve(key_buf.len() + 64)?;
+                part_map.insert(key_buf.as_slice().into(), vec![flat_idx]);
+            }
         }
     }
 
@@ -564,7 +635,7 @@ pub fn eval_window(
                     }
                     Win::RollingMean(_, width) => {
                         if *width == 0 {
-                            return Err(Code::Invalid);
+                            return Err(VmError::Code(Code::Invalid));
                         }
                         let (sum, count) = sums[j].as_mut().ok_or(Code::Invalid)?;
                         if k >= *width {
@@ -597,10 +668,12 @@ pub fn eval_window(
         if bb.is_full()
             && let Some(full) = bb.flush()
         {
+            mem.reserve(batch_bytes(&full))?;
             out.push(full);
         }
     }
     if let Some(rem) = bb.flush() {
+        mem.reserve(batch_bytes(&rem))?;
         out.push(rem);
     }
     Ok(out)

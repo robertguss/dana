@@ -173,6 +173,7 @@ fn deep_unary_and_summarize_chains_execute_live_without_stack_overflow()
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let unary_out = dry_run_source_with_config(deep_unary.as_bytes(), &cfg)?;

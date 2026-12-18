@@ -207,6 +207,7 @@ allow export file \"out/declassified.csv\" [pii, ferpa, financial]\n";
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: dana_exec::runtime::DurabilityConfig {
             ledger: Some(ledger_path.clone()),
             ..Default::default()
@@ -265,6 +266,7 @@ allow export file \"out/overwritten.csv\" [pii, ferpa, financial]\n";
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: dana_exec::runtime::DurabilityConfig {
             ledger: Some(ledger_path.clone()),
             ..Default::default()
@@ -315,6 +317,7 @@ allow export file \"out/overwritten_sorted.csv\" [pii, ferpa, financial]\n";
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: dana_exec::runtime::DurabilityConfig {
             ledger: Some(ledger_path),
             ..Default::default()
@@ -399,6 +402,7 @@ table "items" {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let denied = run_with_config(&cfg_no_export)

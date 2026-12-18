@@ -123,6 +123,7 @@ fn pilot_registrar_sync_staged_jsonl_postgres_quarantine_and_zero_leaks() -> Res
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let denied = run_with_config(&cfg_no_export)

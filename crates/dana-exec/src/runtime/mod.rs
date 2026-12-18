@@ -33,6 +33,7 @@ use crate::formats::parquet::ParquetCompression;
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
+use crate::vm::budget::{DEFAULT_MAX_MEMORY_BYTES, VmMemoryBudget};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
@@ -302,6 +303,7 @@ struct PreflightEnv<'a> {
     plan_analysis: Option<PlanAnalysis>,
     db_sessions: DbReadSessions,
     pending: Rc<RefCell<PendingCommits>>,
+    budget: VmMemoryBudget,
 }
 
 fn prepare_runtime_env<'a>(
@@ -345,6 +347,7 @@ fn prepare_runtime_env<'a>(
         .enable_pushdown
         .then(|| analyze_program(ctx.program, cfg.lock.as_ref()));
     let pending = Rc::new(RefCell::new(PendingCommits::new(ctx.program.sinks.len())));
+    let budget = VmMemoryBudget::new(cfg.max_memory_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES));
     Ok(PreflightEnv {
         program: ctx.program,
         fs_host,
@@ -359,6 +362,7 @@ fn prepare_runtime_env<'a>(
         plan_analysis,
         db_sessions: DbReadSessions::default(),
         pending,
+        budget,
     })
 }
 
@@ -618,7 +622,7 @@ impl LiveHost for PreflightEnv<'_> {
                     .fs_host
                     .as_ref()
                     .ok_or_else(|| VmError::Host("missing --root directory".into()))?;
-                let r = read_file_source(host, rel, source, opt, &mut sinks);
+                let r = read_file_source(host, rel, source, opt, &self.budget, &mut sinks);
                 if r.is_ok()
                     && let Some(pin) = self.file_pins.get(rel)
                 {
@@ -699,6 +703,7 @@ impl LiveHost for PreflightEnv<'_> {
             defer_sqlite_write,
             skip_sink,
             pending: Rc::clone(&self.pending),
+            budget: self.budget.clone(),
         };
         let w = RuntimeSinkWriter::open(sink_idx, sink, db_resolved, &open_ctx)?;
         Ok(Box::new(w))
@@ -710,6 +715,10 @@ impl LiveHost for PreflightEnv<'_> {
 
     fn sql_plan(&self) -> Option<&PlanAnalysis> {
         self.plan_analysis.as_ref()
+    }
+
+    fn memory_budget(&self) -> VmMemoryBudget {
+        self.budget.clone()
     }
 
     fn execute_sql_group(

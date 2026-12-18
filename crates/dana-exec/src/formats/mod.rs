@@ -8,6 +8,7 @@ pub mod json_io;
 pub mod parquet;
 
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch, ColumnData};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget};
 use crate::vm::stream::{IntoPushFlow, PushFlow};
 use compress::CompressionKind;
 use dana_core::frontend::literal::{
@@ -75,27 +76,54 @@ impl ExactKeySet {
     }
 
     pub fn insert_payloads<'a>(&mut self, payloads: impl Iterator<Item = &'a Payload>) -> bool {
+        self.insert_payloads_tracked(payloads).is_some()
+    }
+
+    pub fn insert_payloads_tracked<'a>(
+        &mut self,
+        payloads: impl Iterator<Item = &'a Payload>,
+    ) -> Option<usize> {
         self.scratch.clear();
         for p in payloads {
             encode_payload_key(p, &mut self.scratch);
         }
-        self.commit_scratch()
+        self.commit_scratch_tracked()
     }
 
     pub fn insert_batch_row(&mut self, cols: &[Column], key_indices: &[usize], row: usize) -> bool {
+        self.insert_batch_row_tracked(cols, key_indices, row)
+            .is_some()
+    }
+
+    pub fn insert_batch_row_tracked(
+        &mut self,
+        cols: &[Column],
+        key_indices: &[usize],
+        row: usize,
+    ) -> Option<usize> {
         self.scratch.clear();
         for &ci in key_indices {
             encode_col_key(&cols[ci], row, &mut self.scratch);
         }
-        self.commit_scratch()
+        self.commit_scratch_tracked()
     }
 
-    fn commit_scratch(&mut self) -> bool {
-        if self.set.contains(self.scratch.as_slice()) {
-            return false;
+    pub fn insert_raw_bytes(&mut self, key: &[u8]) -> Option<usize> {
+        if self.set.contains(key) {
+            return None;
         }
+        let added = key.len() + 64;
+        self.set.insert(key.into());
+        Some(added)
+    }
+
+    fn commit_scratch_tracked(&mut self) -> Option<usize> {
+        if self.set.contains(self.scratch.as_slice()) {
+            return None;
+        }
+        let added = self.scratch.len() + 64;
         self.set.insert(self.scratch.as_slice().into());
-        true
+        Some(added)
     }
 }
 
@@ -105,6 +133,7 @@ pub struct AdmissionState<'a> {
     proj_buf: Vec<Payload>,
     key_indices: Vec<Vec<usize>>,
     seen_keys: Vec<ExactKeySet>,
+    mem: Option<MemoryReservation>,
     ok_builder: BatchBuilder,
     bad_builder: BatchBuilder,
     collect_ok: bool,
@@ -157,12 +186,19 @@ impl<'a> AdmissionState<'a> {
             proj_buf,
             key_indices,
             seen_keys: (0..n_keys).map(|_| ExactKeySet::new()).collect(),
+            mem: None,
             ok_builder: BatchBuilder::new(ok_tys, batch_size),
             bad_builder: BatchBuilder::new(bad_tys, batch_size),
             collect_ok,
             collect_bad,
             eval_row,
         }
+    }
+
+    #[must_use]
+    pub fn with_budget(mut self, budget: &VmMemoryBudget) -> Self {
+        self.mem = Some(budget.reservation());
+        self
     }
 
     pub fn push_shape_error(
@@ -221,8 +257,13 @@ impl<'a> AdmissionState<'a> {
             }
         }
         for (ki, idxs) in self.key_indices.iter().enumerate() {
-            if !self.seen_keys[ki].insert_payloads(idxs.iter().map(|&ci| &payloads[ci])) {
+            let Some(added) =
+                self.seen_keys[ki].insert_payloads_tracked(idxs.iter().map(|&ci| &payloads[ci]))
+            else {
                 return Err("duplicate key value in source input".into());
+            };
+            if let Some(mem) = &mut self.mem {
+                mem.reserve(added).map_err(|e| e.into_message())?;
             }
         }
         if self.collect_ok {

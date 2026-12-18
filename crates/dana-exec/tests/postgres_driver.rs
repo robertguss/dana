@@ -489,6 +489,7 @@ allow write db Store "comp_items" []
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: dana_exec::formats::parquet::ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let _ = run_with_config(&cfg)?;

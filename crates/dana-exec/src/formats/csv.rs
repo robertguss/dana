@@ -5,6 +5,7 @@ use crate::formats::{
     source_extra_columns,
 };
 use crate::vm::batch::ColumnBatch;
+use crate::vm::budget::VmMemoryBudget;
 use crate::vm::stream::IntoPushFlow;
 use dana_core::ir::{ExtraColumns, Payload, Source};
 use std::io::{self, BufRead, BufReader, Read};
@@ -309,6 +310,22 @@ where
     FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
     FBad: FnMut(ColumnBatch) -> Result<(), String>,
 {
+    stream_csv_source_budgeted(reader, source, delimiter, batch_size, None, sinks)
+}
+
+pub fn stream_csv_source_budgeted<R: Read, FOk, FBad, ROk>(
+    reader: R,
+    source: &Source,
+    delimiter: u8,
+    batch_size: usize,
+    budget: Option<&VmMemoryBudget>,
+    sinks: &mut StreamSinks<'_, FOk, FBad>,
+) -> Result<(), String>
+where
+    ROk: IntoPushFlow,
+    FOk: FnMut(ColumnBatch) -> Result<ROk, String>,
+    FBad: FnMut(ColumnBatch) -> Result<(), String>,
+{
     let mut csv = CsvReader::new(BufReader::with_capacity(64 * 1024, reader), delimiter);
     let Some(header) = csv.next_record(0).map_err(|e| e.to_string())? else {
         return Err(format!(
@@ -323,6 +340,9 @@ where
     let quarantine_all_extra = has_extra && extra == ExtraColumns::Quarantine;
 
     let mut admit = AdmissionState::new(source, sinks.collect_ok, sinks.collect_bad, batch_size);
+    if let Some(b) = budget {
+        admit = admit.with_budget(b);
+    }
     let mut payloads = vec![Payload::None; source.columns.len()];
     let mut scratch_line = String::with_capacity(256);
     let mut scratch_ranges = Vec::with_capacity(actual_headers.len().max(8));

@@ -242,6 +242,7 @@ sink std_b = stdout from pb
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        max_memory_bytes: None,
         durability: DurabilityConfig {
             ledger: Some(ledger_path.clone()),
             ..DurabilityConfig::default()
@@ -309,6 +310,7 @@ test \"touches dead\" {
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        max_memory_bytes: None,
         durability: DurabilityConfig {
             ledger: Some(ledger_path),
             ..DurabilityConfig::default()

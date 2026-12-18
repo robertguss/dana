@@ -84,6 +84,7 @@ sink out = stdout from s
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
 
@@ -169,6 +170,7 @@ sink out = file(\"out.csv\", private: true, sanitize_formulas: true, allows: [pi
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: DurabilityConfig {
             ledger: Some(div_ledger_dir.join("dana.ledger")),
             ..DurabilityConfig::default()
@@ -273,6 +275,7 @@ fn operator_error_scrubs_loaded_literal_secrets_from_secret_file_and_env() -> Re
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        max_memory_bytes: None,
         durability: DurabilityConfig {
             ledger: Some(ledger_path),
             ..DurabilityConfig::default()
@@ -367,6 +370,7 @@ sink out = stdout from s
             params: BTreeMap::new(),
             allow_export: true,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         false,
@@ -398,6 +402,7 @@ sink out = stdout from s
             params: BTreeMap::new(),
             allow_export: true,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         false,
@@ -429,6 +434,7 @@ sink out = db_upsert(App, "dst_tbl", key: .id, allows: []) from s
             params: BTreeMap::new(),
             allow_export: true,
             parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
             durability: Default::default(),
         },
         false,

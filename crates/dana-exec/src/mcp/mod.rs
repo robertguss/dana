@@ -152,6 +152,11 @@ fn parse_mcp_config(
                     .into(),
             );
         }
+        if key == "DANA_MAX_MEMORY_MB" {
+            return Err(
+                "DANA_MAX_MEMORY_MB environment variable is forbidden on 'dana mcp'".into(),
+            );
+        }
     }
     for arg in rest {
         for (flag, reason) in [
@@ -198,6 +203,10 @@ fn parse_mcp_config(
             (
                 "--input-manifest",
                 "--input-manifest is forbidden on 'dana mcp' (zero live data access)",
+            ),
+            (
+                "--max-memory-mb",
+                "--max-memory-mb is forbidden on 'dana mcp'",
             ),
         ] {
             if arg == flag || arg.starts_with(&format!("{flag}=")) {

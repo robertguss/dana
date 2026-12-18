@@ -131,6 +131,7 @@ test "tpch q1 pricing summary" {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let csv_out = run_with_config(&cfg)?;
@@ -231,6 +232,7 @@ sink out = stdout from q1
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: None,
         durability: Default::default(),
     };
     let pushed = run_with_config_opts(&db_cfg, true)?;
