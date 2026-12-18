@@ -75,7 +75,7 @@ impl BatchConsumer for JoinProbeConsumer {
         if !self.done
             && let Some(rem) = self.bb.flush()
         {
-            let rem_mem = self.scratch.take_mem(self.index.budget());
+            let rem_mem = self.scratch.take_mem();
             let flow = self.next.push(rem).map_err(|e| e.at_step(self.step))?;
             drop(rem_mem);
             if flow == PushFlow::Done {

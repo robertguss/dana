@@ -4,7 +4,8 @@ use crate::formats::{encode_batch_key_row, encode_col_key};
 use crate::secret::os_random_bytes;
 use crate::vm::batch::{BatchBuilder, Column, ColumnBatch};
 use crate::vm::budget::{
-    BatchLimits, GuardedBatches, MemoryReservation, VmMemoryBudget, batch_bytes, payload_bytes,
+    BatchLimits, GuardedBatches, MemoryReservation, VmMemoryBudget, batch_bytes, batch_row_bytes,
+    payload_bytes, payloads_row_bytes,
 };
 use crate::vm::expr::{compile_expr, eval_expr_row};
 use crate::vm::stream::VmError;
@@ -226,55 +227,10 @@ pub(crate) struct JoinProbeScratch {
 }
 
 impl JoinProbeScratch {
-    pub(crate) fn take_mem(&mut self, budget: &VmMemoryBudget) -> MemoryReservation {
-        std::mem::replace(&mut self.bb_mem, budget.reservation())
+    pub(crate) fn take_mem(&mut self) -> MemoryReservation {
+        let b = self.bb_mem.budget().clone();
+        std::mem::replace(&mut self.bb_mem, b.reservation())
     }
-}
-
-fn slot_bytes(ty: ScalarTy) -> usize {
-    let base = match ty.base {
-        dana_core::ir::Base::Int
-        | dana_core::ir::Base::Float
-        | dana_core::ir::Base::Timestamp
-        | dana_core::ir::Base::Duration => 8,
-        dana_core::ir::Base::Decimal => 16,
-        dana_core::ir::Base::Date => 4,
-        dana_core::ir::Base::Bool => 1,
-        dana_core::ir::Base::Text | dana_core::ir::Base::Bytes => std::mem::size_of::<usize>(),
-    };
-    base + usize::from(ty.nullable)
-}
-
-fn payloads_row_bytes(row: &[Payload], tys: &[ScalarTy]) -> usize {
-    let mut total = 0usize;
-    for (p, &ty) in row.iter().zip(tys) {
-        total = total.saturating_add(slot_bytes(ty));
-        match p {
-            Payload::Text(s) => total = total.saturating_add(s.len()),
-            Payload::Bytes(b) => total = total.saturating_add(b.len()),
-            _ => {}
-        }
-    }
-    total.max(1)
-}
-
-fn batch_row_bytes(batch: &ColumnBatch, row: usize) -> usize {
-    let mut total = 0usize;
-    for col in &batch.cols {
-        total = total.saturating_add(slot_bytes(col.ty));
-        if col.is_valid(row) {
-            match &col.data {
-                crate::vm::batch::ColumnData::Text { .. } => {
-                    total = total.saturating_add(col.data.text_at(row).map_or(0, str::len));
-                }
-                crate::vm::batch::ColumnData::Bytes { .. } => {
-                    total = total.saturating_add(col.data.bytes_at(row).map_or(0, <[u8]>::len));
-                }
-                _ => {}
-            }
-        }
-    }
-    total.max(1)
 }
 
 impl RightJoinIndex {
@@ -325,10 +281,6 @@ impl RightJoinIndex {
         })
     }
 
-    pub(crate) fn budget(&self) -> &VmMemoryBudget {
-        self._mem.budget()
-    }
-
     pub(crate) fn new_probe_builder(&self) -> BatchBuilder {
         BatchBuilder::new(self.out_tys.clone(), self.batch_size)
     }
@@ -342,6 +294,10 @@ impl RightJoinIndex {
         }
     }
 
+    fn batch_header_bytes(&self) -> usize {
+        std::mem::size_of::<ColumnBatch>() + self.out_tys.len() * std::mem::size_of::<Column>()
+    }
+
     fn reserve_probe_row<R>(
         &self,
         row_bytes: usize,
@@ -353,16 +309,22 @@ impl RightJoinIndex {
         R: crate::vm::stream::IntoPushFlow,
     {
         use crate::vm::stream::PushFlow;
-        if scratch.bb_mem.reserve(row_bytes).is_err() {
+        let hdr = self.batch_header_bytes();
+        let need = if bb.is_empty() {
+            row_bytes.saturating_add(hdr)
+        } else {
+            row_bytes
+        };
+        if scratch.bb_mem.reserve(need).is_err() {
             if !bb.is_empty()
                 && let Some(full) = bb.flush()
             {
-                let flushed_mem = scratch.take_mem(self.budget());
+                let flushed_mem = scratch.take_mem();
                 if emit(full, flushed_mem)?.into_push_flow() == PushFlow::Done {
                     return Ok(true);
                 }
             }
-            scratch.bb_mem.reserve(row_bytes)?;
+            scratch.bb_mem.reserve(row_bytes.saturating_add(hdr))?;
         }
         Ok(false)
     }
@@ -433,7 +395,7 @@ impl RightJoinIndex {
                             if bb.is_full()
                                 && let Some(full) = bb.flush()
                             {
-                                let flushed_mem = scratch.take_mem(self.budget());
+                                let flushed_mem = scratch.take_mem();
                                 if emit(full, flushed_mem)?.into_push_flow() == PushFlow::Done {
                                     return Ok(());
                                 }
@@ -458,7 +420,7 @@ impl RightJoinIndex {
             if bb.is_full()
                 && let Some(full) = bb.flush()
             {
-                let flushed_mem = scratch.take_mem(self.budget());
+                let flushed_mem = scratch.take_mem();
                 if emit(full, flushed_mem)?.into_push_flow() == PushFlow::Done {
                     return Ok(());
                 }
@@ -474,17 +436,29 @@ impl RightJoinIndex {
     ) -> Result<GuardedBatches, VmError> {
         let mut bb = self.new_probe_builder();
         let mut scratch = self.new_probe_scratch();
+        scratch.bb_mem = budget.reservation();
         let mut mem = budget.reservation();
         let mut out = Vec::new();
         for lb in left_batches {
             self.probe_batch::<()>(lb, &mut bb, &mut scratch, &mut |full, flushed_mem| {
-                mem.absorb(flushed_mem);
+                let actual = batch_bytes(&full);
+                let prev = flushed_mem.reserved_bytes();
+                mem.absorb(flushed_mem)?;
+                if actual > prev {
+                    mem.reserve(actual - prev)?;
+                }
                 out.push(full);
                 Ok(())
             })?;
         }
         if let Some(rem) = bb.flush() {
-            mem.absorb(scratch.take_mem(self.budget()));
+            let rem_mem = scratch.take_mem();
+            let actual = batch_bytes(&rem);
+            let prev = rem_mem.reserved_bytes();
+            mem.absorb(rem_mem)?;
+            if actual > prev {
+                mem.reserve(actual - prev)?;
+            }
             out.push(rem);
         }
         Ok(GuardedBatches::new(out, mem))

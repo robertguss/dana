@@ -2,7 +2,7 @@
 
 use crate::vm::batch::{ColumnBatch, ColumnData};
 use crate::vm::stream::VmError;
-use dana_core::ir::{Payload, Value};
+use dana_core::ir::{Base, Payload, ScalarTy, Value};
 use std::cell::Cell;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -124,9 +124,17 @@ impl MemoryReservation {
         &self.budget
     }
 
-    pub fn absorb(&mut self, mut other: Self) {
-        self.reserved = self.reserved.saturating_add(other.reserved);
-        other.reserved = 0;
+    pub fn absorb(&mut self, mut other: Self) -> Result<(), VmError> {
+        if Rc::ptr_eq(&self.budget.used, &other.budget.used) {
+            self.reserved = self.reserved.saturating_add(other.reserved);
+            other.reserved = 0;
+            Ok(())
+        } else {
+            let bytes = other.reserved;
+            self.reserve(bytes)?;
+            other.clear();
+            Ok(())
+        }
     }
 }
 
@@ -246,4 +254,52 @@ pub fn value_row_bytes(row: &[Value]) -> usize {
                 _ => 0,
             })
             .sum::<usize>()
+}
+
+fn slot_bytes(ty: ScalarTy) -> usize {
+    let base = match ty.base {
+        Base::Int | Base::Float | Base::Timestamp | Base::Duration => 8,
+        Base::Decimal => 16,
+        Base::Date => 4,
+        Base::Bool => 1,
+        Base::Text | Base::Bytes => std::mem::size_of::<usize>(),
+    };
+    base + usize::from(ty.nullable)
+}
+
+#[must_use]
+pub fn payloads_row_bytes(row: &[Payload], tys: &[ScalarTy]) -> usize {
+    row.iter()
+        .zip(tys)
+        .map(|(p, &ty)| {
+            let extra = match p {
+                Payload::Text(s) => s.len(),
+                Payload::Bytes(b) => b.len(),
+                _ => 0,
+            };
+            slot_bytes(ty).saturating_add(extra)
+        })
+        .sum::<usize>()
+        .max(1)
+}
+
+#[must_use]
+pub fn batch_row_bytes(batch: &ColumnBatch, row: usize) -> usize {
+    batch
+        .cols
+        .iter()
+        .map(|col| {
+            let extra = if col.is_valid(row) {
+                match &col.data {
+                    ColumnData::Text { .. } => col.data.text_at(row).map_or(0, str::len),
+                    ColumnData::Bytes { .. } => col.data.bytes_at(row).map_or(0, <[u8]>::len),
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            slot_bytes(col.ty).saturating_add(extra)
+        })
+        .sum::<usize>()
+        .max(1)
 }

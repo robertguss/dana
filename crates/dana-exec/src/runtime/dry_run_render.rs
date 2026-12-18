@@ -4,14 +4,16 @@ use crate::db::DbBinding;
 use crate::formats::{ExactKeySet, encode_payload_key};
 use crate::runtime::db_session::DbReadSessions;
 use crate::runtime::dry_run::DryRunUpsertDiff;
-use crate::vm::budget::{VmMemoryBudget, payload_bytes, value_row_bytes};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget, payload_bytes, value_row_bytes};
 use crate::vm::fixtures::format_bounded_payload;
 use crate::vm::stream::VmError;
 use dana_core::host::lock::{ColLock, EntryLock};
 use dana_core::host::sanitize_display;
 use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Trust, Value};
-use dana_core::oracle::observer::{redacted_tags, render as observer_render, untrusted_handle};
-use std::collections::HashMap;
+use dana_core::oracle::observer::{
+    StructurePolicy, TableVisibility, redacted_tags, render_row, table_visibility, untrusted_handle,
+};
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Write as _;
 
 pub(super) const MAX_PREVIEW_ROWS: usize = 50;
@@ -160,19 +162,51 @@ pub(super) fn compute_readonly_upsert_diff(
     })
 }
 
+fn push_top_preview_line(
+    heap: &mut BinaryHeap<String>,
+    mem: &mut MemoryReservation,
+    line: String,
+) -> Result<(), String> {
+    let line_bytes = line.len().saturating_add(std::mem::size_of::<String>());
+    if heap.len() < MAX_PREVIEW_ROWS {
+        mem.reserve(line_bytes).map_err(VmError::into_message)?;
+        heap.push(line);
+    } else if let Some(top) = heap.peek()
+        && line < *top
+    {
+        let old_bytes = top.len().saturating_add(std::mem::size_of::<String>());
+        if line_bytes > old_bytes {
+            mem.reserve(line_bytes - old_bytes)
+                .map_err(VmError::into_message)?;
+        }
+        let _ = heap.pop();
+        if old_bytes > line_bytes {
+            mem.release(old_bytes - line_bytes);
+        }
+        heap.push(line);
+    }
+    Ok(())
+}
+
 pub(super) fn render_sink_preview_bounded(
     sink: &Sink,
     rows: &[Vec<Value>],
     total_rows: usize,
     clearance: &TagSet,
     diff: Option<&DryRunUpsertDiff>,
-) -> String {
+    budget: &VmMemoryBudget,
+) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
-    let Some(rendered_rows) = observer_render(&sink.ty.1, rows, clearance, true) else {
+    if !sink.ty.1.outcome.within(clearance) {
         out.push_str("[WITHHELD]\n");
-        return out;
-    };
+        return Ok(out);
+    }
+    let visibility = table_visibility(&sink.ty.1, clearance, StructurePolicy::EnforceUntrusted);
+    if visibility == TableVisibility::Withhold {
+        out.push_str("[WITHHELD]\n");
+        return Ok(out);
+    }
     let diff_allowed = sink.ty.1.fields.iter().all(|f| f.label.within(clearance))
         && sink.ty.1.membership.within(clearance)
         && sink.ty.1.membership.trust == Trust::Trusted
@@ -187,9 +221,28 @@ pub(super) fn render_sink_preview_bounded(
     } else if matches!(sink.ty.0, Destination::DbUpsert(..)) {
         out.push_str("diff: [WITHHELD]\n");
     }
-    let display_total = total_rows.max(rendered_rows.len());
+    let display_total = total_rows.max(rows.len());
     let _ = writeln!(out, "rows: {display_total}");
-    for line in rendered_rows.iter().take(MAX_PREVIEW_ROWS) {
+    let mut render_mem = budget.reservation();
+    let lines: Vec<String> = if visibility == TableVisibility::CanonicalSort {
+        let mut heap = BinaryHeap::with_capacity(MAX_PREVIEW_ROWS.min(rows.len()));
+        for row in rows {
+            let line = render_row(&sink.ty.1, row, clearance, true);
+            push_top_preview_line(&mut heap, &mut render_mem, line)?;
+        }
+        heap.into_sorted_vec()
+    } else {
+        let mut out_lines = Vec::with_capacity(MAX_PREVIEW_ROWS.min(rows.len()));
+        for row in rows.iter().take(MAX_PREVIEW_ROWS) {
+            let line = render_row(&sink.ty.1, row, clearance, true);
+            render_mem
+                .reserve(line.len().saturating_add(std::mem::size_of::<String>()))
+                .map_err(VmError::into_message)?;
+            out_lines.push(line);
+        }
+        out_lines
+    };
+    for line in &lines {
         let _ = writeln!(out, "{}", sanitize_display(line));
     }
     if display_total > MAX_PREVIEW_ROWS {
@@ -199,7 +252,7 @@ pub(super) fn render_sink_preview_bounded(
             display_total - MAX_PREVIEW_ROWS
         );
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn render_human_sink_preview(
@@ -207,13 +260,14 @@ pub(super) fn render_human_sink_preview(
     rows: &[Vec<Value>],
     total_rows: usize,
     diff: Option<&HumanUpsertDiff>,
-) -> String {
+    budget: &VmMemoryBudget,
+) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
     let has_secret_membership = sink.ty.1.membership.tags.iter().any(|t| t == "secret");
     if has_secret_membership {
         out.push_str("[WITHHELD]\n");
-        return out;
+        return Ok(out);
     }
     let fields = &sink.ty.1.fields;
 
@@ -280,20 +334,19 @@ pub(super) fn render_human_sink_preview(
         let _ = writeln!(out, "| {} |", headers.join(" | "));
         let _ = writeln!(out, "| {} |", dashes.join(" | "));
         let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
+        let mut render_mem = budget.reservation();
         if order_secret {
-            let mut rendered_lines: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    let cells: Vec<String> = fields
-                        .iter()
-                        .zip(row.iter())
-                        .map(|(f, v)| format_human_cell(f, &v.1))
-                        .collect();
-                    format!("| {} |", cells.join(" | "))
-                })
-                .collect();
-            rendered_lines.sort();
-            for line in rendered_lines.iter().take(MAX_PREVIEW_ROWS) {
+            let mut heap = BinaryHeap::with_capacity(MAX_PREVIEW_ROWS.min(rows.len()));
+            for row in rows {
+                let cells: Vec<String> = fields
+                    .iter()
+                    .zip(row.iter())
+                    .map(|(f, v)| format_human_cell(f, &v.1))
+                    .collect();
+                let line = format!("| {} |", cells.join(" | "));
+                push_top_preview_line(&mut heap, &mut render_mem, line)?;
+            }
+            for line in heap.into_sorted_vec() {
                 let _ = writeln!(out, "{line}");
             }
         } else {
@@ -303,7 +356,12 @@ pub(super) fn render_human_sink_preview(
                     .zip(row.iter())
                     .map(|(f, v)| format_human_cell(f, &v.1))
                     .collect();
-                let _ = writeln!(out, "| {} |", cells.join(" | "));
+                let line = format!("| {} |", cells.join(" | "));
+                render_mem
+                    .reserve(line.len().saturating_add(std::mem::size_of::<String>()))
+                    .map_err(VmError::into_message)?;
+                let _ = writeln!(out, "{line}");
+                render_mem.clear();
             }
         }
         if display_total > MAX_PREVIEW_ROWS {
@@ -314,7 +372,7 @@ pub(super) fn render_human_sink_preview(
             );
         }
     }
-    out
+    Ok(out)
 }
 
 fn format_human_cell(field: &Field, payload: &Payload) -> String {

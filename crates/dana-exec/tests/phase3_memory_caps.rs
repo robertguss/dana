@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "phase3_memory_caps/round3.rs"]
+mod round3;
+
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{

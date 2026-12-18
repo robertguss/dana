@@ -475,36 +475,41 @@ fn execute_dry_run_live(
             None
         };
 
-        match preview {
+        let rendered = match preview {
             PreviewMode::Strict => {
                 let summary_ref = diff.as_ref().map(|d| &d.summary);
-                if let Some(ref rows) = full_rows {
-                    out.push_str(&render_sink_preview(
-                        sink,
-                        rows,
-                        &empty_clearance,
-                        summary_ref,
-                    ));
-                } else {
-                    out.push_str(&render_sink_preview_bounded(
-                        sink,
-                        &slot.preview_rows,
-                        slot.total_rows,
-                        &empty_clearance,
-                        summary_ref,
-                    ));
-                }
+                let (rows_slice, total) = match full_rows.as_deref() {
+                    Some(rows) => (rows, rows.len()),
+                    None => (slot.preview_rows.as_slice(), slot.total_rows),
+                };
+                render_sink_preview_bounded(
+                    sink,
+                    rows_slice,
+                    total,
+                    &empty_clearance,
+                    summary_ref,
+                    &host.budget,
+                )
             }
             PreviewMode::AllowPreview => {
                 let rows_slice = full_rows.as_deref().unwrap_or(&slot.preview_rows);
-                out.push_str(&render_human_sink_preview(
+                render_human_sink_preview(
                     sink,
                     rows_slice,
                     slot.total_rows,
                     diff.as_ref(),
-                ));
+                    &host.budget,
+                )
             }
         }
+        .map_err(|e| {
+            if has_secret_data {
+                "dry-run failed [stage=diff code=host]".to_owned()
+            } else {
+                e
+            }
+        })?;
+        out.push_str(&rendered);
     }
     Ok(out)
 }
@@ -515,7 +520,15 @@ pub fn render_sink_preview(
     clearance: &TagSet,
     diff: Option<&DryRunUpsertDiff>,
 ) -> String {
-    render_sink_preview_bounded(sink, rows, rows.len(), clearance, diff)
+    render_sink_preview_bounded(
+        sink,
+        rows,
+        rows.len(),
+        clearance,
+        diff,
+        &VmMemoryBudget::default(),
+    )
+    .unwrap_or_else(|_| format!("== {} ==\n[WITHHELD]\n", sink.name))
 }
 
 impl LiveHost for DryRunHost<'_> {

@@ -129,6 +129,34 @@ pub fn render_bag(
     render_bag_with(t, rows, clearance, agent, &untrusted_handle)
 }
 
+#[must_use]
+pub fn render_row_with(
+    t: &TableTy,
+    row: &[Value],
+    clearance: &TagSet,
+    agent: bool,
+    handle: &dyn Fn(&[u8]) -> String,
+) -> String {
+    list(
+        t.fields
+            .iter()
+            .zip(row)
+            .map(
+                |(f, v)| match observe_cell_with(f, &v.1, clearance, agent, handle) {
+                    ObservedCell::Redacted(tag) => quote(&tag),
+                    ObservedCell::UntrustedHandle(h) => quote(&h),
+                    ObservedCell::Visible => v.render(),
+                },
+            )
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[must_use]
+pub fn render_row(t: &TableTy, row: &[Value], clearance: &TagSet, agent: bool) -> String {
+    render_row_with(t, row, clearance, agent, &untrusted_handle)
+}
+
 pub fn render_bag_with(
     t: &TableTy,
     rows: &[Vec<Value>],
@@ -147,21 +175,7 @@ pub fn render_bag_with(
     }
     let mut visible = rows
         .iter()
-        .map(|row| {
-            list(
-                t.fields
-                    .iter()
-                    .zip(row)
-                    .map(
-                        |(f, v)| match observe_cell_with(f, &v.1, clearance, agent, handle) {
-                            ObservedCell::Redacted(tag) => quote(&tag),
-                            ObservedCell::UntrustedHandle(h) => quote(&h),
-                            ObservedCell::Visible => v.render(),
-                        },
-                    )
-                    .collect::<Vec<_>>(),
-            )
-        })
+        .map(|row| render_row_with(t, row, clearance, agent, handle))
         .collect::<Vec<_>>();
     if visibility == TableVisibility::CanonicalSort {
         visible.sort()
