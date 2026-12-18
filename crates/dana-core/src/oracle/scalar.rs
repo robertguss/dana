@@ -37,7 +37,7 @@ fn calendar(day: i32) -> (i32, usize, i32) {
     }
     (lo, month, d)
 }
-fn date(day: i32) -> String {
+pub(crate) fn date(day: i32) -> String {
     let (y, m, d) = calendar(day);
     format!("{y:04}-{m:02}-{d:02}")
 }

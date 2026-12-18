@@ -155,7 +155,7 @@ pub fn lower_pre_clearance(
                 span,
             } => (
                 Destination::File(
-                    path.clone(),
+                    path.concrete().unwrap_or("").to_owned(),
                     private.unwrap_or(false),
                     sanitize.unwrap_or(false),
                 ),

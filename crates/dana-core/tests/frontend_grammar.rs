@@ -2,9 +2,16 @@
 
 mod common;
 use common::repo_root;
-use dana_core::frontend::{check_source, format_source, parse_source};
-use dana_core::host::{lock::parse_lock, policy::parse_policy};
-use dana_core::ir::encode;
+use dana_core::discover::lineage::{LineageQuery, column_lineage_json};
+use dana_core::frontend::{
+    SourceBundle, check_bundle_with_export, check_source, format_source, parse_source,
+};
+use dana_core::host::{
+    lock::parse_lock,
+    policy::{intersect_policies, parse_policy},
+};
+use dana_core::ir::{Target, encode};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -325,5 +332,249 @@ fn parser_and_formatter_match_grammar_corpus() -> Result<(), String> {
             p.display()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn slice3a_parameterized_paths_wildcards_fn_shadowing_and_semi_anti_lineage() -> Result<(), String>
+{
+    let job = br#"
+param region: Text = "east"
+param batch_date: Date = Date("2026-01-15")
+schema Row {
+  id: Int [pii]
+  key(.id)
+}
+source raw = file("in/${region}/${batch_date}.csv") as Row
+sink out = file("out/report_${batch_date}.parquet", private: true, allows: [pii]) from raw.ok
+"#;
+    let formatted = format_source(job).map_err(|d| d.render(None))?;
+    let formatted2 = format_source(formatted.as_bytes()).map_err(|d| d.render(None))?;
+    assert_eq!(formatted, formatted2);
+    assert!(formatted.contains("file(\"in/${region}/${batch_date}.csv\")"));
+
+    let pol = parse_policy(
+        br#"
+allow read file "in/*/*.csv" [pii]
+allow write file "out/report_*.parquet" [pii]
+allow export file "out/report_*.parquet" [pii]
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let lock = parse_lock(
+        br#"
+file "in/*/*.csv" {
+  row [pii]
+  order []
+  id: bigint [pii]
+  key(.id)
+}
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut params = BTreeMap::new();
+    params.insert("region".to_owned(), "west".to_owned());
+    params.insert("batch_date".to_owned(), "2026-02-01".to_owned());
+    let unit = check_bundle_with_export(
+        &SourceBundle::unnamed(job.to_vec()),
+        &params,
+        &pol,
+        Some(&lock),
+        true,
+    )
+    .map_err(|d| d.render())?;
+    assert!(
+        unit.context
+            .grants
+            .iter()
+            .any(|g| matches!(g, dana_core::ir::Grant::AllowRead(Target::File(p), _) if p == "in/west/2026-02-01.csv"))
+    );
+
+    for bad_region in ["../etc", "a/b", "a\\b", ".", "..", "e*st", ""] {
+        let mut bad_p = params.clone();
+        bad_p.insert("region".to_owned(), bad_region.to_owned());
+        assert!(
+            check_bundle_with_export(
+                &SourceBundle::unnamed(job.to_vec()),
+                &bad_p,
+                &pol,
+                Some(&lock),
+                true,
+            )
+            .is_err(),
+            "unsafe param fragment {bad_region:?} must be rejected"
+        );
+    }
+
+    let bad_ext_job = br#"
+param ext: Text = "csv"
+schema Row { id: Int }
+source raw = file("in/data.${ext}") as Row
+sink out = stdout from raw
+"#;
+    assert!(
+        check_bundle_with_export(
+            &SourceBundle::unnamed(bad_ext_job.to_vec()),
+            &BTreeMap::new(),
+            &pol,
+            Some(&lock),
+            false,
+        )
+        .is_err(),
+        "parameterized file extension must be rejected"
+    );
+
+    let nullable_param_job = br#"
+param region: Text?
+schema Row { id: Int }
+source raw = file("in/${region}.csv") as Row
+sink out = stdout from raw
+"#;
+    assert!(
+        check_bundle_with_export(
+            &SourceBundle::unnamed(nullable_param_job.to_vec()),
+            &BTreeMap::new(),
+            &pol,
+            Some(&lock),
+            false,
+        )
+        .is_err(),
+        "nullable file path param must be rejected"
+    );
+
+    let ambig_pol = parse_policy(
+        br#"
+allow read file "in/w*/*.csv" [pii]
+allow read file "in/*t/*.csv" [pii]
+allow write file "out/report_*.parquet" [pii]
+allow export file "out/report_*.parquet" [pii]
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let ambig_err = check_bundle_with_export(
+        &SourceBundle::unnamed(job.to_vec()),
+        &params,
+        &ambig_pol,
+        Some(&lock),
+        true,
+    )
+    .err()
+    .ok_or("ambiguous wildcard policy must fail closed")?;
+    assert!(
+        ambig_err
+            .diagnostic
+            .message
+            .contains("ambiguous wildcard policy")
+    );
+
+    let ambig_lock = parse_lock(
+        br#"
+file "in/*t/*.csv" {
+  row [pii]
+  order []
+  id: bigint [pii]
+  key(.id)
+}
+file "in/w*/*.csv" {
+  row [pii]
+  order []
+  id: bigint [pii]
+  key(.id)
+}
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let ambig_lock_err = check_bundle_with_export(
+        &SourceBundle::unnamed(job.to_vec()),
+        &params,
+        &pol,
+        Some(&ambig_lock),
+        true,
+    )
+    .err()
+    .ok_or("ambiguous wildcard schema.lock must fail closed")?;
+    assert!(
+        ambig_lock_err
+            .diagnostic
+            .message
+            .contains("ambiguous wildcard schema.lock")
+    );
+
+    let p_a = parse_policy(
+        b"allow read file \"in/special.csv\" [pii, financial]\nallow read file \"in/*.csv\" [pii]\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let p_b = parse_policy(b"allow read file \"in/*.csv\" [pii]\n").map_err(|e| e.to_string())?;
+    let merged = intersect_policies(&[p_a, p_b]);
+    let special_tags = merged
+        .resolve_read_tags(&Target::File("in/special.csv".to_owned()))?
+        .ok_or("missing intersected exact target")?;
+    assert_eq!(special_tags.len(), 1);
+    assert!(special_tags.contains("pii"));
+
+    for bad_fn in [
+        "fn bucket(x: Int) -> Int { x }",
+        "fn coarsen(x: Date) -> Date { x }",
+        "fn to_decimal(x: Int) -> Decimal { to_decimal(x) }",
+        "fn validate_token(x: Text) -> Text { x }",
+    ] {
+        assert!(
+            parse_source(bad_fn.as_bytes()).is_err(),
+            "fn shadowing built-in scalar must fail parse: {bad_fn}"
+        );
+    }
+
+    let semi_anti_src = br#"
+schema Left {
+  id: Int
+  note: Text
+  key(.id)
+}
+schema Right {
+  id: Int
+  note: Text
+  key(.id)
+}
+source left_src = file("left.csv") as Left
+source right_src = file("right.csv") as Right
+pipeline semi_p = left_src.ok |> semi_join(right_src.ok, on: .id)
+pipeline anti_p = left_src.ok |> anti_join(right_src.ok, on: .id)
+sink out_semi = stdout from semi_p
+sink out_anti = stdout from anti_p
+"#;
+    let sa_pol =
+        parse_policy(b"allow read file \"left.csv\" []\nallow read file \"right.csv\" []\n")
+            .map_err(|e| e.to_string())?;
+    let sa_lock = parse_lock(
+        b"file \"left.csv\" {\n  row []\n  order []\n  id: bigint []\n  note: text []\n  key(.id)\n}\nfile \"right.csv\" {\n  row []\n  order []\n  id: bigint []\n  note: text []\n  key(.id)\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let sa_unit =
+        check_source(semi_anti_src, &sa_pol, Some(&sa_lock)).map_err(|d| d.render(None))?;
+    let lin_semi_note = column_lineage_json(
+        &sa_unit,
+        &LineageQuery {
+            sink: Some("out_semi".to_owned()),
+            plan: None,
+        },
+    )?;
+    assert!(lin_semi_note.contains("\"left_src\""));
+    assert!(
+        !lin_semi_note.contains("\"right_src\""),
+        "semi_join must not attribute left column to right source: {lin_semi_note}"
+    );
+    let lin_anti_id = column_lineage_json(
+        &sa_unit,
+        &LineageQuery {
+            sink: Some("out_anti".to_owned()),
+            plan: None,
+        },
+    )?;
+    assert!(lin_anti_id.contains("\"left_src\""));
+    assert!(
+        !lin_anti_id.contains("\"right_src\""),
+        "anti_join must not attribute left key to right source: {lin_anti_id}"
+    );
     Ok(())
 }

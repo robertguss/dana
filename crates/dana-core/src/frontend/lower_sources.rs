@@ -30,14 +30,22 @@ fn source_target_and_label(s: &SourceDecl) -> (Target, String) {
             Target::Db(conn.name.clone(), table.clone()),
             format!("db {} \"{table}\"", conn.name),
         ),
-        InputSpec::File { path, .. } => (Target::File(path.clone()), format!("file \"{path}\"")),
+        InputSpec::File { path, .. } => {
+            let p = path.concrete().unwrap_or("");
+            (Target::File(p.to_owned()), format!("file \"{p}\""))
+        }
     }
 }
 
-fn lookup_source_lock<'a>(s: &SourceDecl, lock: &'a SchemaLock) -> Option<&'a EntryLock> {
+fn lookup_source_lock<'a>(
+    s: &SourceDecl,
+    lock: &'a SchemaLock,
+) -> Result<Option<&'a EntryLock>, Diagnostic> {
     match &s.input {
-        InputSpec::Db { conn, table, .. } => lock.lookup_db(&conn.name, table),
-        InputSpec::File { path, .. } => lock.lookup_file(path),
+        InputSpec::Db { conn, table, .. } => Ok(lock.lookup_db(&conn.name, table)),
+        InputSpec::File { path, .. } => lock
+            .lookup_file_checked(path.concrete().unwrap_or(""))
+            .map_err(|msg| Diagnostic::new("E0203", Some(s.span), msg)),
     }
 }
 
@@ -57,11 +65,14 @@ pub(super) fn precheck_source_grants(
     let mut seen_targets: BTreeSet<Target> = BTreeSet::new();
     for s in source_decls {
         let (target, label) = source_target_and_label(s);
-        let Some(grant_tags) = policy.read.get(&target) else {
+        let grant_tags = policy
+            .resolve_read_tags(&target)
+            .map_err(|msg| Diagnostic::new("E0203", Some(s.span), msg))?;
+        let Some(grant_tags) = grant_tags else {
             return Err(read_denied_diag(s.span, &label));
         };
         if let Some(lk) = lock
-            && let Some(entry) = lookup_source_lock(s, lk)
+            && let Some(entry) = lookup_source_lock(s, lk)?
             && !entry_tags_within_grant(entry, grant_tags)
         {
             return Err(read_denied_diag(s.span, &label));
@@ -268,7 +279,9 @@ pub(super) fn lock_entry_for_source<'a>(
     };
     let entry = match &s.input {
         InputSpec::Db { conn, table, .. } => lock.lookup_db(&conn.name, table),
-        InputSpec::File { path, .. } => lock.lookup_file(path),
+        InputSpec::File { path, .. } => lock
+            .lookup_file_checked(path.concrete().unwrap_or(""))
+            .map_err(|msg| Diagnostic::new("E0203", Some(s.span), msg))?,
     };
     entry.ok_or_else(|| {
         Diagnostic::new(
@@ -365,8 +378,8 @@ pub(super) fn build_source(
 ) -> Result<Source, Diagnostic> {
     let (target, label) = source_target_and_label(s);
     if !policy
-        .read
-        .get(&target)
+        .resolve_read_tags(&target)
+        .map_err(|msg| Diagnostic::new("E0203", Some(s.span), msg))?
         .is_some_and(|grant_tags| entry_tags_within_grant(lock, grant_tags))
     {
         return Err(read_denied_diag(s.span, &label));
@@ -653,7 +666,10 @@ pub(super) fn build_source(
             path,
             extra_columns,
             ..
-        } => Adapter::File(path.clone(), extra_columns.unwrap_or(ExtraColumns::Reject)),
+        } => Adapter::File(
+            path.concrete().unwrap_or("").to_owned(),
+            extra_columns.unwrap_or(ExtraColumns::Reject),
+        ),
     };
 
     Ok(Source {

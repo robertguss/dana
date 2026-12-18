@@ -3,8 +3,12 @@
 use crate::temp::TempDir;
 use crate::{dana_bin, mk_private_dir, repo_root, run_dana, setup_basic_regulated_job};
 use dana_core::frontend::json::{Json, parse as parse_json};
+use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_core::ir::{hex, sha256::sha256};
 use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
+use dana_exec::formats::parquet::ParquetCompression;
+use dana_exec::runtime::{DurabilityConfig, RunConfig, run_with_config};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::process::Command;
@@ -654,5 +658,83 @@ fn deploy_reference_host_units_and_wrapper_validate() -> Result<(), Box<dyn Erro
         resume_err.contains("cannot resume unknown run_id"),
         "wrapper must omit DANA_IDEMPOTENCY_KEY when --resume is passed; got: {resume_err}"
     );
+    Ok(())
+}
+
+#[test]
+fn slice3a_parameterized_paths_live_run_and_wildcard_release_budget() -> Result<(), Box<dyn Error>>
+{
+    let dir = TempDir::new("param-paths-e2e")?;
+    let root = dir.path.join("root");
+    let ledger_dir = dir.path.join("ledger");
+    mk_private_dir(&root)?;
+    mk_private_dir(&ledger_dir)?;
+    fs::create_dir_all(root.join("in/east"))?;
+
+    fs::write(root.join("in/east/2026-01-15.csv"), "id\n10\n20\n")?;
+    fs::write(root.join("in/east/2026-01-16.csv"), "id\n30\n40\n")?;
+
+    let job_path = dir.path.join("batch.dana");
+    fs::write(
+        &job_path,
+        r#"
+param region: Text = "east"
+param batch_date: Date
+schema Row {
+  id: Int [pii]
+  key(.id)
+}
+source raw = file("in/${region}/${batch_date}.csv") as Row
+sink out = file("out/report_${batch_date}.parquet", private: true, allows: [pii]) from raw.ok
+"#,
+    )?;
+    let policy = parse_policy(
+        br#"
+allow read file "in/*/*.csv" [pii]
+allow write file "out/report_*.parquet" [pii]
+allow export file "out/report_*.parquet" [pii]
+release_budget file "out/report_*.parquet" 1
+"#,
+    )?;
+    let lock = parse_lock(
+        br#"
+file "in/*/*.csv" {
+  row [pii]
+  order []
+  id: bigint [pii]
+  key(.id)
+}
+"#,
+    )?;
+
+    let mut cfg1 = RunConfig {
+        file: job_path.clone(),
+        policy: policy.clone(),
+        lock: Some(lock.clone()),
+        root: Some(root.clone()),
+        db_bindings: BTreeMap::new(),
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::from([("batch_date".to_owned(), "2026-01-15".to_owned())]),
+        allow_export: true,
+        parquet_compression: ParquetCompression::Zstd,
+        durability: DurabilityConfig {
+            ledger: Some(ledger_dir.join("dana.ledger")),
+            ..Default::default()
+        },
+    };
+    let out1 = run_with_config(&cfg1)?;
+    assert_eq!(out1, "ok\n");
+    assert!(root.join("out/report_2026-01-15.parquet").exists());
+
+    cfg1.params
+        .insert("batch_date".to_owned(), "2026-01-16".to_owned());
+    let err2 = run_with_config(&cfg1)
+        .err()
+        .ok_or("second dated run must exhaust wildcard release_budget")?;
+    assert!(
+        err2.contains("release budget exhausted"),
+        "expected wildcard release budget exhaustion, got: {err2}"
+    );
+    assert!(!root.join("out/report_2026-01-16.parquet").exists());
     Ok(())
 }

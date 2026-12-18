@@ -81,6 +81,38 @@ pub struct SourceDecl {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathPart {
+    Lit(String),
+    Param(Ident),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePathSpec {
+    pub parts: Vec<PathPart>,
+    pub span: Span,
+}
+
+impl FilePathSpec {
+    pub fn literal(path: String, span: Span) -> Self {
+        Self {
+            parts: vec![PathPart::Lit(path)],
+            span,
+        }
+    }
+
+    pub fn concrete(&self) -> Option<&str> {
+        match self.parts.as_slice() {
+            [PathPart::Lit(s)] => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn has_params(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, PathPart::Param(_)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputSpec {
     Db {
         conn: Ident,
@@ -88,7 +120,7 @@ pub enum InputSpec {
         span: Span,
     },
     File {
-        path: String,
+        path: FilePathSpec,
         extra_columns: Option<ExtraColumns>,
         span: Span,
     },
@@ -139,7 +171,7 @@ pub enum DestSpec {
         span: Span,
     },
     File {
-        path: String,
+        path: FilePathSpec,
         private: Option<bool>,
         sanitize: Option<bool>,
         allows: Option<Vec<Ident>>,

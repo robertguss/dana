@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use super::{Diagnostic, Span, ast::*};
-use crate::host::{has_no_controls, is_supported_file_path};
+use crate::host::{has_no_controls, is_supported_file_path, split_supported_file_ext};
+use crate::ir::Base;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "resolve_scope.rs"]
@@ -170,6 +171,15 @@ pub(crate) struct ResolveCtx<'a> {
 }
 
 impl<'a> ResolveCtx<'a> {
+    pub(crate) fn get_param(&self, name: &str) -> Option<&'a ParamDecl> {
+        self.param_map
+            .get(name)
+            .and_then(|&i| match &self.program.decls[i] {
+                Decl::Param(p) => Some(p),
+                _ => None,
+            })
+    }
+
     pub(crate) fn get_schema(&self, name: &str) -> Option<&'a SchemaDecl> {
         self.schema_map
             .get(name)
@@ -356,13 +366,7 @@ fn check_source(ctx: &ResolveCtx<'_>, s: &SourceDecl) -> Result<(), Diagnostic> 
             }
         }
         InputSpec::File { path, span, .. } => {
-            if !is_supported_file_path(path) {
-                return Err(Diagnostic::new(
-                    "E0203",
-                    Some(*span),
-                    "invalid or unsupported relative file path in source",
-                ));
-            }
+            check_file_path_spec(ctx, path, *span, "E0203", "source")?;
         }
     }
     Ok(())
@@ -418,13 +422,7 @@ fn check_sink(ctx: &ResolveCtx<'_>, s: &SinkDecl) -> Result<(), Diagnostic> {
         DestSpec::File {
             path, allows, span, ..
         } => {
-            if !is_supported_file_path(path) {
-                return Err(Diagnostic::new(
-                    "E0202",
-                    Some(*span),
-                    "invalid or unsupported relative sink file path",
-                ));
-            }
+            check_file_path_spec(ctx, path, *span, "E0202", "sink")?;
             if let Some(tags) = allows {
                 check_allows(ctx, tags)?;
             }
@@ -448,4 +446,68 @@ fn check_sink(ctx: &ResolveCtx<'_>, s: &SinkDecl) -> Result<(), Diagnostic> {
         }
     }
     check_flow_scope(ctx, &s.flow, &BTreeSet::new())
+}
+
+fn check_file_path_spec(
+    ctx: &ResolveCtx<'_>,
+    spec: &FilePathSpec,
+    span: Span,
+    code: &'static str,
+    role: &'static str,
+) -> Result<(), Diagnostic> {
+    if let Some(lit) = spec.concrete() {
+        if !is_supported_file_path(lit) {
+            return Err(Diagnostic::new(
+                code,
+                Some(span),
+                format!("invalid or unsupported relative {role} file path"),
+            ));
+        }
+        return Ok(());
+    }
+    let mut dummy = String::new();
+    for part in &spec.parts {
+        match part {
+            PathPart::Lit(s) => dummy.push_str(s),
+            PathPart::Param(ident) => {
+                let Some(decl) = ctx.get_param(&ident.name) else {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(ident.span),
+                        format!(
+                            "unknown param '{}' in {role} file path template",
+                            ident.name
+                        ),
+                    ));
+                };
+                if decl.ty.nullable || !matches!(decl.ty.base, Base::Text | Base::Int | Base::Date)
+                {
+                    return Err(Diagnostic::new(
+                        "E0102",
+                        Some(ident.span),
+                        format!(
+                            "file path param '{}' must have non-nullable Text, Int, or Date type",
+                            ident.name
+                        ),
+                    ));
+                }
+                dummy.push('x');
+            }
+        }
+    }
+    let Some(PathPart::Lit(tail)) = spec.parts.last() else {
+        return Err(Diagnostic::new(
+            code,
+            Some(span),
+            format!("parameterized {role} file path must end with a fixed supported extension"),
+        ));
+    };
+    if split_supported_file_ext(tail).is_none() || !is_supported_file_path(&dummy) {
+        return Err(Diagnostic::new(
+            code,
+            Some(span),
+            format!("invalid or unsupported parameterized relative {role} file path"),
+        ));
+    }
+    Ok(())
 }

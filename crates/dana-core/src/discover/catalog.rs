@@ -159,15 +159,17 @@ pub fn lock_catalog_json(
 fn authorized_access(policy: &Policy, target: &Target, entry: &EntryLock) -> Vec<&'static str> {
     let mut access = Vec::with_capacity(2);
     if policy
-        .read
-        .get(target)
+        .resolve_read_tags(target)
+        .ok()
+        .flatten()
         .is_some_and(|grant| entry_tags_within_grant(entry, grant))
     {
         access.push("read");
     }
     if policy
-        .write
-        .get(target)
+        .resolve_write_tags(target)
+        .ok()
+        .flatten()
         .is_some_and(|grant| entry_tags_within_grant(entry, grant))
     {
         access.push("write");

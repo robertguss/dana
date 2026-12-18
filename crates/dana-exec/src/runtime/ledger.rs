@@ -179,9 +179,20 @@ impl LedgerState {
         run_targets: &BTreeSet<BudgetTarget>,
     ) -> Result<(), String> {
         for target in run_targets {
-            if let Some(&max_runs) = policy.release_budgets.get(target) {
-                let key = target.canonical_key();
-                let used = self.budget_usage.get(&key).copied().unwrap_or(0);
+            for (bt, max_runs) in policy.matching_release_budgets(target) {
+                let key = bt.canonical_key();
+                let used = match bt {
+                    BudgetTarget::Target(Target::File(pat)) if pat.contains('*') => self
+                        .budget_usage
+                        .iter()
+                        .filter_map(|(k, &cnt)| {
+                            let rest = k.strip_prefix("file:")?;
+                            let path = unquote_budget_file_key(rest)?;
+                            dana_core::host::match_single_segment_pattern(pat, &path).then_some(cnt)
+                        })
+                        .sum(),
+                    _ => self.budget_usage.get(&key).copied().unwrap_or(0),
+                };
                 if used >= max_runs {
                     return Err(format!(
                         "release budget exhausted for {key}: used {used} of {max_runs} allowed runs"
@@ -563,4 +574,25 @@ pub fn effective_ledger_path(cli: Option<PathBuf>) -> Result<Option<PathBuf>, St
         return Err("conflicting --ledger flag and DANA_LEDGER environment variable".into());
     }
     Ok(cli.or(env_ledger))
+}
+
+fn unquote_budget_file_key(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }

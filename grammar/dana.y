@@ -26,7 +26,7 @@ declaration:
   | SCHEMA ID '{' schema_body '}'
   | SOURCE name '=' input AS ID
   | PIPELINE name table_params '=' flow
-  | FN name '(' arguments ')' ARROW type '{' expr '}'
+  | FN var_name '(' arguments ')' ARROW type '{' expr '}'
   | SINK name '=' output FROM flow
   | TEST STR '{' fixtures assertions '}'
   | PARAM var_name ':' type param_default
@@ -85,7 +85,9 @@ arguments: %empty | args;
 args: var_name ':' type | args ',' var_name ':' type;
 input:
     DB '(' ID ',' STR ')'
-  | FILEKW '(' STR file_input_options ')';
+  | FILEKW '(' file_path file_input_options ')';
+file_path: STR | START var_name path_segments FINISH;
+path_segments: %empty | path_segments MIDDLE var_name;
 file_input_options:
     %empty
   | ',' EXTRA_COLUMNS ':' extra_columns_mode;
@@ -97,7 +99,7 @@ clearances: clearance | clearances ',' clearance;
 clearance: conf_name;
 output:
     STDOUT
-  | FILEKW '(' STR file_options ')'
+  | FILEKW '(' file_path file_options ')'
   | DB_UPSERT '(' ID ',' STR ',' KEY ':' col extra_keys ')';
 extra_keys: %empty | ',' col extra_keys | ',' ALLOWS ':' '[' permissions ']';
 file_options: %empty | ',' PRIVATE ':' boolean after_private | ',' SANITIZE_FORMULAS ':' boolean allows | ',' ALLOWS ':' '[' permissions ']';

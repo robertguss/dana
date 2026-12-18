@@ -1,0 +1,1 @@
+fn bucket(x: Int) -> Int { x }

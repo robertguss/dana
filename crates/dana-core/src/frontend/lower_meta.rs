@@ -108,7 +108,8 @@ impl<'a> LowerState<'a> {
                         continue;
                     }
                     let in_left = left_ty.field(&f.name).is_ok();
-                    let in_right = right_ty.field(&f.name).is_ok();
+                    let in_right =
+                        !matches!(kind, Kind::Semi | Kind::Anti) && right_ty.field(&f.name).is_ok();
                     let existing = if in_left {
                         self.meta
                             .risk_causes

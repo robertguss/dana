@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-use super::{HostError, Scanner, has_no_controls, is_supported_file_path, validate_source_utf8};
+use super::{
+    HostError, Scanner, has_no_controls, is_supported_file_pattern, match_single_segment_pattern,
+    validate_source_utf8,
+};
 use crate::ir::{Base, Trust, Wire, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -139,7 +142,26 @@ impl SchemaLock {
     }
 
     pub fn lookup_file(&self, path: &str) -> Option<&EntryLock> {
-        self.files.get(path)
+        self.lookup_file_checked(path).ok().flatten()
+    }
+
+    pub fn lookup_file_checked(&self, path: &str) -> Result<Option<&EntryLock>, String> {
+        if let Some(exact) = self.files.get(path) {
+            return Ok(Some(exact));
+        }
+        let mut matched: Vec<(&str, &EntryLock)> = Vec::new();
+        for (pat, entry) in &self.files {
+            if pat.contains('*') && match_single_segment_pattern(pat, path) {
+                matched.push((pat.as_str(), entry));
+            }
+        }
+        match matched.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matched[0].1)),
+            _ => Err(format!(
+                "ambiguous wildcard schema.lock match for file \"{path}\""
+            )),
+        }
     }
 }
 
@@ -229,7 +251,7 @@ pub fn parse_lock(bytes: &[u8]) -> Result<SchemaLock, HostError> {
                 section_stage = 1;
                 need_space(&mut s)?;
                 let path = s.read_string()?;
-                if !is_supported_file_path(&path) {
+                if !is_supported_file_pattern(&path) {
                     return Err(HostError::new(
                         s.line,
                         "invalid or unsupported relative file path in lock",

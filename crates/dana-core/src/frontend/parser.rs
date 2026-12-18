@@ -122,6 +122,59 @@ impl Parser {
         }
     }
 
+    pub(crate) fn expect_var_name(&mut self) -> Result<Ident, Diagnostic> {
+        let tok = self.cur().clone();
+        if tok.kind.is_var_name() {
+            self.advance();
+            Ok(Ident {
+                name: tok.lexeme,
+                span: tok.span,
+            })
+        } else {
+            Err(self.err("expected identifier (cannot shadow built-in scalar function)"))
+        }
+    }
+
+    pub(crate) fn parse_file_path(&mut self) -> Result<FilePathSpec, Diagnostic> {
+        let tok = self.cur().clone();
+        match tok.kind {
+            TokenKind::Str(s) => {
+                self.advance();
+                Ok(FilePathSpec::literal(s, tok.span))
+            }
+            TokenKind::Start(prefix) => {
+                self.advance();
+                let mut parts = vec![PathPart::Lit(prefix)];
+                let param = self.expect_var_name()?;
+                parts.push(PathPart::Param(param));
+                loop {
+                    match self.cur().kind.clone() {
+                        TokenKind::Middle(seg) => {
+                            self.advance();
+                            parts.push(PathPart::Lit(seg));
+                            let next_param = self.expect_var_name()?;
+                            parts.push(PathPart::Param(next_param));
+                        }
+                        TokenKind::Finish(tail) => {
+                            let end = self.advance().span;
+                            parts.push(PathPart::Lit(tail));
+                            return Ok(FilePathSpec {
+                                parts,
+                                span: tok.span.join(end),
+                            });
+                        }
+                        _ => {
+                            return Err(self.err(
+                                "expected file path template continuation after parameter reference",
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => Err(self.err("expected file path string or template")),
+        }
+    }
+
     pub(crate) fn expect_name(&mut self) -> Result<Ident, Diagnostic> {
         let tok = self.cur().clone();
         if tok.kind.is_name() {
@@ -391,7 +444,7 @@ impl Parser {
 
     fn parse_fn(&mut self) -> Result<FnDecl, Diagnostic> {
         let start = self.advance().span;
-        let name = self.expect_name()?;
+        let name = self.expect_var_name()?;
         self.expect(&TokenKind::LParen, "'('")?;
         let mut params = Vec::new();
         if !self.eat(&TokenKind::RParen) {
@@ -457,7 +510,7 @@ impl Parser {
             TokenKind::FileKw => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "'('")?;
-                let (path, _) = self.expect_str()?;
+                let path = self.parse_file_path()?;
                 let mut private = None;
                 let mut sanitize = None;
                 let mut allows = None;

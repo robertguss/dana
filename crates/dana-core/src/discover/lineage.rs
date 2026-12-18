@@ -240,11 +240,13 @@ fn trace_column_ancestry(
                     stack.push((*j, col));
                 }
             }
-            Op::Join(_, a, b, _) => {
+            Op::Join(kind, a, b, _) => {
                 if program.plans[*a].0.field(&col).is_ok() {
                     stack.push((*a, col.clone()));
                 }
-                if program.plans[*b].0.field(&col).is_ok() {
+                if !matches!(kind, crate::ir::Kind::Semi | crate::ir::Kind::Anti)
+                    && program.plans[*b].0.field(&col).is_ok()
+                {
                     stack.push((*b, col));
                 }
             }

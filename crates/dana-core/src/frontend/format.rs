@@ -95,6 +95,28 @@ fn format_schema(s: &SchemaDecl, out: &mut String) {
     out.push('}');
 }
 
+fn format_file_path(spec: &FilePathSpec, out: &mut String) {
+    if let Some(lit) = spec.concrete() {
+        out.push_str(&fmt_str(lit));
+        return;
+    }
+    out.push('"');
+    for part in &spec.parts {
+        match part {
+            PathPart::Lit(s) => {
+                let escaped = fmt_str(s);
+                if escaped.len() >= 2 {
+                    out.push_str(&escaped[1..escaped.len() - 1]);
+                }
+            }
+            PathPart::Param(ident) => {
+                let _ = write!(out, "${{{}}}", ident.name);
+            }
+        }
+    }
+    out.push('"');
+}
+
 fn format_source(s: &SourceDecl, out: &mut String) {
     let _ = write!(out, "source {} = ", s.name.name);
     match &s.input {
@@ -106,7 +128,8 @@ fn format_source(s: &SourceDecl, out: &mut String) {
             extra_columns,
             ..
         } => {
-            let _ = write!(out, "file({}", fmt_str(path));
+            out.push_str("file(");
+            format_file_path(path, out);
             if let Some(mode) = extra_columns {
                 let m = match mode {
                     ExtraColumns::Reject => "reject",
@@ -162,7 +185,8 @@ fn format_sink(s: &SinkDecl, out: &mut String) {
             allows,
             ..
         } => {
-            let _ = write!(out, "file({}", fmt_str(path));
+            out.push_str("file(");
+            format_file_path(path, out);
             if let Some(priv_flag) = private {
                 let _ = write!(out, ", private: {priv_flag}");
             }

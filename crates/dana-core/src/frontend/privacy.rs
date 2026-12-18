@@ -73,7 +73,9 @@ pub fn apply_releases(
     let digest = sha256(&crate::ir::encode(&program));
     let digest_hex = hex(&digest);
 
-    let mut grants_vec = policy.to_grants();
+    let mut grants_vec = policy
+        .to_grants_for_program(&program)
+        .map_err(|msg| Diagnostic::new("E0203", None, msg))?;
     for g in &mut grants_vec {
         match g {
             crate::ir::Grant::AllowRead(_, ts)

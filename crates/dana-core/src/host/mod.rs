@@ -101,6 +101,10 @@ pub fn sanitize_display(s: &str) -> String {
     out
 }
 
+pub const SUPPORTED_FILE_EXTS: [&str; 9] = [
+    ".csv.gz", ".tsv.gz", ".csv.zst", ".tsv.zst", ".parquet", ".jsonl", ".json", ".csv", ".tsv",
+];
+
 pub fn is_valid_rel_path(path: &str) -> bool {
     has_no_controls(path)
         && !path.starts_with('/')
@@ -108,17 +112,74 @@ pub fn is_valid_rel_path(path: &str) -> bool {
         && !path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
 }
 
+pub fn is_valid_path_segment_fragment(val: &str) -> bool {
+    !val.is_empty()
+        && has_no_controls(val)
+        && !val.contains('/')
+        && !val.contains('\\')
+        && !val.contains('*')
+        && !matches!(val, "." | "..")
+}
+
+pub fn split_supported_file_ext(path: &str) -> Option<(&str, &'static str)> {
+    SUPPORTED_FILE_EXTS
+        .iter()
+        .find_map(|&ext| path.strip_suffix(ext).map(|prefix| (prefix, ext)))
+}
+
 pub fn is_supported_file_path(path: &str) -> bool {
-    const EXTS: [&str; 9] = [
-        ".csv.gz", ".tsv.gz", ".csv.zst", ".tsv.zst", ".parquet", ".jsonl", ".json", ".csv", ".tsv",
-    ];
+    if !is_valid_rel_path(path) || path.contains('*') {
+        return false;
+    }
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    split_supported_file_ext(leaf).is_some_and(|(stem, _)| !stem.is_empty())
+}
+
+pub fn is_supported_file_pattern(path: &str) -> bool {
     if !is_valid_rel_path(path) {
         return false;
     }
     let leaf = path.rsplit('/').next().unwrap_or(path);
-    EXTS.iter()
-        .find_map(|ext| leaf.strip_suffix(ext))
-        .is_some_and(|stem| !stem.is_empty())
+    let Some((stem, _)) = split_supported_file_ext(leaf) else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    for seg in path.split('/') {
+        let stars = seg.bytes().filter(|&b| b == b'*').count();
+        if stars > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn match_single_segment_pattern(pattern: &str, concrete: &str) -> bool {
+    if !is_supported_file_pattern(pattern) || !is_supported_file_path(concrete) {
+        return false;
+    }
+    if !pattern.contains('*') {
+        return pattern == concrete;
+    }
+    let p_segs: Vec<&str> = pattern.split('/').collect();
+    let c_segs: Vec<&str> = concrete.split('/').collect();
+    if p_segs.len() != c_segs.len() {
+        return false;
+    }
+    for (p_seg, c_seg) in p_segs.iter().zip(c_segs.iter()) {
+        if let Some((pre, suf)) = p_seg.split_once('*') {
+            if c_seg.len() <= pre.len() + suf.len() {
+                return false;
+            }
+            if !c_seg.starts_with(pre) || !c_seg.ends_with(suf) {
+                return false;
+            }
+        } else if p_seg != c_seg {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn is_valid_digest_hex(s: &str) -> bool {

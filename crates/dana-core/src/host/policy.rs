@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 use super::{
-    HostError, Scanner, has_no_controls, is_ident, is_supported_file_path, is_valid_digest_hex,
-    validate_source_utf8,
+    HostError, Scanner, has_no_controls, is_ident, is_supported_file_pattern, is_valid_digest_hex,
+    match_single_segment_pattern, validate_source_utf8,
 };
-use crate::ir::{Grant, Target, quote};
+use crate::ir::{Adapter, Destination, Grant, Program, Target, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,21 +72,96 @@ impl Default for Policy {
 }
 
 impl Policy {
+    pub fn resolve_file_target<'a>(
+        map: &'a BTreeMap<Target, BTreeSet<String>>,
+        path: &str,
+    ) -> Result<Option<&'a BTreeSet<String>>, String> {
+        if let Some(exact) = map.get(&Target::File(path.to_owned())) {
+            return Ok(Some(exact));
+        }
+        let mut matched: Vec<(&str, &'a BTreeSet<String>)> = Vec::new();
+        for (target, tags) in map {
+            if let Target::File(pat) = target
+                && pat.contains('*')
+                && match_single_segment_pattern(pat, path)
+            {
+                matched.push((pat.as_str(), tags));
+            }
+        }
+        match matched.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matched[0].1)),
+            _ => Err(format!(
+                "ambiguous wildcard policy match for file \"{path}\""
+            )),
+        }
+    }
+
+    pub fn resolve_read_tags(&self, target: &Target) -> Result<Option<&BTreeSet<String>>, String> {
+        match target {
+            Target::Db(..) => Ok(self.read.get(target)),
+            Target::File(path) => Self::resolve_file_target(&self.read, path),
+        }
+    }
+
+    pub fn resolve_write_tags(&self, target: &Target) -> Result<Option<&BTreeSet<String>>, String> {
+        match target {
+            Target::Db(..) => Ok(self.write.get(target)),
+            Target::File(path) => Self::resolve_file_target(&self.write, path),
+        }
+    }
+
+    pub fn resolve_export_tags(
+        &self,
+        target: &Target,
+    ) -> Result<Option<&BTreeSet<String>>, String> {
+        match target {
+            Target::Db(..) => Ok(self.export.get(target)),
+            Target::File(path) => Self::resolve_file_target(&self.export, path),
+        }
+    }
+
+    pub fn matching_release_budgets(&self, concrete: &BudgetTarget) -> Vec<(&BudgetTarget, usize)> {
+        let mut out = Vec::new();
+        for (bt, &limit) in &self.release_budgets {
+            let matches = match (bt, concrete) {
+                (
+                    BudgetTarget::Target(Target::File(pat)),
+                    BudgetTarget::Target(Target::File(p)),
+                ) if pat.contains('*') => match_single_segment_pattern(pat, p),
+                _ => bt == concrete,
+            };
+            if matches {
+                out.push((bt, limit));
+            }
+        }
+        out
+    }
+
     pub fn to_grants(&self) -> Vec<Grant> {
         let mut grants = Vec::new();
         for (target, tags) in &self.read {
+            if matches!(target, Target::File(p) if p.contains('*')) {
+                continue;
+            }
             grants.push(Grant::AllowRead(
                 target.clone(),
                 tags.iter().cloned().collect(),
             ));
         }
         for (target, tags) in &self.write {
+            if matches!(target, Target::File(p) if p.contains('*')) {
+                continue;
+            }
             grants.push(Grant::AllowWrite(
                 target.clone(),
                 tags.iter().cloned().collect(),
             ));
         }
         for (target, tags) in &self.export {
+            if matches!(target, Target::File(p) if p.contains('*')) {
+                continue;
+            }
             grants.push(Grant::AllowExport(
                 target.clone(),
                 tags.iter().cloned().collect(),
@@ -96,6 +171,58 @@ impl Policy {
             grants.push(Grant::AllowSecret(name.clone()));
         }
         grants
+    }
+
+    pub fn to_grants_for_program(&self, program: &Program) -> Result<Vec<Grant>, String> {
+        let mut read = BTreeMap::new();
+        let mut write = BTreeMap::new();
+        let mut export = BTreeMap::new();
+        for (t, tags) in &self.read {
+            if !matches!(t, Target::File(p) if p.contains('*')) {
+                read.insert(t.clone(), tags.clone());
+            }
+        }
+        for (t, tags) in &self.write {
+            if !matches!(t, Target::File(p) if p.contains('*')) {
+                write.insert(t.clone(), tags.clone());
+            }
+        }
+        for (t, tags) in &self.export {
+            if !matches!(t, Target::File(p) if p.contains('*')) {
+                export.insert(t.clone(), tags.clone());
+            }
+        }
+        for src in &program.sources {
+            if let Adapter::File(path, _) = &src.ty.0
+                && let Some(tags) = Self::resolve_file_target(&self.read, path)?
+            {
+                read.insert(Target::File(path.clone()), tags.clone());
+            }
+        }
+        for sink in &program.sinks {
+            if let Destination::File(path, ..) = &sink.ty.0 {
+                if let Some(tags) = Self::resolve_file_target(&self.write, path)? {
+                    write.insert(Target::File(path.clone()), tags.clone());
+                }
+                if let Some(tags) = Self::resolve_file_target(&self.export, path)? {
+                    export.insert(Target::File(path.clone()), tags.clone());
+                }
+            }
+        }
+        let mut grants = Vec::new();
+        for (target, tags) in read {
+            grants.push(Grant::AllowRead(target, tags.into_iter().collect()));
+        }
+        for (target, tags) in write {
+            grants.push(Grant::AllowWrite(target, tags.into_iter().collect()));
+        }
+        for (target, tags) in export {
+            grants.push(Grant::AllowExport(target, tags.into_iter().collect()));
+        }
+        for name in &self.secrets {
+            grants.push(Grant::AllowSecret(name.clone()));
+        }
+        Ok(grants)
     }
 }
 
@@ -144,12 +271,36 @@ fn intersect_target_map(
     a: &BTreeMap<Target, BTreeSet<String>>,
     b: &BTreeMap<Target, BTreeSet<String>>,
 ) -> BTreeMap<Target, BTreeSet<String>> {
-    a.iter()
-        .filter_map(|(k, v)| {
-            b.get(k)
-                .map(|o| (k.clone(), v.intersection(o).cloned().collect()))
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for (k, v) in a {
+        match k {
+            Target::Db(..) => {
+                if let Some(o) = b.get(k) {
+                    out.insert(k.clone(), v.intersection(o).cloned().collect());
+                }
+            }
+            Target::File(p) if p.contains('*') => {
+                if let Some(o) = b.get(k) {
+                    out.insert(k.clone(), v.intersection(o).cloned().collect());
+                }
+            }
+            Target::File(p) => {
+                if let Ok(Some(o)) = Policy::resolve_file_target(b, p) {
+                    out.insert(k.clone(), v.intersection(o).cloned().collect());
+                }
+            }
+        }
+    }
+    for (k, o) in b {
+        if let Target::File(p) = k
+            && !p.contains('*')
+            && !out.contains_key(k)
+            && let Ok(Some(v)) = Policy::resolve_file_target(a, p)
+        {
+            out.insert(k.clone(), v.intersection(o).cloned().collect());
+        }
+    }
+    out
 }
 
 pub fn parse_policy(bytes: &[u8]) -> Result<Policy, HostError> {
@@ -379,7 +530,7 @@ fn parse_target_kind(s: &mut Scanner<'_>, kind: &str) -> Result<Target, HostErro
     match kind {
         "file" => {
             let path = s.read_string()?;
-            if !is_supported_file_path(&path) {
+            if !is_supported_file_pattern(&path) {
                 return Err(HostError::new(
                     s.line,
                     "invalid or unsupported relative file path in policy",

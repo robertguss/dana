@@ -45,7 +45,7 @@ impl Parser {
             TokenKind::FileKw => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "'('")?;
-                let (path, _) = self.expect_str()?;
+                let path = self.parse_file_path()?;
                 let extra_columns = if self.eat(&TokenKind::Comma) {
                     self.expect(&TokenKind::ExtraColumns, "'extra_columns'")?;
                     self.expect(&TokenKind::Colon, "':'")?;

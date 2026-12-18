@@ -132,7 +132,7 @@ fn run_with_config_inner(
     let run_budget_targets = collect_run_budget_targets(&unit.program);
     let has_governed_budget = run_budget_targets
         .iter()
-        .any(|t| cfg.policy.release_budgets.contains_key(t));
+        .any(|t| !cfg.policy.matching_release_budgets(t).is_empty());
     if requires_export && cfg.durability.ledger.is_none() {
         return Err("regulated run requires --ledger PATH or DANA_LEDGER".into());
     }

@@ -158,13 +158,13 @@ pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
         }
         InferTarget::File(path) => {
             let target = Target::File(path.clone());
-            let grant = cfg.policy.read.get(&target).ok_or_else(|| {
+            let grant = cfg.policy.resolve_read_tags(&target)?.ok_or_else(|| {
                 format!(
                     "denied: policy lacks read grant for file \"{}\"",
                     scrub_token(path)
                 )
             })?;
-            let entry = cfg.lock.lookup_file(path).ok_or_else(|| {
+            let entry = cfg.lock.lookup_file_checked(path)?.ok_or_else(|| {
                 format!(
                     "denied: schema.lock missing entry for file \"{}\"",
                     scrub_token(path)
