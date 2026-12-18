@@ -5,8 +5,8 @@ use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, Kind, Payload, ScalarTy};
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::runtime::dry_run::dry_run_with_config;
-use dana_exec::runtime::{DurabilityConfig, RunConfig};
+use dana_exec::runtime::dry_run::{dry_run_with_config, dry_run_with_preview};
+use dana_exec::runtime::{DurabilityConfig, PreviewMode, RunConfig};
 use dana_exec::vm::batch::BatchBuilder;
 use dana_exec::vm::budget::{BatchLimits, GuardedBatches, VmMemoryBudget, batches_bytes};
 use dana_exec::vm::rel::RightJoinIndex;
@@ -120,5 +120,77 @@ sink out = stdout from s.ok
     assert!(preview.contains("\"row_0049\""), "{preview}");
     assert!(!preview.contains("\"row_0050\""), "{preview}");
     assert!(preview.contains("... (150 more rows omitted)"), "{preview}");
+
+    let perm_dir = TempDir::new("perm_order")?;
+    let short_val = "a";
+    let long_val = "z".repeat(200);
+    let mut short_first = String::from("k\n");
+    for _ in 0..50 {
+        short_first.push_str(short_val);
+        short_first.push('\n');
+    }
+    for _ in 0..50 {
+        short_first.push_str(&long_val);
+        short_first.push('\n');
+    }
+    let mut long_first = String::from("k\n");
+    for _ in 0..50 {
+        long_first.push_str(&long_val);
+        long_first.push('\n');
+    }
+    for _ in 0..50 {
+        long_first.push_str(short_val);
+        long_first.push('\n');
+    }
+    fs::write(perm_dir.join("sf.csv"), short_first)?;
+    fs::write(perm_dir.join("lf.csv"), long_first)?;
+    let mut roomy_outputs = BTreeMap::new();
+    for (name, file, order_floor, mode) in [
+        ("strict_sf", "sf.csv", "untrusted", PreviewMode::Strict),
+        ("strict_lf", "lf.csv", "untrusted", PreviewMode::Strict),
+        ("human_sf", "sf.csv", "secret", PreviewMode::AllowPreview),
+        ("human_lf", "lf.csv", "secret", PreviewMode::AllowPreview),
+    ] {
+        let j = perm_dir.join(&format!("{name}.dana"));
+        fs::write(
+            &j,
+            format!(
+                "schema Row {{\n  k: Text\n}}\nsource s = file(\"{file}\") as Row\nsink out = stdout from s.ok\n"
+            ),
+        )?;
+        let p = parse_policy(format!("allow read file \"{file}\" [secret]\n").as_bytes())?;
+        let l = parse_lock(
+            format!(
+                "file \"{file}\" {{\n  row []\n  order [{order_floor}]\n  k: text [trusted]\n}}\n"
+            )
+            .as_bytes(),
+        )?;
+        let c_tight = RunConfig {
+            file: j.clone(),
+            policy: p.clone(),
+            lock: Some(l.clone()),
+            root: Some(perm_dir.path.clone()),
+            db_bindings: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            params: BTreeMap::new(),
+            allow_export: false,
+            parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: Some(36 * 1024),
+            durability: DurabilityConfig::default(),
+        };
+        assert!(
+            dry_run_with_preview(&c_tight, mode).is_err(),
+            "{name} must fail identically regardless of input order under tight cap"
+        );
+        let c_roomy = RunConfig {
+            max_memory_bytes: Some(48 * 1024),
+            ..c_tight
+        };
+        let out = dry_run_with_preview(&c_roomy, mode)?;
+        assert!(out.contains("rows: 100"), "{name}: {out}");
+        roomy_outputs.insert(name, out);
+    }
+    assert_eq!(roomy_outputs["strict_sf"], roomy_outputs["strict_lf"]);
+    assert_eq!(roomy_outputs["human_sf"], roomy_outputs["human_lf"]);
     Ok(())
 }

@@ -13,6 +13,7 @@ use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Trust, Value};
 use dana_core::oracle::observer::{
     StructurePolicy, TableVisibility, redacted_tags, render_row, table_visibility, untrusted_handle,
 };
+use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Write as _;
 
@@ -162,30 +163,48 @@ pub(super) fn compute_readonly_upsert_diff(
     })
 }
 
-fn push_top_preview_line(
-    heap: &mut BinaryHeap<String>,
-    mem: &mut MemoryReservation,
-    line: String,
-) -> Result<(), String> {
-    let line_bytes = line.len().saturating_add(std::mem::size_of::<String>());
-    if heap.len() < MAX_PREVIEW_ROWS {
-        mem.reserve(line_bytes).map_err(VmError::into_message)?;
-        heap.push(line);
-    } else if let Some(top) = heap.peek()
-        && line < *top
-    {
-        let old_bytes = top.len().saturating_add(std::mem::size_of::<String>());
-        if line_bytes > old_bytes {
-            mem.reserve(line_bytes - old_bytes)
-                .map_err(VmError::into_message)?;
+fn select_canonical_preview_lines(
+    rows: &[Vec<Value>],
+    budget: &VmMemoryBudget,
+    mut format_line: impl FnMut(&[Value]) -> String,
+) -> Result<(Vec<String>, MemoryReservation), String> {
+    let cap = MAX_PREVIEW_ROWS.min(rows.len());
+    let mut largest: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(cap);
+    for row in rows {
+        let line_bytes = format_line(row)
+            .len()
+            .saturating_add(std::mem::size_of::<String>());
+        if largest.len() < MAX_PREVIEW_ROWS {
+            largest.push(Reverse(line_bytes));
+        } else if let Some(&Reverse(smallest_top)) = largest.peek()
+            && line_bytes > smallest_top
+        {
+            let _ = largest.pop();
+            largest.push(Reverse(line_bytes));
         }
-        let _ = heap.pop();
-        if old_bytes > line_bytes {
-            mem.release(old_bytes - line_bytes);
-        }
-        heap.push(line);
     }
-    Ok(())
+    let mut allowance = 0usize;
+    for Reverse(sz) in largest {
+        allowance = allowance
+            .checked_add(sz)
+            .ok_or_else(|| "memory limit exceeded (canonical preview size overflow)".to_owned())?;
+    }
+    let mut mem = budget.reservation();
+    mem.reserve(allowance).map_err(VmError::into_message)?;
+
+    let mut heap: BinaryHeap<String> = BinaryHeap::with_capacity(cap);
+    for row in rows {
+        let line = format_line(row);
+        if heap.len() < MAX_PREVIEW_ROWS {
+            heap.push(line);
+        } else if let Some(top) = heap.peek()
+            && line < *top
+        {
+            let _ = heap.pop();
+            heap.push(line);
+        }
+    }
+    Ok((heap.into_sorted_vec(), mem))
 }
 
 pub(super) fn render_sink_preview_bounded(
@@ -223,15 +242,12 @@ pub(super) fn render_sink_preview_bounded(
     }
     let display_total = total_rows.max(rows.len());
     let _ = writeln!(out, "rows: {display_total}");
-    let mut render_mem = budget.reservation();
-    let lines: Vec<String> = if visibility == TableVisibility::CanonicalSort {
-        let mut heap = BinaryHeap::with_capacity(MAX_PREVIEW_ROWS.min(rows.len()));
-        for row in rows {
-            let line = render_row(&sink.ty.1, row, clearance, true);
-            push_top_preview_line(&mut heap, &mut render_mem, line)?;
-        }
-        heap.into_sorted_vec()
+    let (lines, _render_mem) = if visibility == TableVisibility::CanonicalSort {
+        select_canonical_preview_lines(rows, budget, |row| {
+            render_row(&sink.ty.1, row, clearance, true)
+        })?
     } else {
+        let mut render_mem = budget.reservation();
         let mut out_lines = Vec::with_capacity(MAX_PREVIEW_ROWS.min(rows.len()));
         for row in rows.iter().take(MAX_PREVIEW_ROWS) {
             let line = render_row(&sink.ty.1, row, clearance, true);
@@ -240,7 +256,7 @@ pub(super) fn render_sink_preview_bounded(
                 .map_err(VmError::into_message)?;
             out_lines.push(line);
         }
-        out_lines
+        (out_lines, render_mem)
     };
     for line in &lines {
         let _ = writeln!(out, "{}", sanitize_display(line));
@@ -334,22 +350,20 @@ pub(super) fn render_human_sink_preview(
         let _ = writeln!(out, "| {} |", headers.join(" | "));
         let _ = writeln!(out, "| {} |", dashes.join(" | "));
         let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
-        let mut render_mem = budget.reservation();
         if order_secret {
-            let mut heap = BinaryHeap::with_capacity(MAX_PREVIEW_ROWS.min(rows.len()));
-            for row in rows {
+            let (lines, _render_mem) = select_canonical_preview_lines(rows, budget, |row| {
                 let cells: Vec<String> = fields
                     .iter()
                     .zip(row.iter())
                     .map(|(f, v)| format_human_cell(f, &v.1))
                     .collect();
-                let line = format!("| {} |", cells.join(" | "));
-                push_top_preview_line(&mut heap, &mut render_mem, line)?;
-            }
-            for line in heap.into_sorted_vec() {
+                format!("| {} |", cells.join(" | "))
+            })?;
+            for line in lines {
                 let _ = writeln!(out, "{line}");
             }
         } else {
+            let mut render_mem = budget.reservation();
             for row in rows.iter().take(MAX_PREVIEW_ROWS) {
                 let cells: Vec<String> = fields
                     .iter()
@@ -361,7 +375,6 @@ pub(super) fn render_human_sink_preview(
                     .reserve(line.len().saturating_add(std::mem::size_of::<String>()))
                     .map_err(VmError::into_message)?;
                 let _ = writeln!(out, "{line}");
-                render_mem.clear();
             }
         }
         if display_total > MAX_PREVIEW_ROWS {

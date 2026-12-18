@@ -528,7 +528,12 @@ pub fn render_sink_preview(
         diff,
         &VmMemoryBudget::default(),
     )
-    .unwrap_or_else(|_| format!("== {} ==\n[WITHHELD]\n", sink.name))
+    .unwrap_or_else(|_| {
+        format!(
+            "== {} ==\n[WITHHELD]\n",
+            dana_core::host::sanitize_display(&sink.name)
+        )
+    })
 }
 
 impl LiveHost for DryRunHost<'_> {
