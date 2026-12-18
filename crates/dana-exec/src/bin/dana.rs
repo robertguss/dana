@@ -47,6 +47,13 @@ fn run() -> Result<(), String> {
     {
         return Err("--allow-preview is only accepted by 'dana dry-run'".into());
     }
+    if cmd != "explain"
+        && rest
+            .iter()
+            .any(|a| a == "--show-constants" || a.starts_with("--show-constants="))
+    {
+        return Err("--show-constants is only accepted by 'dana explain'".into());
+    }
     match cmd.as_str() {
         "--help" if rest.is_empty() => {
             writeln!(io::stdout(), "{USAGE}").map_err(|e| format!("write error: {e}"))

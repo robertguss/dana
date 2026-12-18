@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "schema_tools/explain_constants.rs"]
+mod explain_constants;
 #[path = "schema_tools/sync_regressions.rs"]
 mod sync_regressions;
 #[path = "common/temp.rs"]

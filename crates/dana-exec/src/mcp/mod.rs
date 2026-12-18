@@ -169,6 +169,10 @@ fn parse_mcp_config(
                 "--allow-preview is forbidden on 'dana mcp'",
             ),
             (
+                "--show-constants",
+                "--show-constants is forbidden on 'dana mcp'",
+            ),
+            (
                 "--root",
                 "--root is forbidden on 'dana mcp' (zero live data access)",
             ),

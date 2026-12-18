@@ -2,6 +2,8 @@
 
 mod logic;
 
+pub use logic::ExplainConstants;
+
 use crate::plan::{PlanAnalysis, StepDecision, analyze_program};
 use crate::runtime::args::parse_explain_args;
 use crate::runtime::loader::load_entry_workspace;
@@ -23,20 +25,22 @@ pub fn explain_cli(rest: &[String]) -> Result<(), String> {
     let args = parse_explain_args(rest)?;
     let bundle = load_entry_workspace(&args.source.file)?;
     let out = if args.json {
-        let mut s = explain_bundle_json(
+        let mut s = explain_bundle_json_with_constants(
             &bundle,
             &args.source.params,
             &args.source.policy,
             args.source.lock.as_ref(),
+            args.constants,
         )?;
         s.push('\n');
         s
     } else {
-        explain_bundle(
+        explain_bundle_with_constants(
             &bundle,
             &args.source.params,
             &args.source.policy,
             args.source.lock.as_ref(),
+            args.constants,
         )?
     };
     io::stdout()
@@ -49,8 +53,17 @@ pub fn explain_source(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<String, String> {
+    explain_source_with_constants(bytes, policy, lock, ExplainConstants::Masked)
+}
+
+pub fn explain_source_with_constants(
+    bytes: &[u8],
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+    constants: ExplainConstants,
+) -> Result<String, String> {
     let bundle = SourceBundle::unnamed(bytes.to_vec());
-    explain_bundle(&bundle, &BTreeMap::new(), policy, lock)
+    explain_bundle_with_constants(&bundle, &BTreeMap::new(), policy, lock, constants)
 }
 
 pub fn explain_source_json(
@@ -58,8 +71,17 @@ pub fn explain_source_json(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<String, String> {
+    explain_source_json_with_constants(bytes, policy, lock, ExplainConstants::Masked)
+}
+
+pub fn explain_source_json_with_constants(
+    bytes: &[u8],
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+    constants: ExplainConstants,
+) -> Result<String, String> {
     let bundle = SourceBundle::unnamed(bytes.to_vec());
-    explain_bundle_json(&bundle, &BTreeMap::new(), policy, lock)
+    explain_bundle_json_with_constants(&bundle, &BTreeMap::new(), policy, lock, constants)
 }
 
 pub fn explain_bundle(
@@ -68,6 +90,16 @@ pub fn explain_bundle(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<String, String> {
+    explain_bundle_with_constants(bundle, params, policy, lock, ExplainConstants::Masked)
+}
+
+pub fn explain_bundle_with_constants(
+    bundle: &SourceBundle,
+    params: &BTreeMap<String, String>,
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+    constants: ExplainConstants,
+) -> Result<String, String> {
     let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
     let analysis = analyze_program(&unit.program, lock);
     Ok(render_explain(
@@ -75,6 +107,7 @@ pub fn explain_bundle(
         &unit.context,
         &unit.digest,
         &analysis,
+        constants,
     ))
 }
 
@@ -84,9 +117,26 @@ pub fn explain_bundle_json(
     policy: &Policy,
     lock: Option<&SchemaLock>,
 ) -> Result<String, String> {
+    explain_bundle_json_with_constants(bundle, params, policy, lock, ExplainConstants::Masked)
+}
+
+pub fn explain_bundle_json_with_constants(
+    bundle: &SourceBundle,
+    params: &BTreeMap<String, String>,
+    policy: &Policy,
+    lock: Option<&SchemaLock>,
+    constants: ExplainConstants,
+) -> Result<String, String> {
     let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
     let analysis = analyze_program(&unit.program, lock);
-    Ok(build_explain_json(&unit.program, &unit.context, &unit.digest, &analysis).to_json_string())
+    Ok(build_explain_json(
+        &unit.program,
+        &unit.context,
+        &unit.digest,
+        &analysis,
+        constants,
+    )
+    .to_json_string())
 }
 
 fn summarize_residual_outcome(
@@ -135,6 +185,7 @@ fn render_explain(
     context: &dana_core::ir::Context,
     digest: &dana_core::ir::Digest,
     analysis: &crate::plan::PlanAnalysis,
+    constants: ExplainConstants,
 ) -> String {
     let mut out = String::new();
     let outcome = job_outcome(program);
@@ -142,6 +193,9 @@ fn render_explain(
     let requires_export = !outcome.within(&Vec::new()) || !context.approvals.is_empty();
 
     let _ = writeln!(out, "digest: {}", hex(digest));
+    if constants == ExplainConstants::Concrete {
+        let _ = writeln!(out, "constants: {}", constants.as_str());
+    }
     let _ = writeln!(
         out,
         "outcome: {} ({})",
@@ -184,7 +238,7 @@ fn render_explain(
                 fmt_label(&src.ty.1.outcome),
                 fmt_fields(&src.ty.1.fields),
             );
-            for constraint in logic::constraints(src) {
+            for constraint in logic::constraints(src, constants) {
                 let _ = writeln!(out, "    constraint: {constraint}");
             }
         }
@@ -195,7 +249,7 @@ fn render_explain(
         out.push_str("  (none)\n");
     } else {
         for (pi, plan) in program.plans.iter().enumerate() {
-            let op_desc = fmt_op_static(&plan.1);
+            let op_desc = logic::fmt_op_static(&plan.1, constants);
             let keys = fmt_keys(&plan.0.grain.keys);
             let singleton = if plan.0.grain.singleton {
                 " singleton"
@@ -224,7 +278,7 @@ fn render_explain(
                 fmt_label(&plan.0.outcome),
                 fmt_fields(&plan.0.fields),
             );
-            if let Some(logic) = logic::describe(&plan.1) {
+            if let Some(logic) = logic::describe(&plan.1, constants) {
                 let _ = writeln!(out, "    logic: {logic}");
             }
         }
@@ -395,74 +449,12 @@ fn fmt_keys(keys: &[Vec<String>]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
-fn fmt_op_static(op: &Op) -> String {
-    match op {
-        Op::Read(s, arm) => format!("read(s{s}, {arm:?})"),
-        Op::Where(j, _) => format!("where(p{j})"),
-        Op::Select(j, cols) => format!("select(p{j}, [{}])", cols.join(",")),
-        Op::Drop(j, cols) => format!("drop(p{j}, [{}])", cols.join(",")),
-        Op::Rename(j, pairs) => {
-            let ps: Vec<String> = pairs.iter().map(|(n, o)| format!("{n}<-{o}")).collect();
-            format!("rename(p{j}, [{}])", ps.join(","))
-        }
-        Op::Derive(j, assigns) => {
-            let ns: Vec<&str> = assigns.iter().map(|(n, _)| n.as_str()).collect();
-            format!("derive(p{j}, [{}])", ns.join(","))
-        }
-        Op::Sort(j, orders) => format!("sort(p{j}, n={})", orders.len()),
-        Op::Limit(j, _) => format!("limit(p{j})"),
-        Op::Distinct(j) => format!("distinct(p{j})"),
-        Op::Dedupe(j, cols) => format!("dedupe_by(p{j}, [{}])", cols.join(",")),
-        Op::Join(kind, a, b, keys) => format!("join({kind:?}, p{a}, p{b}, [{}])", keys.join(",")),
-        Op::Union(a, b) => format!("union(p{a}, p{b})"),
-        Op::Summarize(j, keys, aggs) => {
-            let ns: Vec<&str> = aggs.iter().map(|(n, _)| n.as_str()).collect();
-            format!(
-                "summarize(p{j}, by=[{}], aggs=[{}])",
-                keys.join(","),
-                ns.join(",")
-            )
-        }
-        Op::Window(j, parts, _, wins) => {
-            let ns: Vec<&str> = wins.iter().map(|(n, _)| n.as_str()).collect();
-            format!(
-                "window(p{j}, part=[{}], wins=[{}])",
-                parts.join(","),
-                ns.join(",")
-            )
-        }
-        Op::Wider(j, n, v, cols) => {
-            format!("pivot_wider(p{j}, {n}, {v}, [{}])", cols.join(","))
-        }
-        Op::Longer(j, cols, n, v) => {
-            format!("pivot_longer(p{j}, [{}], {n}, {v})", cols.join(","))
-        }
-        Op::Redact(j, cols) => format!("redact(p{j}, [{}])", cols.join(",")),
-        Op::Pseudonymize(j, col, key, v) => {
-            format!(
-                "pseudonymize(p{j}, {col}, key={}, v={v})",
-                sanitize_display(key)
-            )
-        }
-        Op::Groups(j, k, person, mode) => {
-            format!("suppress_small_groups(p{j}, min={k}, distinct_by={person}, mode={mode:?})")
-        }
-        Op::Cells(j, k, person, cols) => {
-            format!(
-                "suppress_small_cells(p{j}, min={k}, distinct_by={person}, cols=[{}])",
-                cols.join(",")
-            )
-        }
-        Op::Shuffle(j) => format!("shuffle(p{j})"),
-        Op::Declassify(j, col, _) => format!("declassify(p{j}, {col})"),
-    }
-}
-
 fn build_explain_json(
     program: &Program,
     context: &dana_core::ir::Context,
     digest: &dana_core::ir::Digest,
     analysis: &PlanAnalysis,
+    constants: ExplainConstants,
 ) -> Json {
     let outcome = job_outcome(program);
     let (residual, stdout_vis) = summarize_residual_outcome(program, context, &outcome);
@@ -497,7 +489,10 @@ fn build_explain_json(
             obj.push(("outcome".into(), label_json(&src.ty.1.outcome)));
             obj.push(("keys".into(), keys_json(&src.keys)));
             obj.push(("fields".into(), fields_json(&src.ty.1.fields)));
-            obj.push(("constraints".into(), string_array(&logic::constraints(src))));
+            obj.push((
+                "constraints".into(),
+                string_array(&logic::constraints(src, constants)),
+            ));
             Json::Object(obj)
         })
         .collect();
@@ -526,10 +521,13 @@ fn build_explain_json(
             };
             Json::Object(vec![
                 ("step".into(), Json::Number(pi.to_string())),
-                ("op".into(), Json::String(fmt_op_static(&plan.1))),
+                (
+                    "op".into(),
+                    Json::String(logic::fmt_op_static(&plan.1, constants)),
+                ),
                 (
                     "logic".into(),
-                    logic::describe(&plan.1).map_or(Json::Null, Json::String),
+                    logic::describe(&plan.1, constants).map_or(Json::Null, Json::String),
                 ),
                 ("row".into(), label_json(&plan.0.membership)),
                 ("order".into(), label_json(&plan.0.order)),
@@ -696,6 +694,7 @@ fn build_explain_json(
 
     Json::Object(vec![
         ("digest".into(), Json::String(hex(digest))),
+        ("constants".into(), Json::String(constants.as_str().into())),
         (
             "outcome".into(),
             Json::Object(vec![

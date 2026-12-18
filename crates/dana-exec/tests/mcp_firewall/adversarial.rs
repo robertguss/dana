@@ -52,18 +52,22 @@ fn host_isolation_rejects_host_files_hardlinks_atomic_rename_and_oversized_files
     for bad_flag in [
         "--allow-export=true",
         "--allow-preview=true",
+        "--show-constants",
+        "--show-constants=true",
         "--root=/tmp",
         "--db=Store=/tmp/a.sqlite",
         "--secret-file=k=/tmp/s.key",
     ] {
+        let Err(err) = parse_mcp_args(&[
+            "--workspace".into(),
+            ws.to_string_lossy().into(),
+            bad_flag.into(),
+        ]) else {
+            return Err(format!("flag must be rejected: {bad_flag}"));
+        };
         assert!(
-            parse_mcp_args(&[
-                "--workspace".into(),
-                ws.to_string_lossy().into(),
-                bad_flag.into(),
-            ])
-            .is_err(),
-            "flag must be rejected: {bad_flag}"
+            err.contains("forbidden on 'dana mcp'"),
+            "expected explicit forbidden error for {bad_flag}, got: {err}"
         );
     }
 
@@ -482,6 +486,54 @@ table \"rec\" {\n  row []\n  order []\n  id: bigint [pii]\n  key(.id)\n}\n";
     let (r2, e2) = extract_tool_text(&resps[2])?;
     assert!(!e2, "check should succeed: {r2}");
     assert!(r2.starts_with("ok (digest: "));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mcp_explain_masks_validate_pattern_and_rejects_show_constants_argument() -> Result<(), String> {
+    let dir = temp_dir("mcp-mask-pat")?;
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    let src = r#"schema Row {
+  code: Text
+}
+source rows = file("rows.csv") as Row
+pipeline clean = rows.ok |> derive(ok_code: validate_pattern(.code, "^[A-Z]{2}-[0-9]{4}$")) |> limit(5)
+sink out = stdout from clean
+"#;
+    fs::write(ws.join("job.dana"), src).map_err(|e| e.to_string())?;
+    let policy = dana_core::host::policy::parse_policy(br#"allow read file "rows.csv" []"#)
+        .map_err(|e| e.to_string())?;
+    let lock = dana_core::host::lock::parse_lock(
+        br#"file "rows.csv" {
+  row []
+  order []
+  code: text []
+}
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let cfg = McpConfig::new(ws, policy, Some(lock))?;
+
+    let resps = send_rpc_batch(
+        &cfg,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana","show_constants":true}}}"#,
+        ],
+    )?;
+    assert_eq!(resps.len(), 2);
+    let (txt, is_err) = extract_tool_text(&resps[0])?;
+    assert!(!is_err, "explain failed: {txt}");
+    assert!(txt.contains("validate_pattern(.code, <Text>)"), "{txt}");
+    assert!(txt.contains(r#""constants":"masked""#), "{txt}");
+    assert!(!txt.contains("^[A-Z]{2}-[0-9]{4}$"), "{txt}");
+    assert!(!txt.contains("n=5"), "{txt}");
+
+    let err = resps[1].obj_get("error").ok_or("expected JSON-RPC error")?;
+    assert_eq!(err.obj_get("code"), Some(&Json::Number("-32602".into())));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
