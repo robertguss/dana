@@ -70,11 +70,12 @@ fn tls_loopback_handshake_and_hostname_verification() -> Result<(), Box<dyn std:
             let cfg = Arc::new(build_rustls_client_config(&parse_postgres_uri(&uri_str)?)?);
             let conn = ClientConnection::new(cfg, ServerName::try_from(host.to_owned())?)?;
             let tcp = TcpStream::connect(addr)?;
-            tcp.set_read_timeout(read_timeout)?;
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
             let mut stream = StreamOwned::new(conn, tcp);
             while stream.conn.is_handshaking() {
                 stream.conn.complete_io(&mut stream.sock)?;
             }
+            stream.sock.set_read_timeout(read_timeout)?;
             Ok(stream)
         };
 
