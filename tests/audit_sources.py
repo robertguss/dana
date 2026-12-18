@@ -109,6 +109,7 @@ for path in [
     Path("formal/lakefile.toml"),
     Path("Makefile"),
     Path(".github/workflows/ci.yml"),
+    Path(".github/workflows/release.yml"),
 ]:
     if re.search(r"(^|\s)#", path.read_text()):
         raise SystemExit(f"Review comment in {path}")

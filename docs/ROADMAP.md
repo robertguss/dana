@@ -58,7 +58,7 @@ Remove everyday ETL blockers and replace smoke checks with real verification.
   - Added standalone `fuzz/` (`cargo-fuzz` + `libfuzzer-sys`) covering 6 targets (`fuzz_dana_parser`, `fuzz_wire_decoder`, `fuzz_parquet_reader`, `fuzz_postgres_codec`, `fuzz_host_meta`, `fuzz_mcp_jsonrpc`) with checked-in corpora replayed on stable Rust in `fuzz_parsers.rs`.
   - Expanded `.github/workflows/ci.yml` `macos` (`macos-15`) job to run `make formal`, `cargo-vet`, `bison`, live PostgreSQL (`DANA_REQUIRE_POSTGRES=1`), clippy, and full workspace tests.
 
-### Phase 4 (`0.12.0-beta`) — Human Review & Frontier Agent Validation *(implemented; pending adversarial review & human approval)*
+### Phase 4 (`0.12.0-beta`) — Human Review & Frontier Agent Validation *(complete; cross-vendor review READY, CI green, human-approved and tagged `v0.12.0-beta`)*
 Collect honest external evidence before considering `1.0`.
 
 - [x] **Human-only concrete `explain` & plan-first review study (Slices 4A–4B):** Added CLI-only `dana explain --show-constants` (explicitly rejected on `dana mcp` and all non-`explain` subcommands; renders sanitized, credential-scrubbed concrete predicate, filter, `validate_pattern`, interpolation, `bucket`/`round_to`, `percentile`/`rolling_mean`, and `limit` constants without exposing test fixtures or live values), closed the `ValidatePattern` literal leak in masked `explain` / `dana mcp` and omitted source excerpts on failed `explain` diagnostics, upgraded `eval/review_study.py` + `eval/review_runner.py` to 8 plan-first cases tracking `viewed_source` plus per-submission ID deduplication and multi-reviewer `summarize` (ready for independent human reviewers; `0` external human sessions recorded so far, gated before `1.0`).
