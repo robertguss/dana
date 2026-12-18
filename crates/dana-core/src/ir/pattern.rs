@@ -4,6 +4,7 @@ pub const MAX_PATTERN_BYTES: usize = 128;
 pub const MAX_NFA_STATES: usize = 256;
 pub const MAX_PATTERN_DEPTH: usize = 16;
 pub const MAX_QUANTIFIER_REP: usize = 64;
+pub const MAX_COMPILE_STEPS: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CharMatch {
@@ -303,25 +304,40 @@ fn push_state(states: &mut Vec<NfaState>, st: NfaState) -> Result<usize, ()> {
     Ok(idx)
 }
 
+fn is_empty_node(node: &PatNode) -> bool {
+    match node {
+        PatNode::Empty => true,
+        PatNode::Atom(_) => false,
+        PatNode::Seq(items) => items.iter().all(is_empty_node),
+        PatNode::Alt(branches) => !branches.is_empty() && branches.iter().all(is_empty_node),
+        PatNode::Repeat { node, max, .. } => *max == Some(0) || is_empty_node(node),
+    }
+}
+
 fn compile_node(
     node: &PatNode,
     next_state: usize,
     states: &mut Vec<NfaState>,
+    steps_left: &mut usize,
 ) -> Result<usize, ()> {
+    if *steps_left == 0 {
+        return Err(());
+    }
+    *steps_left -= 1;
     match node {
         PatNode::Empty => Ok(next_state),
         PatNode::Atom(m) => push_state(states, NfaState::Match(m.clone(), next_state)),
         PatNode::Seq(items) => {
             let mut target = next_state;
             for item in items.iter().rev() {
-                target = compile_node(item, target, states)?;
+                target = compile_node(item, target, states, steps_left)?;
             }
             Ok(target)
         }
         PatNode::Alt(branches) => {
             let mut compiled = Vec::with_capacity(branches.len());
             for b in branches {
-                compiled.push(compile_node(b, next_state, states)?);
+                compiled.push(compile_node(b, next_state, states, steps_left)?);
             }
             let mut acc = compiled.pop().ok_or(())?;
             while let Some(entry) = compiled.pop() {
@@ -330,24 +346,27 @@ fn compile_node(
             Ok(acc)
         }
         PatNode::Repeat { node, min, max } => {
+            if *max == Some(0) || is_empty_node(node) {
+                return Ok(next_state);
+            }
             let mut target = match max {
                 None => {
                     let split_idx = push_state(states, NfaState::Jump(next_state))?;
-                    let body = compile_node(node, split_idx, states)?;
+                    let body = compile_node(node, split_idx, states, steps_left)?;
                     states[split_idx] = NfaState::Split(body, next_state);
                     split_idx
                 }
                 Some(hi) => {
                     let mut opt_target = next_state;
                     for _ in *min..*hi {
-                        let body = compile_node(node, opt_target, states)?;
+                        let body = compile_node(node, opt_target, states, steps_left)?;
                         opt_target = push_state(states, NfaState::Split(body, opt_target))?;
                     }
                     opt_target
                 }
             };
             for _ in 0..*min {
-                target = compile_node(node, target, states)?;
+                target = compile_node(node, target, states, steps_left)?;
             }
             Ok(target)
         }
@@ -388,7 +407,8 @@ fn compile_pattern(pat: &str) -> Result<Nfa, ()> {
     }
     let mut states = Vec::new();
     let accept = push_state(&mut states, NfaState::Accept)?;
-    let start = compile_node(&ast, accept, &mut states)?;
+    let mut steps_left = MAX_COMPILE_STEPS;
+    let start = compile_node(&ast, accept, &mut states, &mut steps_left)?;
     Ok(Nfa {
         states,
         start,

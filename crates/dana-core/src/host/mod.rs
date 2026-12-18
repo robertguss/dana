@@ -114,11 +114,10 @@ pub fn is_valid_rel_path(path: &str) -> bool {
 
 pub fn is_valid_path_segment_fragment(val: &str) -> bool {
     !val.is_empty()
-        && has_no_controls(val)
-        && !val.contains('/')
-        && !val.contains('\\')
-        && !val.contains('*')
         && !matches!(val, "." | "..")
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub fn split_supported_file_ext(path: &str) -> Option<(&str, &'static str)> {

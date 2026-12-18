@@ -162,7 +162,7 @@ fn authorized_access(policy: &Policy, target: &Target, entry: &EntryLock) -> Vec
         .resolve_read_tags(target)
         .ok()
         .flatten()
-        .is_some_and(|grant| entry_tags_within_grant(entry, grant))
+        .is_some_and(|grant| entry_tags_within_grant(entry, &grant))
     {
         access.push("read");
     }
@@ -170,7 +170,7 @@ fn authorized_access(policy: &Policy, target: &Target, entry: &EntryLock) -> Vec
         .resolve_write_tags(target)
         .ok()
         .flatten()
-        .is_some_and(|grant| entry_tags_within_grant(entry, grant))
+        .is_some_and(|grant| entry_tags_within_grant(entry, &grant))
     {
         access.push("write");
     }

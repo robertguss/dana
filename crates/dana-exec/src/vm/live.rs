@@ -358,10 +358,10 @@ pub fn execute_live_program(
                         keys,
                         BatchLimits::new(batch_size, &budget),
                     )?;
-                    let out = idx.probe(&left)?;
+                    let out = idx.probe(&left, &budget)?;
                     drop(idx);
                     drop(left);
-                    dispatch_batches(i, out, &mut ctx)?;
+                    dispatch_guarded(i, Rc::new(out), &mut ctx)?;
                 }
                 Op::Union(a, b) => {
                     let left = ctx.input_batches(*a, i)?;

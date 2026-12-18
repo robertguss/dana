@@ -178,6 +178,28 @@ pub fn canonical_policy_fallback_sha256(policy: &Policy) -> String {
             out.push('\n');
         }
     }
+    for (idx, layer) in policy.file_layers.iter().enumerate() {
+        for (label, map) in [
+            ("read", &layer.read),
+            ("write", &layer.write),
+            ("export", &layer.export),
+        ] {
+            for (target, tags) in map {
+                out.push_str("layer:");
+                out.push_str(&idx.to_string());
+                out.push(':');
+                out.push_str(label);
+                out.push(':');
+                push_target_key(&mut out, target);
+                out.push('=');
+                for t in tags {
+                    out.push_str(&quote(t));
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+        }
+    }
     for s in &policy.secrets {
         out.push_str("secret:");
         out.push_str(&quote(s));

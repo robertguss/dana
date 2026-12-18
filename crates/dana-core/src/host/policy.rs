@@ -44,6 +44,13 @@ impl BudgetTarget {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FilePolicyLayer {
+    pub read: BTreeMap<Target, BTreeSet<String>>,
+    pub write: BTreeMap<Target, BTreeSet<String>>,
+    pub export: BTreeMap<Target, BTreeSet<String>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub min_group_size: usize,
@@ -51,6 +58,7 @@ pub struct Policy {
     pub read: BTreeMap<Target, BTreeSet<String>>,
     pub write: BTreeMap<Target, BTreeSet<String>>,
     pub export: BTreeMap<Target, BTreeSet<String>>,
+    pub file_layers: Vec<FilePolicyLayer>,
     pub secrets: BTreeSet<String>,
     pub releases: BTreeMap<ReleaseKey, ReleaseGrant>,
     pub release_budgets: BTreeMap<BudgetTarget, usize>,
@@ -64,6 +72,7 @@ impl Default for Policy {
             read: BTreeMap::new(),
             write: BTreeMap::new(),
             export: BTreeMap::new(),
+            file_layers: Vec::new(),
             secrets: BTreeSet::new(),
             releases: BTreeMap::new(),
             release_budgets: BTreeMap::new(),
@@ -97,27 +106,54 @@ impl Policy {
         }
     }
 
-    pub fn resolve_read_tags(&self, target: &Target) -> Result<Option<&BTreeSet<String>>, String> {
-        match target {
-            Target::Db(..) => Ok(self.read.get(target)),
-            Target::File(path) => Self::resolve_file_target(&self.read, path),
-        }
-    }
-
-    pub fn resolve_write_tags(&self, target: &Target) -> Result<Option<&BTreeSet<String>>, String> {
-        match target {
-            Target::Db(..) => Ok(self.write.get(target)),
-            Target::File(path) => Self::resolve_file_target(&self.write, path),
-        }
-    }
-
-    pub fn resolve_export_tags(
+    fn resolve_file_action(
         &self,
-        target: &Target,
-    ) -> Result<Option<&BTreeSet<String>>, String> {
+        pick: impl Fn(&FilePolicyLayer) -> &BTreeMap<Target, BTreeSet<String>>,
+        direct: &BTreeMap<Target, BTreeSet<String>>,
+        path: &str,
+    ) -> Result<Option<BTreeSet<String>>, String> {
+        if self.file_layers.is_empty() {
+            return Self::resolve_file_target(direct, path).map(|o| o.cloned());
+        }
+        let mut acc: Option<BTreeSet<String>> = None;
+        let mut denied = false;
+        for layer in &self.file_layers {
+            let resolved = Self::resolve_file_target(pick(layer), path)?;
+            match resolved {
+                Some(tags) if !denied => {
+                    acc = Some(match acc {
+                        None => tags.clone(),
+                        Some(cur) => cur.intersection(tags).cloned().collect(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    denied = true;
+                    acc = None;
+                }
+            }
+        }
+        Ok(if denied { None } else { acc })
+    }
+
+    pub fn resolve_read_tags(&self, target: &Target) -> Result<Option<BTreeSet<String>>, String> {
         match target {
-            Target::Db(..) => Ok(self.export.get(target)),
-            Target::File(path) => Self::resolve_file_target(&self.export, path),
+            Target::Db(..) => Ok(self.read.get(target).cloned()),
+            Target::File(path) => self.resolve_file_action(|l| &l.read, &self.read, path),
+        }
+    }
+
+    pub fn resolve_write_tags(&self, target: &Target) -> Result<Option<BTreeSet<String>>, String> {
+        match target {
+            Target::Db(..) => Ok(self.write.get(target).cloned()),
+            Target::File(path) => self.resolve_file_action(|l| &l.write, &self.write, path),
+        }
+    }
+
+    pub fn resolve_export_tags(&self, target: &Target) -> Result<Option<BTreeSet<String>>, String> {
+        match target {
+            Target::Db(..) => Ok(self.export.get(target).cloned()),
+            Target::File(path) => self.resolve_file_action(|l| &l.export, &self.export, path),
         }
     }
 
@@ -178,34 +214,60 @@ impl Policy {
         let mut write = BTreeMap::new();
         let mut export = BTreeMap::new();
         for (t, tags) in &self.read {
-            if !matches!(t, Target::File(p) if p.contains('*')) {
-                read.insert(t.clone(), tags.clone());
+            match t {
+                Target::Db(..) => {
+                    read.insert(t.clone(), tags.clone());
+                }
+                Target::File(p) if !p.contains('*') => {
+                    if let Some(resolved) = self.resolve_read_tags(t)? {
+                        read.insert(t.clone(), resolved);
+                    }
+                }
+                Target::File(_) => {}
             }
         }
         for (t, tags) in &self.write {
-            if !matches!(t, Target::File(p) if p.contains('*')) {
-                write.insert(t.clone(), tags.clone());
+            match t {
+                Target::Db(..) => {
+                    write.insert(t.clone(), tags.clone());
+                }
+                Target::File(p) if !p.contains('*') => {
+                    if let Some(resolved) = self.resolve_write_tags(t)? {
+                        write.insert(t.clone(), resolved);
+                    }
+                }
+                Target::File(_) => {}
             }
         }
         for (t, tags) in &self.export {
-            if !matches!(t, Target::File(p) if p.contains('*')) {
-                export.insert(t.clone(), tags.clone());
+            match t {
+                Target::Db(..) => {
+                    export.insert(t.clone(), tags.clone());
+                }
+                Target::File(p) if !p.contains('*') => {
+                    if let Some(resolved) = self.resolve_export_tags(t)? {
+                        export.insert(t.clone(), resolved);
+                    }
+                }
+                Target::File(_) => {}
             }
         }
         for src in &program.sources {
-            if let Adapter::File(path, _) = &src.ty.0
-                && let Some(tags) = Self::resolve_file_target(&self.read, path)?
-            {
-                read.insert(Target::File(path.clone()), tags.clone());
+            if let Adapter::File(path, _) = &src.ty.0 {
+                let target = Target::File(path.clone());
+                if let Some(tags) = self.resolve_read_tags(&target)? {
+                    read.insert(target, tags);
+                }
             }
         }
         for sink in &program.sinks {
             if let Destination::File(path, ..) = &sink.ty.0 {
-                if let Some(tags) = Self::resolve_file_target(&self.write, path)? {
-                    write.insert(Target::File(path.clone()), tags.clone());
+                let target = Target::File(path.clone());
+                if let Some(tags) = self.resolve_write_tags(&target)? {
+                    write.insert(target.clone(), tags);
                 }
-                if let Some(tags) = Self::resolve_file_target(&self.export, path)? {
-                    export.insert(Target::File(path.clone()), tags.clone());
+                if let Some(tags) = self.resolve_export_tags(&target)? {
+                    export.insert(target, tags);
                 }
             }
         }
@@ -224,6 +286,27 @@ impl Policy {
         }
         Ok(grants)
     }
+}
+
+fn map_has_file_wildcard(map: &BTreeMap<Target, BTreeSet<String>>) -> bool {
+    map.keys()
+        .any(|k| matches!(k, Target::File(p) if p.contains('*')))
+}
+
+fn policy_has_file_wildcard(p: &Policy) -> bool {
+    !p.file_layers.is_empty()
+        || map_has_file_wildcard(&p.read)
+        || map_has_file_wildcard(&p.write)
+        || map_has_file_wildcard(&p.export)
+}
+
+fn file_only_entries(
+    map: &BTreeMap<Target, BTreeSet<String>>,
+) -> BTreeMap<Target, BTreeSet<String>> {
+    map.iter()
+        .filter(|(k, _)| matches!(k, Target::File(_)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 pub fn intersect_policies(policies: &[Policy]) -> Policy {
@@ -263,6 +346,23 @@ pub fn intersect_policies(policies: &[Policy]) -> Policy {
                 .and_modify(|cur| *cur = (*cur).min(limit))
                 .or_insert(limit);
         }
+    }
+    if policies.len() > 1 && policies.iter().any(policy_has_file_wildcard) {
+        let mut layers = Vec::new();
+        for p in policies {
+            if !p.file_layers.is_empty() {
+                layers.extend(p.file_layers.iter().cloned());
+            } else {
+                layers.push(FilePolicyLayer {
+                    read: file_only_entries(&p.read),
+                    write: file_only_entries(&p.write),
+                    export: file_only_entries(&p.export),
+                });
+            }
+        }
+        layers.sort();
+        layers.dedup();
+        acc.file_layers = layers;
     }
     acc
 }

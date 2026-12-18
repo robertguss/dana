@@ -73,7 +73,7 @@ pub(super) fn precheck_source_grants(
         };
         if let Some(lk) = lock
             && let Some(entry) = lookup_source_lock(s, lk)?
-            && !entry_tags_within_grant(entry, grant_tags)
+            && !entry_tags_within_grant(entry, &grant_tags)
         {
             return Err(read_denied_diag(s.span, &label));
         }
@@ -380,7 +380,7 @@ pub(super) fn build_source(
     if !policy
         .resolve_read_tags(&target)
         .map_err(|msg| Diagnostic::new("E0203", Some(s.span), msg))?
-        .is_some_and(|grant_tags| entry_tags_within_grant(lock, grant_tags))
+        .is_some_and(|grant_tags| entry_tags_within_grant(lock, &grant_tags))
     {
         return Err(read_denied_diag(s.span, &label));
     }

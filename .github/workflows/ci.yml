@@ -94,6 +94,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --output cargo-vet.tar.xz https://github.com/mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-aarch64-apple-darwin.tar.xz
+          printf '%s  %s\n' 'fdbd9cdff575bb3f326482d9e899c13236c90714291fce623c2afee0832d81da' 'cargo-vet.tar.xz' | shasum -a 256 -c -
           tar -xf cargo-vet.tar.xz
           mkdir -p "$HOME/.cargo/bin"
           cp cargo-vet-aarch64-apple-darwin/cargo-vet "$HOME/.cargo/bin/cargo-vet"

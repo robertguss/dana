@@ -578,3 +578,133 @@ sink out_anti = stdout from anti_p
     );
     Ok(())
 }
+
+#[test]
+fn round1_policy_intersection_path_budget_fragment_and_composite_key_regressions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pol_ambig = parse_policy(
+        b"allow read file \"in/*.csv\" []\nallow read file \"in/s*.csv\" []\nallow write file \"out/*.csv\" []\nallow write file \"out/s*.csv\" []\nallow export file \"out/*.csv\" []\nallow export file \"out/s*.csv\" []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let pol_single = parse_policy(
+        b"allow read file \"in/*.csv\" []\nallow write file \"out/*.csv\" []\nallow export file \"out/*.csv\" []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let merged_ab = intersect_policies(&[pol_ambig.clone(), pol_single.clone()]);
+    let merged_ba = intersect_policies(&[pol_single, pol_ambig]);
+    assert_eq!(merged_ab, merged_ba);
+    for merged in [&merged_ab, &merged_ba] {
+        assert!(
+            merged
+                .resolve_read_tags(&Target::File("in/special.csv".to_owned()))
+                .is_err()
+        );
+        assert!(
+            merged
+                .resolve_write_tags(&Target::File("out/special.csv".to_owned()))
+                .is_err()
+        );
+        assert!(
+            merged
+                .resolve_export_tags(&Target::File("out/special.csv".to_owned()))
+                .is_err()
+        );
+    }
+
+    let p1 = parse_policy(b"allow read file \"in/*.csv\" [pii, financial]\n")
+        .map_err(|e| e.to_string())?;
+    let p2 = parse_policy(b"allow read file \"in/s*.csv\" [pii]\n").map_err(|e| e.to_string())?;
+    let cross_tags = intersect_policies(&[p1, p2])
+        .resolve_read_tags(&Target::File("in/special.csv".to_owned()))?
+        .ok_or("expected overlapping single wildcards across distinct policies to intersect")?;
+    assert_eq!(cross_tags.len(), 1);
+    assert!(cross_tags.contains("pii"));
+
+    let path_src = br#"
+param seg: Text
+schema Row { id: Int }
+source s = file("in/${seg}.csv") as Row
+sink out = stdout from s.ok
+"#;
+    let p_in = parse_policy(b"allow read file \"in/*.csv\" []\n").map_err(|e| e.to_string())?;
+    let l_in = parse_lock(b"file \"in/*.csv\" {\n  row []\n  order []\n  id: bigint []\n}\n")
+        .map_err(|e| e.to_string())?;
+    for bad_frag in ["C:", "a b", ".", "..", "a/b", "a*b"] {
+        let mut params = BTreeMap::new();
+        params.insert("seg".to_owned(), bad_frag.to_owned());
+        assert!(
+            check_bundle_with_export(
+                &SourceBundle::unnamed(path_src.to_vec()),
+                &params,
+                &p_in,
+                Some(&l_in),
+                false,
+            )
+            .is_err(),
+            "unsafe path fragment must fail closed: {bad_frag:?}"
+        );
+    }
+
+    let blowup_src = br#"
+param seg: Text
+schema Row { id: Int }
+source s = file("in/${seg}${seg}${seg}${seg}${seg}${seg}${seg}${seg}${seg}.csv") as Row
+sink out = stdout from s.ok
+"#;
+    let mut big_params = BTreeMap::new();
+    big_params.insert("seg".to_owned(), "a".repeat(1_000_000));
+    let budget_err = check_bundle_with_export(
+        &SourceBundle::unnamed(blowup_src.to_vec()),
+        &big_params,
+        &p_in,
+        Some(&l_in),
+        false,
+    )
+    .err()
+    .ok_or("file path param expansion over 8 MiB must fail budget check")?;
+    assert!(
+        budget_err.diagnostic.message.contains("budget")
+            || budget_err.diagnostic.message.contains("limit"),
+        "{}",
+        budget_err.diagnostic.message
+    );
+
+    let comp_src = br#"
+schema Person {
+  person_id: Int
+  income: Int
+  key(.person_id)
+}
+schema Event {
+  event_id: Int
+  person_id: Int
+  region: Text
+  key(.event_id)
+}
+source people = file("people.csv") as Person
+source events = file("events.csv") as Event
+pipeline joined = people.ok
+  |> join_many(events.ok, on: .person_id)
+  |> group_by(.person_id, .region, .income)
+  |> summarize(n: count())
+sink out = file("out.csv") from joined
+"#;
+    let comp_pol = parse_policy(
+        b"allow read file \"people.csv\" []\nallow read file \"events.csv\" []\nallow write file \"out.csv\" []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let comp_lock = parse_lock(
+        b"file \"events.csv\" {\n  row []\n  order []\n  event_id: bigint []\n  person_id: bigint []\n  region: text [trusted]\n  key(.event_id)\n}\nfile \"out.csv\" {\n  row []\n  order []\n  person_id: bigint []\n  region: text [trusted]\n  income: bigint []\n  n: bigint []\n  key(.income, .person_id, .region)\n}\nfile \"people.csv\" {\n  row []\n  order []\n  person_id: bigint []\n  income: bigint []\n  key(.person_id)\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let comp_err = check_source(comp_src, &comp_pol, Some(&comp_lock))
+        .err()
+        .ok_or("fanned-out measure in composite destination key must be rejected")?;
+    assert_eq!(comp_err.code, "E0203");
+    assert!(
+        comp_err.message.contains("non-current measure"),
+        "{}",
+        comp_err.message
+    );
+    Ok(())
+}

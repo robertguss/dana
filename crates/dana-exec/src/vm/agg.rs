@@ -132,6 +132,13 @@ impl AggAcc {
             Self::Min(cur) => {
                 let replace = cur.as_ref().is_none_or(|c| compare(p, c) == Ordering::Less);
                 if replace {
+                    let old_bytes = cur.as_ref().map_or(0, payload_bytes);
+                    let new_bytes = payload_bytes(p);
+                    if new_bytes > old_bytes {
+                        mem.reserve(new_bytes - old_bytes)?;
+                    } else if old_bytes > new_bytes {
+                        mem.release(old_bytes - new_bytes);
+                    }
                     *cur = Some(p.clone());
                 }
             }
@@ -140,6 +147,13 @@ impl AggAcc {
                     .as_ref()
                     .is_none_or(|c| compare(p, c) == Ordering::Greater);
                 if replace {
+                    let old_bytes = cur.as_ref().map_or(0, payload_bytes);
+                    let new_bytes = payload_bytes(p);
+                    if new_bytes > old_bytes {
+                        mem.reserve(new_bytes - old_bytes)?;
+                    } else if old_bytes > new_bytes {
+                        mem.release(old_bytes - new_bytes);
+                    }
                     *cur = Some(p.clone());
                 }
             }

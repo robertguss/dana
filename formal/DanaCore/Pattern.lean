@@ -4,6 +4,7 @@ private def maxPatternBytes : Nat := 128
 private def maxNfaStates : Nat := 256
 private def maxPatternDepth : Nat := 16
 private def maxQuantifierRep : Nat := 64
+private def maxCompileSteps : Nat := 1024
 
 private inductive CharMatch where
   | any
@@ -213,37 +214,57 @@ private def pushState (states : Array NfaState) (st : NfaState) :
   if states.size ≥ maxNfaStates then none
   else some (states.size, states.push st)
 
+private def isEmptyNode : PatNode → Bool
+  | .empty => true
+  | .atom _ => false
+  | .seq items => isEmptyNodeList items
+  | .alt [] => false
+  | .alt branches => isEmptyNodeList branches
+  | .repeat inner _ max => max == some 0 || isEmptyNode inner
+where
+  isEmptyNodeList : List PatNode → Bool
+    | [] => true
+    | x :: xs => isEmptyNode x && isEmptyNodeList xs
+
 private def compileNode (fuel : Nat) (node : PatNode) (nextState : Nat)
-    (states : Array NfaState) : Option (Nat × Array NfaState) :=
-  match fuel with
-  | 0 => none
-  | fuel + 1 =>
+    (states : Array NfaState) (stepsLeft : Nat) : Option (Nat × Array NfaState × Nat) :=
+  match fuel, stepsLeft with
+  | 0, _ | _, 0 => none
+  | fuel + 1, steps + 1 =>
     match node with
-    | .empty => some (nextState, states)
-    | .atom m => pushState states (.matchCh m nextState)
+    | .empty => some (nextState, states, steps)
+    | .atom m => do
+      let (idx, st') ← pushState states (.matchCh m nextState)
+      some (idx, st', steps)
     | .seq items =>
-      items.reverse.foldlM (fun (target, st) item => compileNode fuel item target st)
-        (nextState, states)
+      items.reverse.foldlM (fun (target, st, rem) item => compileNode fuel item target st rem)
+        (nextState, states, steps)
     | .alt branches => do
-      let (compiled, st1) ← branches.foldlM (fun (acc, st) b => do
-        let (entry, st') ← compileNode fuel b nextState st
-        some (entry :: acc, st')) ([], states)
+      let (compiled, st1, rem1) ← branches.foldlM (fun (acc, st, rem) b => do
+        let (entry, st', rem') ← compileNode fuel b nextState st rem
+        some (entry :: acc, st', rem')) ([], states, steps)
       match compiled with
       | [] => none
-      | last :: rest =>
-        rest.foldlM (fun (acc, st) entry => pushState st (.split entry acc)) (last, st1)
-    | .repeat inner min max => do
-      let (target0, st0) ← match max with
-        | none => do
-          let (splitIdx, stA) ← pushState states (.jump nextState)
-          let (body, stB) ← compileNode fuel inner splitIdx stA
-          some (splitIdx, stB.set! splitIdx (.split body nextState))
-        | some hi =>
-          let optCount := hi - min
-          (List.replicate optCount ()).foldlM (fun (optT, st) _ => do
-            let (body, stA) ← compileNode fuel inner optT st
-            pushState stA (.split body optT)) (nextState, states)
-      (List.replicate min ()).foldlM (fun (t, st) _ => compileNode fuel inner t st) (target0, st0)
+      | last :: rest => do
+        let (acc, st2) ← rest.foldlM (fun (acc, st) entry => pushState st (.split entry acc)) (last, st1)
+        some (acc, st2, rem1)
+    | .repeat inner min max =>
+      if max == some 0 || isEmptyNode inner then
+        some (nextState, states, steps)
+      else do
+        let (target0, st0, rem0) ← match max with
+          | none => do
+            let (splitIdx, stA) ← pushState states (.jump nextState)
+            let (body, stB, remB) ← compileNode fuel inner splitIdx stA steps
+            some (splitIdx, stB.set! splitIdx (.split body nextState), remB)
+          | some hi =>
+            let optCount := hi - min
+            (List.replicate optCount ()).foldlM (fun (optT, st, rem) _ => do
+              let (body, stA, remA) ← compileNode fuel inner optT st rem
+              let (sp, stB) ← pushState stA (.split body optT)
+              some (sp, stB, remA)) (nextState, states, steps)
+        (List.replicate min ()).foldlM
+          (fun (t, st, rem) _ => compileNode fuel inner t st rem) (target0, st0, rem0)
 
 private def hasNoControls (s : String) : Bool :=
   s.toList.all fun c => c.toNat ≥ 32 && c.toNat != 127
@@ -273,7 +294,7 @@ private def compilePattern (pat : String) : Option CompiledNfa := do
   let (ast, endPos) ← parseAlt cs fuel 0 0
   if endPos != cs.size then none
   let (accept, st0) ← pushState #[] .accept
-  let (start, st1) ← compileNode (maxNfaStates + 32) ast accept st0
+  let (start, st1, _) ← compileNode maxCompileSteps ast accept st0 maxCompileSteps
   some ⟨st1, start, accept⟩
 
 def validPattern (pat : String) : Bool :=

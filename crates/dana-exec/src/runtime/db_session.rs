@@ -455,14 +455,15 @@ impl DbReadSessions {
         session.verify_upsert(table, lock, write_cols)
     }
 
-    pub fn read_table_rows_readonly(
+    pub fn stream_table_rows_readonly(
         &self,
         conn_name: &str,
         binding: &DbBinding,
         table: &str,
         lock: &EntryLock,
         fields: &[Field],
-    ) -> Result<Vec<Vec<Payload>>, String> {
+        on_row: &mut dyn FnMut(Vec<Payload>) -> Result<(), String>,
+    ) -> Result<(), String> {
         let cols_quoted: Vec<String> = fields
             .iter()
             .map(|f| quote_sql_ident(&f.name))
@@ -493,7 +494,6 @@ impl DbReadSessions {
                 let qtbl = quote_sql_ident(table)?;
                 let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
                 let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
-                let mut rows = Vec::new();
                 let mut qrows = stmt.query();
                 while let Some(qrow) = qrows.next_row().map_err(map_sqlite_err)? {
                     let mut row = Vec::with_capacity(tys.len());
@@ -507,23 +507,22 @@ impl DbReadSessions {
                         }
                         row.push(p);
                     }
-                    rows.push(row);
+                    on_row(row)?;
                 }
-                Ok(rows)
+                Ok(())
             }
             ReadSession::Postgres { client, .. } => {
                 let qtbl = quote_pg_table_ref(table)?;
                 let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
-                let mut rows = Vec::new();
                 client.query_batches(&sql, &[], &tys, &mut |batch| {
                     for r in 0..batch.len {
                         let row: Vec<Payload> =
                             batch.cols.iter().map(|c| c.get_payload(r)).collect();
-                        rows.push(row);
+                        on_row(row)?;
                     }
                     Ok(())
                 })?;
-                Ok(rows)
+                Ok(())
             }
         }
     }

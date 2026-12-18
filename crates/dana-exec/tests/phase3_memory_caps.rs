@@ -3,9 +3,10 @@
 use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{
-    Agg, Base, ColGrain, Field, Gen, Grain, Kind, Label, Order, Payload, Risk, ScalarTy, TableTy,
-    Term, Trust, Win,
+    Agg, Base, ColGrain, Expr, Field, Gen, Grain, Kind, Label, Order, Payload, Risk, ScalarTy,
+    TableTy, Term, Trust, Win,
 };
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::dry_run::dry_run_with_config;
 use dana_exec::runtime::{
@@ -15,6 +16,7 @@ use dana_exec::vm::agg::HashAggregateState;
 use dana_exec::vm::batch::BatchBuilder;
 use dana_exec::vm::budget::{BatchLimits, GuardedBatches, VmMemoryBudget};
 use dana_exec::vm::rel::{RightJoinIndex, eval_shuffle_live, eval_sort, eval_wider, eval_window};
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -461,5 +463,235 @@ sink out = file("out.csv", sanitize_formulas: true) from p
     assert_eq!(ok, "");
     let written = fs::read_to_string(dir.join("out.csv"))?;
     assert_eq!(written.lines().count(), 1201);
+
+    let bin = env!("CARGO_BIN_EXE_dana");
+    let empty_env = Command::new(bin)
+        .env("DANA_MAX_MEMORY_MB", "")
+        .args(["run", &job.to_string_lossy()])
+        .output()?;
+    assert!(!empty_env.status.success());
+    let empty_stderr = String::from_utf8_lossy(&empty_env.stderr);
+    assert!(
+        empty_stderr.contains("DANA_MAX_MEMORY_MB"),
+        "empty DANA_MAX_MEMORY_MB must fail closed: {empty_stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn round1_probe_extrema_parquet_and_dry_run_upsert_memory_caps() -> TestResult {
+    let txt_ty = ScalarTy::required(Base::Text);
+    let int_ty = ScalarTy::required(Base::Int);
+
+    let left_ty = plain_table(vec![
+        plain_field("k", Base::Int),
+        plain_field("v", Base::Int),
+    ]);
+    let right_ty = plain_table(vec![
+        plain_field("k", Base::Int),
+        plain_field("v2", Base::Int),
+    ]);
+    let join_out_ty = plain_table(vec![
+        plain_field("k", Base::Int),
+        plain_field("v", Base::Int),
+        plain_field("v2", Base::Int),
+    ]);
+    let mut jb = BatchBuilder::new(vec![int_ty, int_ty], 1024);
+    for i in 0..300_i64 {
+        jb.push_payloads(&[Payload::Int(1), Payload::Int(i)]);
+    }
+    let jbatch = jb.flush().ok_or("expected join batch")?;
+    let join_budget = VmMemoryBudget::new(128 * 1024);
+    let idx = RightJoinIndex::build(
+        Kind::Many,
+        Rc::new(GuardedBatches::unguarded(vec![jbatch.clone()])),
+        &left_ty,
+        &right_ty,
+        &join_out_ty,
+        &["k".to_owned()],
+        BatchLimits::new(128, &join_budget),
+    )
+    .map_err(|e| e.into_message())?;
+    let probe_err = idx
+        .probe(&[jbatch], &join_budget)
+        .err()
+        .ok_or("expected self-join probe blowup to fail closed under 128 KiB cap")?
+        .into_message();
+    assert!(probe_err.contains("memory limit exceeded"), "{probe_err}");
+    drop(idx);
+    assert_eq!(join_budget.used_bytes(), 0);
+
+    let ext_in = plain_table(vec![
+        plain_field("g", Base::Int),
+        plain_field("s", Base::Text),
+    ]);
+    let ext_out = plain_table(vec![
+        plain_field("g", Base::Int),
+        Field {
+            ty: ScalarTy::optional(Base::Text),
+            ..plain_field("lo", Base::Text)
+        },
+        Field {
+            ty: ScalarTy::optional(Base::Text),
+            ..plain_field("hi", Base::Text)
+        },
+    ]);
+    let mut eb = BatchBuilder::new(vec![int_ty, txt_ty], 128);
+    let big = "z".repeat(4096);
+    for g in 0..40_i64 {
+        eb.push_payloads(&[Payload::Int(g), Payload::Text(big.clone())]);
+    }
+    let ebatch = eb.flush().ok_or("expected extrema batch")?;
+    let ext_budget = VmMemoryBudget::new(64 * 1024);
+    let s_expr = Expr {
+        ty: txt_ty,
+        label: Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        },
+        failure: Label {
+            tags: vec![],
+            trust: Trust::Trusted,
+        },
+        grain: ColGrain {
+            risk: Risk::Current,
+            origins: vec![],
+        },
+        term: Term::Field("s".into()),
+    };
+    let mut agg_st = HashAggregateState::new_with_budget(
+        &ext_in,
+        &ext_out,
+        &["g".to_owned()],
+        &[
+            ("lo".to_owned(), Agg::Min(s_expr.clone())),
+            ("hi".to_owned(), Agg::Max(s_expr)),
+        ],
+        vec![],
+        128,
+        &ext_budget,
+    )
+    .map_err(|e| e.into_message())?;
+    let ext_err = agg_st
+        .push_batch(&ebatch)
+        .err()
+        .ok_or("expected min/max text payloads to trip 64 KiB cap")?
+        .into_message();
+    assert!(ext_err.contains("memory limit exceeded"), "{ext_err}");
+    drop(agg_st);
+    assert_eq!(ext_budget.used_bytes(), 0);
+
+    let dir = TempDir::new("pq_cap")?;
+    let mut csv = String::from("a,b,c,d\n");
+    for i in 0..65_536_i64 {
+        csv.push_str(&format!("{i},{},{},{}\n", i + 1, i + 2, i + 3));
+    }
+    fs::write(dir.join("big.csv"), csv)?;
+    let pq_job = dir.join("pq.dana");
+    fs::write(
+        &pq_job,
+        r#"schema Quad {
+  a: Int
+  b: Int
+  c: Int
+  d: Int
+}
+source s = file("big.csv") as Quad
+sink out = file("out.parquet") from s.ok
+"#,
+    )?;
+    let pq_pol =
+        parse_policy(b"allow read file \"big.csv\" []\nallow write file \"out.parquet\" []\n")?;
+    let pq_lock = parse_lock(
+        b"file \"big.csv\" {\n  row []\n  order []\n  a: bigint []\n  b: bigint []\n  c: bigint []\n  d: bigint []\n}\n",
+    )?;
+    let pq_cfg = RunConfig {
+        file: pq_job,
+        policy: pq_pol,
+        lock: Some(pq_lock),
+        root: Some(dir.path.clone()),
+        db_bindings: BTreeMap::new(),
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Uncompressed,
+        max_memory_bytes: Some(1024 * 1024),
+        durability: DurabilityConfig::default(),
+    };
+    run_with_config_opts(&pq_cfg, false)?;
+    let reader = SerializedFileReader::new(fs::File::open(dir.join("out.parquet"))?)?;
+    assert!(
+        reader.metadata().num_row_groups() > 1,
+        "1 MiB cap must flush Parquet into multiple bounded row groups, got {}",
+        reader.metadata().num_row_groups()
+    );
+
+    let pq_tight = RunConfig {
+        max_memory_bytes: Some(16),
+        ..pq_cfg
+    };
+    let pq_tight_err = run_with_config_opts(&pq_tight, false)
+        .err()
+        .ok_or("expected 16-byte cap to reject Parquet sink row before buffering")?;
+    assert!(
+        pq_tight_err.contains("memory limit exceeded"),
+        "{pq_tight_err}"
+    );
+
+    let db_dir = TempDir::new("dry_db_cap")?;
+    let db_path = db_dir.join("store.sqlite");
+    let conn =
+        SqliteConn::open_nofollow(&db_path.to_string_lossy(), SqliteOpenMode::ReadWriteCreate)?;
+    conn.execute_batch(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);",
+    )?;
+    conn.execute_batch("BEGIN;")?;
+    let note_pad = "p".repeat(1024);
+    for i in 1..=200_i64 {
+        conn.execute_batch(&format!(
+            "INSERT INTO items (id, note) VALUES ({i}, '{note_pad}');"
+        ))?;
+    }
+    conn.execute_batch("COMMIT;")?;
+    drop(conn);
+
+    fs::write(db_dir.join("one.csv"), "id,note\n999,fresh\n")?;
+    let db_job = db_dir.join("upsert.dana");
+    fs::write(
+        &db_job,
+        r#"schema Item {
+  id: Int
+  note: Text
+  key(.id)
+}
+source s = file("one.csv") as Item
+sink out = db_upsert(Store, "items", key: .id, allows: []) from s.ok
+"#,
+    )?;
+    let db_pol = parse_policy(
+        b"allow read file \"one.csv\" []\nallow read db Store \"items\" []\nallow write db Store \"items\" []\n",
+    )?;
+    let db_lock = parse_lock(
+        b"database Store sqlite\ntable \"items\" {\n  row []\n  order []\n  id: bigint []\n  note: text [trusted]\n  key(.id)\n}\n\nfile \"one.csv\" {\n  row []\n  order []\n  id: bigint []\n  note: text [trusted]\n  key(.id)\n}\n",
+    )?;
+    let mut dbs = BTreeMap::new();
+    dbs.insert("Store".to_owned(), db_path.to_string_lossy().into_owned());
+    let dry_cfg = RunConfig {
+        file: db_job,
+        policy: db_pol,
+        lock: Some(db_lock),
+        root: Some(db_dir.path.clone()),
+        db_bindings: dbs,
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+        max_memory_bytes: Some(32 * 1024),
+        durability: DurabilityConfig::default(),
+    };
+    let dry_err = dry_run_with_config(&dry_cfg)
+        .err()
+        .ok_or("expected dry-run upsert target scan to fail closed under 32 KiB cap")?;
+    assert!(dry_err.contains("memory limit exceeded"), "{dry_err}");
     Ok(())
 }

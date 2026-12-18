@@ -364,20 +364,27 @@ impl RightJoinIndex {
         Ok(())
     }
 
-    pub fn probe(&self, left_batches: &[ColumnBatch]) -> Parsed<Vec<ColumnBatch>> {
+    pub fn probe(
+        &self,
+        left_batches: &[ColumnBatch],
+        budget: &VmMemoryBudget,
+    ) -> Result<GuardedBatches, VmError> {
         let mut bb = self.new_probe_builder();
         let mut scratch = self.new_probe_scratch();
+        let mut mem = budget.reservation();
         let mut out = Vec::new();
         for lb in left_batches {
-            self.probe_batch::<Code, ()>(lb, &mut bb, &mut scratch, &mut |full| {
+            self.probe_batch::<VmError, ()>(lb, &mut bb, &mut scratch, &mut |full| {
+                mem.reserve(batch_bytes(&full))?;
                 out.push(full);
                 Ok(())
             })?;
         }
         if let Some(rem) = bb.flush() {
+            mem.reserve(batch_bytes(&rem))?;
             out.push(rem);
         }
-        Ok(out)
+        Ok(GuardedBatches::new(out, mem))
     }
 }
 

@@ -686,7 +686,7 @@ fn parse_max_memory_mb(raw: &str, source: &str) -> Result<usize, String> {
 }
 
 fn effective_max_memory_bytes(cli: Option<usize>) -> Result<Option<usize>, String> {
-    let env_val = match env::var_os("DANA_MAX_MEMORY_MB").filter(|v| !v.is_empty()) {
+    let env_val = match env::var_os("DANA_MAX_MEMORY_MB") {
         Some(raw) => {
             let s = raw.into_string().map_err(|_| {
                 "invalid DANA_MAX_MEMORY_MB: expected positive integer MiB".to_owned()

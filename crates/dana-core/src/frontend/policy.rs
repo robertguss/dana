@@ -679,7 +679,7 @@ fn check_persisted_columns(
             && dest_lock
                 .keys
                 .iter()
-                .any(|k| k.contains(&f.name) && input.grain.covers(k));
+                .any(|k| k.len() == 1 && k[0] == f.name && input.grain.covers(k));
         if !col_lock.non_additive && f.grain.risk != Risk::Current && !is_unique_dest_key {
             return Err(Diagnostic::new(
                 "E0203",

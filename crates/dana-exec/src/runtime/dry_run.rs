@@ -5,7 +5,7 @@ mod render;
 
 use crate::db::DbBinding;
 use crate::formats::fs_safe::{FileIdentity, HostFs};
-use crate::formats::{ExactKeySet, StreamSinks, encode_payload_key};
+use crate::formats::{ExactKeySet, StreamSinks};
 use crate::plan::{PlanAnalysis, SqlGroup, analyze_program};
 use crate::runtime::args::{PreviewMode, RunConfig, parse_dry_run_args};
 use crate::runtime::db_session::{DbReadSessions, DbTableTarget};
@@ -18,25 +18,27 @@ use crate::runtime::{
 };
 use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
-use crate::vm::budget::{DEFAULT_MAX_MEMORY_BYTES, MemoryReservation, VmMemoryBudget, batch_bytes};
+use crate::vm::budget::{
+    DEFAULT_MAX_MEMORY_BYTES, MemoryReservation, VmMemoryBudget, batch_bytes, batches_bytes,
+};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
 use dana_core::discover::catalog::entry_tags_within_grant;
 use dana_core::frontend::{SourceBundle, check_bundle};
-use dana_core::host::lock::{ColLock, EntryLock, SchemaLock};
+use dana_core::host::lock::{EntryLock, SchemaLock};
 use dana_core::ir::integrity::job_outcome;
 use dana_core::ir::{
-    Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
-    Trust, Value, Wire,
+    Adapter, Code, Context, Destination, Grant, Program, Sink, Source, TagSet, Target, Trust,
+    Value, Wire,
 };
 use dana_core::oracle::observer::{StructurePolicy, TableVisibility, table_visibility};
 use render::{
-    HumanUpsertDiff, MAX_DIFF_SAMPLES, MAX_PREVIEW_ROWS, UpsertSample, render_human_sink_preview,
+    MAX_PREVIEW_ROWS, UpsertDiffTarget, compute_readonly_upsert_diff, render_human_sink_preview,
     render_sink_preview_bounded,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::rc::Rc;
 
@@ -169,6 +171,7 @@ struct CollectedSink {
     total_rows: usize,
     preview_rows: Vec<Vec<Value>>,
     diff_batches: Vec<ColumnBatch>,
+    _diff_mem: Option<MemoryReservation>,
 }
 
 struct DryRunHost<'a> {
@@ -195,7 +198,8 @@ struct DryRunSinkWriter {
     preview_rows: Vec<Vec<Value>>,
     diff_batches: Vec<ColumnBatch>,
     collected: Rc<RefCell<Vec<CollectedSink>>>,
-    mem: MemoryReservation,
+    keys_mem: MemoryReservation,
+    diff_mem: MemoryReservation,
 }
 
 impl LiveSinkWriter for DryRunSinkWriter {
@@ -210,13 +214,13 @@ impl LiveSinkWriter for DryRunSinkWriter {
                     .insert_batch_row_tracked(&batch.cols, key_indices, row)
                 {
                     None => return Err(VmError::Code(Code::Duplicate)),
-                    Some(added) => self.mem.reserve(added)?,
+                    Some(added) => self.keys_mem.reserve(added)?,
                 }
             }
         }
         self.total_rows = self.total_rows.saturating_add(batch.len);
         if self.collect_diff_batches || self.collect_all_for_sort {
-            self.mem.reserve(batch_bytes(batch))?;
+            self.diff_mem.reserve(batch_bytes(batch))?;
             self.diff_batches.push(batch.clone());
         } else if self.preview_rows.len() < MAX_PREVIEW_ROWS {
             let need = MAX_PREVIEW_ROWS - self.preview_rows.len();
@@ -239,6 +243,7 @@ impl LiveSinkWriter for DryRunSinkWriter {
             slot.total_rows = self.total_rows;
             slot.preview_rows = std::mem::take(&mut self.preview_rows);
             slot.diff_batches = std::mem::take(&mut self.diff_batches);
+            slot._diff_mem = Some(self.diff_mem);
         }
         Ok(())
     }
@@ -395,8 +400,21 @@ fn execute_dry_run_live(
     let mut out = String::new();
     for (si, sink) in program.sinks.iter().enumerate() {
         let slot = &collected_ref[si];
-        let full_rows =
-            (!slot.diff_batches.is_empty()).then(|| batches_to_rows(&slot.diff_batches));
+        let mut rows_mem = host.budget.reservation();
+        let full_rows = if !slot.diff_batches.is_empty() {
+            rows_mem
+                .reserve(batches_bytes(&slot.diff_batches))
+                .map_err(|e| {
+                    if has_secret_data {
+                        "dry-run failed [stage=diff code=host]".to_owned()
+                    } else {
+                        e.into_message()
+                    }
+                })?;
+            Some(batches_to_rows(&slot.diff_batches))
+        } else {
+            None
+        };
         let diff = if let Destination::DbUpsert(conn, table, keys) = &sink.ty.0 {
             let (binding, _) = host
                 .db_resolved
@@ -420,13 +438,19 @@ fn execute_dry_run_live(
                 && is_upsert_diff_allowed(ctx, host.lock, sink, conn, table, preview)
             {
                 let incoming = full_rows.as_deref().unwrap_or(&[]);
+                let target = UpsertDiffTarget {
+                    db_sessions: &host.db_sessions,
+                    binding,
+                    lock: entry_lock,
+                    conn,
+                    table,
+                    sink,
+                    keys,
+                    budget: &host.budget,
+                };
                 Some(
                     compute_readonly_upsert_diff(
-                        host,
-                        conn,
-                        table,
-                        sink,
-                        keys,
+                        &target,
                         incoming,
                         preview == PreviewMode::AllowPreview,
                     )
@@ -486,112 +510,6 @@ pub fn render_sink_preview(
     diff: Option<&DryRunUpsertDiff>,
 ) -> String {
     render_sink_preview_bounded(sink, rows, rows.len(), clearance, diff)
-}
-
-fn compute_readonly_upsert_diff(
-    host: &DryRunHost<'_>,
-    conn: &str,
-    table: &str,
-    sink: &Sink,
-    keys: &[String],
-    incoming: &[Vec<Value>],
-    collect_samples: bool,
-) -> Result<HumanUpsertDiff, String> {
-    let (binding, _) = host
-        .db_resolved
-        .get(conn)
-        .ok_or_else(|| format!("missing DB binding for '{conn}'"))?;
-    let lock = host
-        .lock
-        .and_then(|l| l.lookup_db(conn, table))
-        .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
-    let fields = &sink.ty.1.fields;
-    let key_indices: Vec<usize> = keys
-        .iter()
-        .map(|k| {
-            fields
-                .iter()
-                .position(|f| f.name == *k)
-                .ok_or_else(|| format!("db_upsert key '{k}' missing from sink"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut seen_incoming = ExactKeySet::new();
-    for r in incoming {
-        if !seen_incoming.insert_payloads(key_indices.iter().map(|&ci| &r[ci].1)) {
-            return Err("duplicate key in db_upsert input".into());
-        }
-    }
-
-    let existing_rows = host
-        .db_sessions
-        .read_table_rows_readonly(conn, binding, table, lock, fields)?;
-    let mut existing_by_key: HashMap<Vec<u8>, Vec<Payload>> =
-        HashMap::with_capacity(existing_rows.len());
-    for er in existing_rows {
-        let mut kbuf = Vec::new();
-        for &ki in &key_indices {
-            encode_payload_key(&er[ki], &mut kbuf);
-        }
-        if existing_by_key.insert(kbuf, er).is_some() {
-            return Err(format!(
-                "duplicate key in target database table '{conn}.{table}'"
-            ));
-        }
-    }
-
-    let mut inserts = 0usize;
-    let mut updates = 0usize;
-    let mut unchanged = 0usize;
-    let mut samples = Vec::new();
-    let mut kbuf = Vec::new();
-    for r in incoming {
-        kbuf.clear();
-        for &ki in &key_indices {
-            encode_payload_key(&r[ki].1, &mut kbuf);
-        }
-        match existing_by_key.get(&kbuf) {
-            None => {
-                inserts += 1;
-                if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
-                    samples.push(UpsertSample::Insert(r.clone()));
-                }
-            }
-            Some(prev) => {
-                let same = prev.len() == r.len() && prev.iter().zip(r).all(|(a, b)| a == &b.1);
-                if same {
-                    unchanged += 1;
-                } else {
-                    updates += 1;
-                    if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
-                        samples.push(UpsertSample::Update {
-                            before: prev.clone(),
-                            after: r.clone(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let before_trust: Vec<Trust> = fields
-        .iter()
-        .map(|f| {
-            lock.col(&f.name)
-                .map_or(Trust::Untrusted, ColLock::effective_trust)
-                .max(f.label.trust)
-        })
-        .collect();
-
-    Ok(HumanUpsertDiff {
-        summary: DryRunUpsertDiff {
-            inserts,
-            updates,
-            unchanged,
-        },
-        samples,
-        before_trust,
-    })
 }
 
 impl LiveHost for DryRunHost<'_> {
@@ -718,7 +636,8 @@ impl LiveHost for DryRunHost<'_> {
             preview_rows: Vec::new(),
             diff_batches: Vec::new(),
             collected: Rc::clone(&self.collected),
-            mem: self.budget.reservation(),
+            keys_mem: self.budget.reservation(),
+            diff_mem: self.budget.reservation(),
         }))
     }
 

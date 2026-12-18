@@ -349,16 +349,8 @@ impl RuntimeSinkWriter {
                 let host = ctx
                     .fs_host
                     .ok_or_else(|| VmError::Host("missing --root directory".into()))?;
-                open_file_writer(
-                    rel,
-                    *private,
-                    *sanitize,
-                    fields,
-                    host,
-                    ctx.parquet_compression,
-                    &ctx.pending,
-                )
-                .map_err(VmError::Host)?
+                open_file_writer(rel, *private, *sanitize, fields, host, ctx)
+                    .map_err(VmError::Host)?
             }
             Destination::DbUpsert(_, table, keys) => {
                 let (binding, lock) = db_resolved.ok_or_else(|| {
@@ -462,13 +454,12 @@ fn open_file_writer(
     sanitize_formulas: bool,
     fields: Vec<Field>,
     fs_host: &HostFs,
-    parquet_compression: ParquetCompression,
-    pending: &Rc<RefCell<PendingCommits>>,
+    ctx: &SinkOpenCtx<'_>,
 ) -> Result<SinkTargetWriter, String> {
     let (fmt, comp) = detect_file_format(rel)?;
     let staged = fs_host.stage_write(rel, private)?;
     let (file, tmp_path, final_path, priv_flag) = staged.into_inner_writer()?;
-    pending.borrow_mut().register_tmp(tmp_path.clone());
+    ctx.pending.borrow_mut().register_tmp(tmp_path.clone());
 
     let encoder = match fmt {
         FileFormat::Csv | FileFormat::Tsv => {
@@ -509,8 +500,13 @@ fn open_file_writer(
                 return Err(format!("Parquet output uses internal compression: '{rel}'"));
             }
             let bw = BufWriter::with_capacity(64 * 1024, file);
-            let pw = ParquetWriter::new(bw, fields.clone(), parquet_compression)
-                .map_err(|e| format!("failed to initialize Parquet writer for '{rel}': {e}"))?;
+            let pw = ParquetWriter::new_budgeted(
+                bw,
+                fields.clone(),
+                ctx.parquet_compression,
+                &ctx.budget,
+            )
+            .map_err(|e| format!("failed to initialize Parquet writer for '{rel}': {e}"))?;
             FileEncoderState::Parquet { writer: pw }
         }
     };

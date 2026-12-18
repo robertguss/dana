@@ -170,7 +170,7 @@ pub fn run_infer_schema(cfg: &InferSchemaConfig) -> Result<String, String> {
                     scrub_token(path)
                 )
             })?;
-            if !entry_tags_within_grant(entry, grant) {
+            if !entry_tags_within_grant(entry, &grant) {
                 return Err(
                     "denied: locked confidentiality floor exceeds policy read grant".into(),
                 );

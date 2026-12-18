@@ -327,6 +327,50 @@ fn phase3b_validate_pattern_trust_discharge_and_rejection_parity() -> TestResult
     }
     assert!(pattern::valid_pattern("(a+)+b"));
     assert!(!pattern::match_pattern("(a+)+b", &"a".repeat(5_000)));
+
+    for nested_empty in [
+        "((((()){64}){64}){64}){64}",
+        "((((a{0}){64}){64}){64}){64}",
+        "((((|){64}){64}){64}){64}",
+    ] {
+        assert!(
+            pattern::valid_pattern(nested_empty),
+            "nested empty pattern should normalize cleanly: {nested_empty}"
+        );
+        assert!(pattern::match_pattern(nested_empty, ""));
+        assert!(!pattern::match_pattern(nested_empty, "a"));
+    }
+
+    let mut nested_req = base_request()?;
+    nested_req.program.sources = r.program.sources.clone();
+    nested_req.program.plans = vec![Plan(t0.clone(), Op::Read(0, Arm::Ok))];
+    nested_req.context.grants = r.context.grants.clone();
+    let nested_e = make_un(
+        &t0.fields,
+        Unary::ValidatePattern("((((()){64}){64}){64}){64}".into()),
+        field_expr(&t0.fields, "req")?,
+    );
+    let nested_p = append_plan(
+        &mut nested_req.program,
+        Some(&nested_req.context),
+        Op::Derive(0, vec![("empty_ok".into(), nested_e)]),
+    )?;
+    let empty_row = vec![
+        Value(it, Payload::Int(1)),
+        Value(tt, Payload::Text(String::new())),
+        Value(t_opt, Payload::None),
+    ];
+    nested_req.live.inputs = vec![Input::RowsInput(0, vec![Record::Row(empty_row.clone())])];
+    let mut empty_out = empty_row.clone();
+    empty_out.push(Value(tt, Payload::Text(String::new())));
+    parity(
+        &nested_req,
+        Result::Ok(
+            vec![(0, vec![empty_row]), (nested_p, vec![empty_out])],
+            vec![],
+            vec![],
+        ),
+    )?;
     Ok(())
 }
 

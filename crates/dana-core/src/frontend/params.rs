@@ -282,13 +282,13 @@ pub fn try_substitute_params(
             }
             Decl::Source(s) => {
                 if let InputSpec::File { path, .. } = &mut s.input {
-                    subst_file_path(path, bound, "E0203")?;
+                    subst_file_path(path, bound, &mut used, "E0203")?;
                 }
             }
             Decl::Pipeline(p) => subst_flow(&mut p.flow, bound, &mut used)?,
             Decl::Sink(s) => {
                 if let DestSpec::File { path, .. } = &mut s.dest {
-                    subst_file_path(path, bound, "E0202")?;
+                    subst_file_path(path, bound, &mut used, "E0202")?;
                 }
                 subst_flow(&mut s.flow, bound, &mut used)?;
             }
@@ -487,6 +487,7 @@ fn subst_expr(
 fn subst_file_path(
     spec: &mut FilePathSpec,
     bound: &BTreeMap<String, Value>,
+    used: &mut usize,
     code: &'static str,
 ) -> Result<(), Diagnostic> {
     if !spec.has_params() {
@@ -495,7 +496,14 @@ fn subst_file_path(
     let mut concrete = String::new();
     for part in &spec.parts {
         match part {
-            PathPart::Lit(s) => concrete.push_str(s),
+            PathPart::Lit(s) => {
+                let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                if next > MAX_PROGRAM_IR_BYTES {
+                    return Err(param_budget_err(spec.span));
+                }
+                *used = next;
+                concrete.push_str(s);
+            }
             PathPart::Param(ident) => {
                 let Some(val) = bound.get(&ident.name) else {
                     return Err(Diagnostic::new(
@@ -505,9 +513,32 @@ fn subst_file_path(
                     ));
                 };
                 let frag = match &val.1 {
-                    Payload::Text(s) => s.clone(),
-                    Payload::Int(n) => n.to_string(),
-                    Payload::Date(d) => format_date(*d),
+                    Payload::Text(s) => {
+                        let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                        if next > MAX_PROGRAM_IR_BYTES {
+                            return Err(param_budget_err(ident.span));
+                        }
+                        *used = next;
+                        s.clone()
+                    }
+                    Payload::Int(n) => {
+                        let s = n.to_string();
+                        let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                        if next > MAX_PROGRAM_IR_BYTES {
+                            return Err(param_budget_err(ident.span));
+                        }
+                        *used = next;
+                        s
+                    }
+                    Payload::Date(d) => {
+                        let s = format_date(*d);
+                        let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                        if next > MAX_PROGRAM_IR_BYTES {
+                            return Err(param_budget_err(ident.span));
+                        }
+                        *used = next;
+                        s
+                    }
                     _ => {
                         return Err(Diagnostic::new(
                             "E0102",
