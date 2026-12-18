@@ -230,11 +230,11 @@ dependencies = [
 
 [[package]]
 name = "dana-core"
-version = "0.11.0-alpha"
+version = "0.12.0-beta"
 
 [[package]]
 name = "dana-exec"
-version = "0.11.0-alpha"
+version = "0.12.0-beta"
 dependencies = [
  "dana-core",
  "flate2",

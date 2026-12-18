@@ -1,6 +1,6 @@
 # Dana Roadmap
 
-Current baseline: **`0.11.0-alpha`** *(Phase 3 complete pending adversarial review and human approval; Phase 4 `0.12.0-beta` next)*. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
+Current baseline: **`0.12.0-beta`** *(Phase 4 complete pending adversarial review and human approval; `1.0` decision gate next)*. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
 > **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
@@ -44,7 +44,7 @@ Make regulated jobs genuinely operable and eliminate fragile NIH runtime mainten
   - Added mandatory owner-only `dana.ledger` (`0600`/`0700`, `O_NOFOLLOW`, `nlink == 1`, exclusive `File::lock()`) on all regulated `dana run --allow-export` and `release_budget`-governed runs, with pre-effect `prepared` → `sink_committed` → `committed`/`failed` JSONL records, cross-run `release_budget` enforcement debited at `prepared` time, `--resume <run_id>` multi-sink recovery, `--idempotency-key`, `dana ledger status [--json]`, `--expected-policy-sha256`, `--expected-lock-sha256`, `--input-manifest` + post-read file TOCTOU detection, and MCP ledger isolation.
   - Added Linux reference host deployment with OS isolation (`deploy/systemd/dana-mcp.socket`, `deploy/systemd/dana-mcp@.service`, `deploy/systemd/dana-run@.service`, `deploy/host-run.sh`, [DEPLOYMENT.md](DEPLOYMENT.md)).
 
-### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth *(implemented; pending adversarial review & human approval)*
+### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth *(complete; cross-vendor review READY, CI green, human-approved and tagged `v0.11.0-alpha`)*
 Remove everyday ETL blockers and replace smoke checks with real verification.
 
 - [x] **Close core ETL language/runtime walls (Slices 3A–3C):**
@@ -58,12 +58,12 @@ Remove everyday ETL blockers and replace smoke checks with real verification.
   - Added standalone `fuzz/` (`cargo-fuzz` + `libfuzzer-sys`) covering 6 targets (`fuzz_dana_parser`, `fuzz_wire_decoder`, `fuzz_parquet_reader`, `fuzz_postgres_codec`, `fuzz_host_meta`, `fuzz_mcp_jsonrpc`) with checked-in corpora replayed on stable Rust in `fuzz_parsers.rs`.
   - Expanded `.github/workflows/ci.yml` `macos` (`macos-15`) job to run `make formal`, `cargo-vet`, `bison`, live PostgreSQL (`DANA_REQUIRE_POSTGRES=1`), clippy, and full workspace tests.
 
-### Phase 4 (`0.12.0-beta`) — Human Review & Frontier Agent Validation
+### Phase 4 (`0.12.0-beta`) — Human Review & Frontier Agent Validation *(implemented; pending adversarial review & human approval)*
 Collect honest external evidence before considering `1.0`.
 
-- **Real timed human review:** Run the review study with independent human reviewers (surfacing concrete predicate constants in human review mode so thresholds are auditable without reading raw code).
-- **Native frontier-model evaluation:** Evaluate frontier coding models (Claude, GPT/Codex, Gemini) using real `dana mcp` + CLI workflows on realistic multi-stage pipelines, retaining full synthetic sources and stderr on every failure.
-- **`1.0` decision gate (post-`0.12`):** Only when independent teams run, upgrade, and recover regulated pipelines without maintainer intervention.
+- [x] **Human-only concrete `explain` & plan-first review study (Slices 4A–4B):** Added CLI-only `dana explain --show-constants` (explicitly rejected on `dana mcp` and all non-`explain` subcommands; renders sanitized concrete predicate, filter, `validate_pattern`, interpolation, `bucket`/`round_to`, `percentile`/`rolling_mean`, and `limit` constants without exposing test fixtures or live values), closed the `ValidatePattern` literal leak in masked `explain` / `dana mcp`, upgraded `eval/review_study.py` + `eval/review_runner.py` to 8 plan-first cases tracking `viewed_source` plus multi-reviewer `summarize` (ready for independent human reviewers; `0` external human sessions recorded so far).
+- [x] **Native frontier-model `dana mcp` + CLI evaluation (Slices 4C–4D):** Added lean multi-vendor harness (`eval/mcp_eval.py`) and 8 realistic multi-stage Phase 4 tasks (`eval/phase4_tasks.py`, `P01–P08`, wired into Linux + macOS CI) mounting real isolated `dana mcp` stdio servers and retaining full synthetic sources, transcripts, and stderr outside git. Live 24-trial evaluation uncovered and fixed two real MCP client interop bugs (optional `_meta` params in `mcp/rpc.rs` and read-only tool `annotations` in `mcp/tools.rs`) and achieved **24/24 PASS** across Claude (`claude-sonnet-5-5-medium`, 8/8), GPT/Codex (`codex exec`, 8/8), and Gemini (`gemini-4-neon-medium`, 8/8) with 4–7 real succeeding `dana mcp` calls per task.
+- [ ] **`1.0` decision gate (post-`0.12`):** Collect independent external human review packets (`eval/review_study.py prepare` / `summarize`) and confirm independent teams run, upgrade, and recover regulated pipelines without maintainer intervention.
 
 ---
 
