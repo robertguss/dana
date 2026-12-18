@@ -1,0 +1,25 @@
+schema Person {
+  person_id: Int
+  code: Text
+  score: Decimal
+  ratio: Float
+  key(.person_id)
+}
+schema Score {
+  person_id: Int?
+  points: Int
+}
+source people = db(App, "people") as Person
+source scores = db(App, "scores") as Score
+pipeline cleaned = people.ok
+  |> derive(
+    code_ok: validate_pattern(.code, "^[A-Z]{2}-[0-9]{4}$"),
+    score_int: to_int(.score),
+    ratio_int: to_int(.ratio),
+    score_flt: to_float(.score),
+    id_flt: to_float(.person_id)
+  )
+  |> join_many(scores.ok, on: .person_id)
+  |> group_by(.person_id)
+  |> summarize(total: sum(.points), n: count())
+sink out = db_upsert(App, "people_summary", key: .person_id, allows: []) from cleaned

@@ -187,7 +187,7 @@ pub enum Gen {
     Coarsened,
     Rounded,
 }
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Unary {
     Neg,
     Not,
@@ -207,7 +207,10 @@ pub enum Unary {
     Floor,
     Ceil,
     ValidateToken,
+    ValidatePattern(String),
     ToDecimal,
+    ToInt,
+    ToFloat,
     TryParseInt,
     TryParseDecimal,
     TryParseFloat,
@@ -216,7 +219,10 @@ pub enum Unary {
     TryParseTimestamp,
 }
 impl Unary {
-    pub const fn is_try_parse(self) -> bool {
+    pub fn is_validation(&self) -> bool {
+        matches!(self, Self::ValidateToken | Self::ValidatePattern(_))
+    }
+    pub fn is_try_parse(&self) -> bool {
         matches!(
             self,
             Self::TryParseInt
@@ -227,12 +233,13 @@ impl Unary {
                 | Self::TryParseTimestamp
         )
     }
-    pub const fn is_arith_fallible(self, base: Base) -> bool {
+    pub fn is_arith_fallible(&self, base: Base) -> bool {
         matches!(
             (self, base),
             (Self::Neg, Base::Int | Base::Duration)
                 | (Self::Abs, Base::Int)
                 | (Self::Floor | Self::Ceil, Base::Decimal)
+                | (Self::ToInt, Base::Decimal | Base::Float)
         )
     }
 }
@@ -435,6 +442,7 @@ pub mod expr;
 pub mod fixtures;
 pub mod grain;
 pub mod integrity;
+pub mod pattern;
 pub mod plan;
 pub mod privacy;
 pub mod release;

@@ -233,11 +233,11 @@ def exprValidations (path : List Nat) (row : List (String × Value)) (e : Expr) 
       | _ => exprValidations (path ++ [0]) row c
     | .un op x =>
       let prior := exprValidations (path ++ [0]) row x
-      if op == .validateToken then
+      if isValidation op then
         match evalExpr row x with
         | .error _ => prior
         | .ok v =>
-          match unary .validateToken v.payload with
+          match unary op v.payload with
           | .ok (.text s) => prior ++ [(path,.ok (.text s))]
           | .error code => prior ++ [(path,.error code)]
           | _ => prior

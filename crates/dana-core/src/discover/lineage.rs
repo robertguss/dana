@@ -449,6 +449,14 @@ fn collect_expr_refs_and_transforms(
                             approved_tags: Vec::new(),
                         });
                     }
+                    Unary::ValidatePattern(_) => {
+                        transforms.insert(TransformEntry {
+                            plan: plan_idx,
+                            kind: "validate_pattern",
+                            detail: String::new(),
+                            approved_tags: Vec::new(),
+                        });
+                    }
                     Unary::Coarsen => {
                         transforms.insert(TransformEntry {
                             plan: plan_idx,
@@ -461,7 +469,7 @@ fn collect_expr_refs_and_transforms(
                         transforms.insert(TransformEntry {
                             plan: plan_idx,
                             kind: "try_parse",
-                            detail: try_parse_name(*op).to_owned(),
+                            detail: try_parse_name(op).to_owned(),
                             approved_tags: Vec::new(),
                         });
                     }
@@ -473,7 +481,7 @@ fn collect_expr_refs_and_transforms(
     }
 }
 
-fn try_parse_name(op: Unary) -> &'static str {
+fn try_parse_name(op: &Unary) -> &'static str {
     match op {
         Unary::TryParseInt => "try_parse_int",
         Unary::TryParseDecimal => "try_parse_decimal",

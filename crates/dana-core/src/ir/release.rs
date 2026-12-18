@@ -68,6 +68,13 @@ pub(crate) fn is_certified_person_id<'a>(p: &'a Program, mut i: usize, mut n: &'
                 }
                 i = *j;
             }
+            Op::Summarize(j, ns, _) => {
+                if ns.iter().any(|x| x == n) {
+                    i = *j;
+                } else {
+                    return false;
+                }
+            }
             Op::Join(k, a, b, _) => {
                 if p.plans.get(*a).is_some_and(|q| q.0.field(n).is_ok()) {
                     i = *a;

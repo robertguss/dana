@@ -316,21 +316,108 @@ private theorem coarsen_ok {d : Int} (lo : -719162 ≤ d) (hi : d ≤ 2932896) :
     omega
   omega
 
+private theorem floatResult_small_ok {a b : Int} (hb : 0 < b.natAbs)
+    (hbound : a.natAbs / b.natAbs < 2^2000) :
+    ∃ out, floatResult a b = .ok (.float out) := by
+  unfold floatResult
+  have hbnz : (b == 0) = false := by
+    rw [beq_eq_false_iff_ne]; intro h; subst h; simp at hb
+  simp only [hbnz,Bool.false_eq_true,↓reduceIte]
+  let q0 := a.natAbs / b.natAbs
+  let shift := q0.log2 - 52
+  have hshift_lt : shift < 1948 := by
+    by_cases hq0 : q0 = 0
+    · simp [shift,hq0]
+    · have hlog : q0.log2 < 2000 := (Nat.log2_lt hq0).mpr hbound
+      omega
+  have hq0_lt : q0 < 2 ^ (shift + 53) := by
+    by_cases hq0 : q0 = 0
+    · rw [hq0]; exact Nat.two_pow_pos _
+    · have h1 : q0 < 2 ^ (q0.log2 + 1) := (Nat.log2_lt hq0).mp (Nat.lt_succ_self _)
+      have h2 : q0.log2 + 1 ≤ shift + 53 := by omega
+      exact Nat.lt_of_lt_of_le h1 (Nat.pow_le_pow_right (by decide) h2)
+  have hdiv_lt : a.natAbs / (b.natAbs * 2 ^ shift) < 2 ^ 53 := by
+    rw [← Nat.div_div_eq_div_mul]
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos shift)]
+    rw [Nat.pow_add,Nat.mul_comm] at hq0_lt
+    exact hq0_lt
+  have hm_le : (roundEven a (b * 2 ^ shift)).natAbs ≤ 2 ^ 53 := by
+    unfold roundEven
+    have hd : (b * (2 : Int) ^ shift).natAbs = b.natAbs * 2 ^ shift := by
+      rw [Int.natAbs_mul,Int.natAbs_pow]; rfl
+    rw [hd]
+    split <;> (simp; split <;> omega)
+  have hbits : shift * 2 ^ 52 + (roundEven a (b * 2 ^ shift)).natAbs < 2047 * 2 ^ 52 := by
+    have h1 : shift * 2 ^ 52 ≤ 1947 * 2 ^ 52 := Nat.mul_le_mul_right _ (by omega)
+    omega
+  have hnotge : ¬(shift * 2 ^ 52 + (roundEven a (b * 2 ^ shift)).natAbs ≥ 2047 * 2 ^ 52) := by omega
+  split
+  · rename_i hge; exact absurd hge hnotge
+  · exact ⟨_,rfl⟩
+
+private theorem float_toFloat_int_ok {n : Int} (hlo : -(2^63) ≤ n) (hhi : n < 2^63) :
+    ∃ out, floatResult (n * 2^1074) 1 = .ok (.float out) := by
+  apply floatResult_small_ok (by decide)
+  rw [Int.natAbs_mul,Int.natAbs_one,Nat.div_one,Int.natAbs_pow]
+  have h2 : (2 : Int).natAbs = 2 := rfl
+  rw [h2]
+  have hna : n.natAbs ≤ 2 ^ 63 := by omega
+  have h1 : n.natAbs * 2 ^ 1074 ≤ 2 ^ 63 * 2 ^ 1074 := Nat.mul_le_mul_right _ hna
+  rw [← Nat.pow_add] at h1
+  exact Nat.lt_of_le_of_lt h1 (Nat.pow_lt_pow_right (by decide) (by decide))
+
+private theorem float_toFloat_dec_ok {n : Int} (hb : n.natAbs < 2^127) :
+    ∃ out, floatResult (n * 2^1074) scale = .ok (.float out) := by
+  apply floatResult_small_ok (by decide)
+  rw [Int.natAbs_mul,Int.natAbs_pow]
+  have h2 : (2 : Int).natAbs = 2 := rfl
+  rw [h2]
+  have hdiv : n.natAbs * 2 ^ 1074 / scale.natAbs ≤ n.natAbs * 2 ^ 1074 := Nat.div_le_self _ _
+  have hmul : n.natAbs * 2 ^ 1074 < 2 ^ 127 * 2 ^ 1074 := Nat.mul_lt_mul_of_pos_right hb (Nat.two_pow_pos _)
+  rw [← Nat.pow_add] at hmul
+  exact Nat.lt_trans (Nat.lt_of_le_of_lt hdiv hmul) (Nat.pow_lt_pow_right (by decide) (by decide))
+
 theorem unary_non_arith_ok {op : Unary} {t out : ScalarTy} {p : Payload}
     (ht : unaryType op t = some out) (hc : conforms t p)
-    (notArith : unaryArithFallible op t.base = false) (notVal : op ≠ .validateToken) :
+    (notArith : unaryArithFallible op t.base = false) (notVal : isValidation op = false) :
     ∃ q, unary op p = .ok q := by
   cases p with
   | none => exact ⟨.none,by cases op <;> rfl⟩
-  | _ =>
-    cases op <;> cases hb : t.base <;> simp [unaryType,unaryArithFallible,hb] at ht notArith
-    all_goals try exact absurd rfl notVal
+  | int n =>
+    cases op <;> cases hb : t.base <;> simp [unaryType,unaryArithFallible,isValidation,hb] at ht notArith notVal
     all_goals simp [conforms,hb] at hc
     all_goals simp only [unary]
-    all_goals first
-      | exact ⟨_,rfl⟩
-      | (obtain ⟨w,hw⟩ := float_neg_ok hc.1; exact ⟨.float w,hw⟩)
-      | (obtain ⟨c1,c2⟩ := coarsen_ok hc.1 hc.2; simp [c1,c2])
+    · exact ⟨_,rfl⟩
+    · obtain ⟨w,hw⟩ := float_toFloat_int_ok hc.1 hc.2; exact ⟨.float w,hw⟩
+  | decimal n =>
+    cases op <;> cases hb : t.base <;> simp [unaryType,unaryArithFallible,isValidation,hb] at ht notArith notVal
+    all_goals simp [conforms,hb] at hc
+    all_goals simp only [unary]
+    · exact ⟨_,rfl⟩
+    · exact ⟨_,rfl⟩
+    · obtain ⟨w,hw⟩ := float_toFloat_dec_ok hc; exact ⟨.float w,hw⟩
+  | float b =>
+    cases op <;> cases hb : t.base <;> simp [unaryType,unaryArithFallible,isValidation,hb] at ht notArith notVal
+    all_goals simp [conforms,hb] at hc
+    all_goals simp only [unary]
+    · obtain ⟨w,hw⟩ := float_neg_ok hc.1; exact ⟨.float w,hw⟩
+    · exact ⟨_,rfl⟩
+    · exact ⟨_,rfl⟩
+    · exact ⟨_,rfl⟩
+  | date d =>
+    cases op <;> cases hb : t.base <;> simp [unaryType,unaryArithFallible,isValidation,hb] at ht notArith notVal
+    all_goals simp [conforms,hb] at hc
+    all_goals simp only [unary]
+    · obtain ⟨c1,c2⟩ := coarsen_ok hc.1 hc.2; simp [c1,c2]
+    · exact ⟨_,rfl⟩
+    · exact ⟨_,rfl⟩
+    · exact ⟨_,rfl⟩
+    · exact ⟨_,rfl⟩
+  | _ =>
+    cases op <;> cases hb : t.base <;> simp [unaryType,unaryArithFallible,isValidation,hb] at ht notArith notVal
+    all_goals simp [conforms,hb] at hc
+    all_goals simp only [unary]
+    all_goals exact ⟨_,rfl⟩
 
 theorem binary_non_arith_ok {op : Binary} {a b out : ScalarTy} {p q : Payload}
     (ht : binaryType op a b = some out) (hp : conforms a p) (hq : conforms b q)
@@ -411,11 +498,11 @@ theorem no_arith_when_false {fs r e} (h : aligned fs r) (valid : validExpr fs e 
         | ok _ => simp only [eu] at err; cases err
         | error code =>
           simp only [eu] at err; cases err
-          by_cases hv : op = .validateToken
-          · subst hv
-            cases vp : vx.payload <;> rw [vp] at eu <;> simp [unary] at eu
-            split at eu <;> cases eu
-          · obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 hna hv
+          by_cases hv : isValidation op = true
+          · cases op <;> simp [isValidation] at hv
+            all_goals cases vp : vx.payload <;> rw [vp] at eu <;> simp [unary] at eu
+            all_goals split at eu <;> cases eu
+          · obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 hna (Bool.eq_false_iff.mpr hv)
             rw [hok] at eu; cases eu
     | bucket x w => rw [exprUnvalidatedFail.eq_def] at noArith; simp at noArith
     | round x n => rw [exprUnvalidatedFail.eq_def] at noArith; simp at noArith

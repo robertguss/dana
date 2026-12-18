@@ -1,4 +1,5 @@
 import DanaCore.Parse
+import DanaCore.Pattern
 import DanaCore.Wire.Base
 
 namespace DanaCore
@@ -109,10 +110,22 @@ def unary (op : Unary) (p : Payload) : Except Code Payload :=
     | .toDecimal => match p with
       | .int n => .ok (.decimal (n*scale))
       | _ => .error .invalid
+    | .toInt => match p with
+      | .decimal n => intResult (n.tdiv scale)
+      | .float b => intResult ((floatUnits b).tdiv (2^1074))
+      | _ => .error .invalid
+    | .toFloat => match p with
+      | .int n => floatResult (n * 2^1074) 1
+      | .decimal n => floatResult (n * 2^1074) scale
+      | _ => .error .invalid
     | .validateToken => match p with
       | .text s =>
         if !s.isEmpty && s.length ≤ 64 && s.toList.all (fun c => c.isAlphanum || c == '_')
         then .ok (.text s) else .error .validation
+      | _ => .error .invalid
+    | .validatePattern pat => match p with
+      | .text s =>
+        if matchPattern pat s then .ok (.text s) else .error .validation
       | _ => .error .invalid
     | .tryParseInt => match p with | .text s => .ok (parseIntCanon s) | _ => .error .invalid
     | .tryParseDecimal => match p with | .text s => .ok (parseDecimalCanon s) | _ => .error .invalid

@@ -442,7 +442,10 @@ fn subst_expr(
                     | ExprKind::Bucket(x, _)
                     | ExprKind::Coarsen(x)
                     | ExprKind::ValidateToken(x)
+                    | ExprKind::ValidatePattern(x, _)
                     | ExprKind::ToDecimal(x)
+                    | ExprKind::ToInt(x)
+                    | ExprKind::ToFloat(x)
                     | ExprKind::TryParse(_, x)
                     | ExprKind::Un(_, x) => stack.push(Step::Visit(x.as_mut())),
                     ExprKind::If(c, a, b) => {

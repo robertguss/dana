@@ -152,17 +152,83 @@ theorem window_bound (u : Occurrence) (lineage : α → Lineage) (xs : List α)
   exact Nat.le_trans (subbag_bound u lineage (List.filter_sublist.trans
     ((List.drop_sublist _ _).trans (List.take_sublist _ _)))) (Nat.le_trans h current)
 
+theorem lookup_eq_of_payload {names : List String} {r₁ r₂ : List Value}
+    (ht : r₁.map Value.ty = r₂.map Value.ty) (n : String)
+    (hp : ((names.zip r₁).lookup n).map Value.payload = ((names.zip r₂).lookup n).map Value.payload) :
+    (names.zip r₁).lookup n = (names.zip r₂).lookup n := by
+  induction names generalizing r₁ r₂ with
+  | nil => rfl
+  | cons m ms ih =>
+    cases r₁ with
+    | nil => cases r₂ with | nil => rfl | cons _ _ => simp at ht
+    | cons v₁ vs₁ =>
+      cases r₂ with
+      | nil => simp at ht
+      | cons v₂ vs₂ =>
+        simp only [List.map_cons,List.cons.injEq] at ht
+        simp only [List.zip_cons_cons,List.lookup] at hp ⊢
+        cases hnm : (n == m) with
+        | true =>
+          simp only [hnm,Option.map_some,Option.some.injEq] at hp ⊢
+          cases v₁; cases v₂; simp at ht hp ⊢; exact ⟨ht.1,hp⟩
+        | false =>
+          simp only [hnm] at hp ⊢
+          exact ih ht.2 hp
+
+theorem lookup_none_iff_of_len {names : List String} {r₁ r₂ : List Value}
+    (hlen : r₁.length = r₂.length) (n : String) :
+    (names.zip r₁).lookup n = none ↔ (names.zip r₂).lookup n = none := by
+  induction names generalizing r₁ r₂ with
+  | nil => simp
+  | cons m ms ih =>
+    cases r₁ with
+    | nil => cases r₂ with | nil => simp | cons _ _ => simp at hlen
+    | cons v₁ vs₁ =>
+      cases r₂ with
+      | nil => simp at hlen
+      | cons v₂ vs₂ =>
+        simp only [List.length_cons,Nat.succ.injEq] at hlen
+        simp only [List.zip_cons_cons,List.lookup]
+        cases (n == m) <;> simp [ih hlen]
+
+theorem project_eq_of_payload {names ns : List String} {r₁ r₂ : List Value}
+    (ht : r₁.map Value.ty = r₂.map Value.ty)
+    (hp : (project names ns r₁).map Value.payload = (project names ns r₂).map Value.payload) :
+    project names ns r₁ = project names ns r₂ := by
+  have hlen : r₁.length = r₂.length := by simpa using congrArg List.length ht
+  induction ns with
+  | nil => rfl
+  | cons n ns ih =>
+    simp only [project,List.filterMap_cons] at hp ⊢
+    cases h1 : (names.zip r₁).lookup n with
+    | none =>
+      have h2 := (lookup_none_iff_of_len (names := names) hlen n).mp h1
+      simp only [h1,h2] at hp ⊢
+      exact ih hp
+    | some v₁ =>
+      cases h2 : (names.zip r₂).lookup n with
+      | none =>
+        have h1' := (lookup_none_iff_of_len (names := names) hlen n).mpr h2
+        rw [h1'] at h1; cases h1
+      | some v₂ =>
+        simp only [h1,h2,List.map_cons,List.cons.injEq] at hp ⊢
+        have hlk := lookup_eq_of_payload (names := names) ht n (by simp [h1,h2,hp.1])
+        rw [h1,h2,Option.some.injEq] at hlk
+        exact ⟨hlk,ih hp.2⟩
+
 theorem unique_matches (a b : TableTy) (ns : List String) (x : List Value) (ys : Rows)
+    (types : ∀ y ∈ ys, y.map Value.ty = b.fields.map Field.ty)
     (unique : keyUnique (project b.names ns) ys) :
     (ys.filter (matchesOn a.names b.names ns x)).length ≤ 1 := by
   have sub := List.filter_sublist (p := matchesOn a.names b.names ns x) (l := ys)
   have pair := unique.sublist (sub.map (project b.names ns))
   have equal : ∀ y ∈ ys.filter (matchesOn a.names b.names ns x),
-      project a.names ns x = project b.names ns y := by
+      (project a.names ns x).map Value.payload = (project b.names ns y).map Value.payload ∧
+      y.map Value.ty = b.fields.map Field.ty := by
     intro y hy
-    have h := (List.mem_filter.mp hy).2
+    obtain ⟨my,h⟩ := List.mem_filter.mp hy
     simp [matchesOn] at h
-    exact h.2
+    exact ⟨h.2,types y my⟩
   generalize ys.filter (matchesOn a.names b.names ns x) = hits at pair equal ⊢
   cases hits with
   | nil => simp
@@ -171,7 +237,9 @@ theorem unique_matches (a b : TableTy) (ns : List String) (x : List Value) (ys :
     | nil => simp
     | cons z zs =>
       have diff := (List.pairwise_cons.mp pair).1 (project b.names ns z) (by simp)
-      exact False.elim (diff ((equal y (by simp)).symm.trans (equal z (by simp))))
+      obtain ⟨py,ty⟩ := equal y (by simp)
+      obtain ⟨pz,tz⟩ := equal z (by simp)
+      exact False.elim (diff (project_eq_of_payload (ty.trans tz.symm) (py.symm.trans pz)))
 
 end DanaCore
 

@@ -76,7 +76,10 @@ instance : Wire Unary where
     | .floor => .atom "floor"
     | .ceil => .atom "ceil"
     | .validateToken => .atom "validate-token"
+    | .validatePattern pat => .seq [.atom "validate-pattern", put pat]
     | .toDecimal => .atom "to-decimal"
+    | .toInt => .atom "to-int"
+    | .toFloat => .atom "to-float"
     | .tryParseInt => .atom "try-parse-int"
     | .tryParseDecimal => .atom "try-parse-decimal"
     | .tryParseFloat => .atom "try-parse-float"
@@ -102,7 +105,10 @@ instance : Wire Unary where
     | .atom "floor" => some .floor
     | .atom "ceil" => some .ceil
     | .atom "validate-token" => some .validateToken
+    | .seq [.atom "validate-pattern", pat] => do return .validatePattern (← get pat)
     | .atom "to-decimal" => some .toDecimal
+    | .atom "to-int" => some .toInt
+    | .atom "to-float" => some .toFloat
     | .atom "try-parse-int" => some .tryParseInt
     | .atom "try-parse-decimal" => some .tryParseDecimal
     | .atom "try-parse-float" => some .tryParseFloat

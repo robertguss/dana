@@ -248,15 +248,16 @@ theorem expr_ni_conf_err (L : TagSet) {fs r₁ r₂ e}
           | error ec =>
             simp only [eu] at err₁; cases err₁
             have xl : x.label.within L = true := by
-              by_cases hfall : (op == .validateToken || unaryArithFallible op x.ty.base) = true
+              by_cases hfall : (isValidation op || unaryArithFallible op x.ty.base) = true
               · simp [annotations,exprChildren,hfall] at hann
                 obtain ⟨_,rfl,_⟩ := hann
                 simp only [label_within_join,within_bottom,Bool.and_eq_true,Bool.true_and] at lowF
                 exact lowF.2
-              · simp only [Bool.or_eq_true,beq_iff_eq,not_or] at hfall
+              · simp only [Bool.or_eq_true,not_or] at hfall
+                have hnv : isValidation op = false := Bool.eq_false_iff.mpr hfall.1
                 have hna : unaryArithFallible op x.ty.base = false := Bool.eq_false_iff.mpr hfall.2
                 have sx := safe_value (expression_sound _ _ (aligned_bindings h₁) x hsub) ex₁
-                obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 hna hfall.1
+                obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 hna hnv
                 rw [hok] at eu; cases eu
             have eqx := expr_ni_conf_val L h₁ h₂ eq hsub xl ex₁ ex₂
             subst eqx; simp only [eu]; rfl

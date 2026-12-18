@@ -97,6 +97,8 @@ impl TokenKind {
                 | Self::SuppressSmallCells
                 | Self::SuppressSmallGroups
                 | Self::ToDecimal
+                | Self::ToFloat
+                | Self::ToInt
                 | Self::Trim
                 | Self::TryParseBool
                 | Self::TryParseDate
@@ -106,6 +108,7 @@ impl TokenKind {
                 | Self::TryParseTimestamp
                 | Self::Union
                 | Self::Upper
+                | Self::ValidatePattern
                 | Self::ValidateToken
                 | Self::Values
                 | Self::Variance
@@ -133,8 +136,11 @@ impl TokenKind {
                 self,
                 Self::Bucket
                     | Self::Coarsen
+                    | Self::ValidatePattern
                     | Self::ValidateToken
                     | Self::ToDecimal
+                    | Self::ToFloat
+                    | Self::ToInt
                     | Self::TryParseBool
                     | Self::TryParseDate
                     | Self::TryParseDecimal
@@ -272,6 +278,8 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "Text" => TyText,
         "Timestamp" => TyTimestamp,
         "to_decimal" => ToDecimal,
+        "to_float" => ToFloat,
+        "to_int" => ToInt,
         "trim" => Trim,
         "true" => True,
         "try_parse_bool" => TryParseBool,
@@ -283,6 +291,7 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "union" => Union,
         "untrusted" => Untrusted,
         "upper" => Upper,
+        "validate_pattern" => ValidatePattern,
         "validate_token" => ValidateToken,
         "values" => Values,
         "variance" => Variance,

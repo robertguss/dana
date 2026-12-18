@@ -20,7 +20,7 @@ def rowOrder (names : List String) (a b : List Value) : List Order → Ordering
 
 def matchesOn (left right ns : List String) (x y : List Value) : Bool :=
   let k := project left ns x
-  !k.any (·.payload == .none) && k == project right ns y
+  !k.any (·.payload == .none) && k.map Value.payload == (project right ns y).map Value.payload
 
 def joinPartners (kind : Kind) (hits : List α) : List (Option α) :=
   match kind with

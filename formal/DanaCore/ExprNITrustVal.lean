@@ -61,40 +61,47 @@ theorem expr_ni_trust_val {fs r₁ r₂ e path v₁ v₂}
       cases ex₁ : evalExpr ((fs.map Field.name).zip r₁) x <;> simp only [ex₁] at ev₁ <;> try cases ev₁
       cases ex₂ : evalExpr ((fs.map Field.name).zip r₂) x <;> simp only [ex₂] at ev₂ <;> try cases ev₂
       rename_i vx₁ vx₂
-      by_cases hv : op = .validateToken
-      · subst hv
-        cases hnull : ty.nullable with
+      by_cases hv : isValidation op = true
+      · cases hnull : ty.nullable with
         | false =>
           have sx₁ := safe_value (expression_sound _ _ (aligned_bindings h₁) x hsub) ex₁
           have sx₂ := safe_value (expression_sound _ _ (aligned_bindings h₂) x hsub) ex₂
           have hxty : x.ty = ⟨.text,false⟩ := by
-            cases hb : x.ty.base <;> simp [termType,unaryType,hb] at hty
-            rw [hty] at hb ⊢; cases ty with | mk b n => simp at hb hnull ⊢; exact ⟨hb,hnull⟩
+            cases op <;> simp [isValidation] at hv
+            all_goals cases hb : x.ty.base <;> simp [termType,unaryType,hb] at hty
+            all_goals first | rw [hty] at hb ⊢ | (obtain ⟨_,heq⟩ := hty; rw [heq] at hb ⊢)
+            all_goals cases ty with | mk b n => simp at hb hnull ⊢; exact ⟨hb,hnull⟩
           cases vp₁ : vx₁.payload <;> (have c₁ := sx₁.2; rw [hxty,vp₁] at c₁; simp [conforms] at c₁)
           cases vp₂ : vx₂.payload <;> (have c₂ := sx₂.2; rw [hxty,vp₂] at c₂; simp [conforms] at c₂)
           rename_i s₁ s₂
-          cases eu₁ : unary .validateToken (.text s₁) <;> simp only [vp₁,eu₁] at ev₁ <;> try cases ev₁
-          cases eu₂ : unary .validateToken (.text s₂) <;> simp only [vp₂,eu₂] at ev₂ <;> try cases ev₂
-          have hs₁ : unary .validateToken (.text s₁) = .ok (.text s₁) := by
-            simp only [unary] at eu₁ ⊢; split at eu₁ <;> try cases eu₁
-            rename_i hok; simp [hok]
-          have hs₂ : unary .validateToken (.text s₂) = .ok (.text s₂) := by
-            simp only [unary] at eu₂ ⊢; split at eu₂ <;> try cases eu₂
-            rename_i hok; simp [hok]
+          cases eu₁ : unary op (.text s₁) <;> simp only [vp₁,eu₁] at ev₁ <;> try cases ev₁
+          cases eu₂ : unary op (.text s₂) <;> simp only [vp₂,eu₂] at ev₂ <;> try cases ev₂
+          have hs₁ : unary op (.text s₁) = .ok (.text s₁) := by
+            cases op <;> simp [isValidation] at hv
+            all_goals simp only [unary] at eu₁ ⊢
+            all_goals split at eu₁ <;> try cases eu₁
+            all_goals rename_i hok; simp [hok]
+          have hs₂ : unary op (.text s₂) = .ok (.text s₂) := by
+            cases op <;> simp [isValidation] at hv
+            all_goals simp only [unary] at eu₂ ⊢
+            all_goals split at eu₂ <;> try cases eu₂
+            all_goals rename_i hok; simp [hok]
           have hf := congrArg (List.filter fun pair => pair.1 == path) veq
           rw [exprValidations,exprValidations] at hf
-          simp only [beq_self_eq_true,↓reduceIte,ex₁,ex₂,vp₁,vp₂,hs₁,hs₂,List.filter_append,
+          simp only [hv,↓reduceIte,ex₁,ex₂,vp₁,vp₂,hs₁,hs₂,List.filter_append,
             filter_exact_child (exprValidations_prefix _ _ _),List.nil_append,List.filter_cons,
-            List.filter_nil,List.cons.injEq,Prod.mk.injEq,Except.ok.injEq,Payload.text.injEq] at hf
+            beq_self_eq_true,List.filter_nil,List.cons.injEq,Prod.mk.injEq,Except.ok.injEq,Payload.text.injEq] at hf
           have eqs : s₁ = s₂ := hf.1.2
           subst eqs; rw [hs₁] at eu₁; rw [hs₂] at eu₂; cases eu₁; cases eu₂; rfl
         | true =>
-          simp [annotations,exprChildren,hnull,isTryParse] at hann
+          have hntp : isTryParse op = false := by cases op <;> simp [isValidation,isTryParse] at hv ⊢
+          simp [annotations,exprChildren,hv,hnull,hntp] at hann
           obtain ⟨rfl,_,_⟩ := hann
           have xtr : x.label.trust = .trusted := by simpa using tr
           have eqx := ih x hx hsub xtr (exprVal_un_arg veq) ex₁ ex₂
           subst eqx; rw [ev₁] at ev₂; cases ev₂; rfl
-      · by_cases htp : isTryParse op = true
+      · have hnv : isValidation op = false := Bool.eq_false_iff.mpr hv
+        by_cases htp : isTryParse op = true
         · cases hnull : x.ty.nullable with
           | false =>
             cases eu₁ : unary op vx₁.payload with
@@ -105,7 +112,6 @@ theorem expr_ni_trust_val {fs r₁ r₂ e path v₁ v₂}
               | ok p₂ =>
                 simp only [eu₁,Except.map] at ev₁; cases ev₁
                 simp only [eu₂,Except.map] at ev₂; cases ev₂
-                have hnv : (op == .validateToken) = false := beq_false_of_ne hv
                 have hf := congrArg (List.filter fun pair => pair.1 == path) veq
                 rw [exprValidations,exprValidations] at hf
                 simp only [hnv,Bool.false_eq_true,↓reduceIte,htp,hnull,Bool.not_false,Bool.and_true,
@@ -114,14 +120,12 @@ theorem expr_ni_trust_val {fs r₁ r₂ e path v₁ v₂}
                   Prod.mk.injEq,Except.ok.injEq] at hf
                 rw [hf.1.2]
           | true =>
-            have hnv : (op == .validateToken) = false := beq_false_of_ne hv
             simp [annotations,exprChildren,hnv,hnull] at hann
             obtain ⟨rfl,_,_⟩ := hann
             have xtr : x.label.trust = .trusted := by simpa using tr
             have eqx := ih x hx hsub xtr (exprVal_un_arg veq) ex₁ ex₂
             subst eqx; rw [ev₁] at ev₂; cases ev₂; rfl
-        · have hnv : (op == .validateToken) = false := beq_false_of_ne hv
-          have hntp : isTryParse op = false := Bool.eq_false_iff.mpr htp
+        · have hntp : isTryParse op = false := Bool.eq_false_iff.mpr htp
           simp [annotations,exprChildren,hnv,hntp] at hann
           obtain ⟨rfl,_,_⟩ := hann
           have xtr : x.label.trust = .trusted := by simpa using tr

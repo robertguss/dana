@@ -158,10 +158,27 @@ fn write_expr_min(root: &Expr, root_min_prec: u8, out: &mut String) {
                         stack.push(Step::Visit(x, 0));
                         stack.push(Step::Raw("validate_token("));
                     }
+                    ExprKind::ValidatePattern(x, pat) => {
+                        stack.push(Step::Raw("\")"));
+                        stack.push(Step::Esc(pat));
+                        stack.push(Step::Raw(", \""));
+                        stack.push(Step::Visit(x, 0));
+                        stack.push(Step::Raw("validate_pattern("));
+                    }
                     ExprKind::ToDecimal(x) => {
                         stack.push(Step::Raw(")"));
                         stack.push(Step::Visit(x, 0));
                         stack.push(Step::Raw("to_decimal("));
+                    }
+                    ExprKind::ToInt(x) => {
+                        stack.push(Step::Raw(")"));
+                        stack.push(Step::Visit(x, 0));
+                        stack.push(Step::Raw("to_int("));
+                    }
+                    ExprKind::ToFloat(x) => {
+                        stack.push(Step::Raw(")"));
+                        stack.push(Step::Visit(x, 0));
+                        stack.push(Step::Raw("to_float("));
                     }
                     ExprKind::TryParse(base, x) => {
                         let name = match base {

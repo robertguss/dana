@@ -113,7 +113,7 @@ theorem left_inherited (u lineage kind a b ns xs ys)
   rw [left_mass]
   apply bounded_weights
   intro x _
-  exact left_copy_bound _ _ _ _ _ _ (fun y h => row_width (valid.1.2 y h)) valid.2 safe
+  exact left_copy_bound _ _ _ _ _ _ (fun y h => row_types (valid.1.2 y h)) valid.2 safe
 
 theorem right_inherited (u lineage kind a b ns xs ys)
     (valid : keyBag a xs) (safe : kind = .semi ∨ kind = .anti ∨ a.grain.covers ns) :
@@ -127,7 +127,7 @@ theorem right_inherited (u lineage kind a b ns xs ys)
   · simp [empty]
   · simp [empty]
   have key := covers_unique (fun x h => row_width (valid.1.2 x h)) valid.2 covered
-  have bound := unique_matches b a ns y.1 xs key
+  have bound := unique_matches b a ns y.1 xs (fun x h => row_types (valid.1.2 x h)) key
   cases kind <;> simp [empty] <;> exact bound
 
 end DanaCore

@@ -110,13 +110,15 @@ pub fn summary(
             generation: Gen::Raw,
         })
     }
+    let mut keys = vec![ns.to_vec()];
+    keys.extend(t.grain.keys.iter().cloned());
     let mut out = TableTy {
         fields,
         membership: axes.clone(),
         order: axes,
         grain: Grain {
-            keys: vec![ns.to_vec()],
-            singleton: ns.is_empty(),
+            keys,
+            singleton: ns.is_empty() || t.grain.singleton,
         },
         outcome,
     };

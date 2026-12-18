@@ -244,33 +244,80 @@ wire_enum!(Gen {
     atom "coarsened" => Coarsened,
     atom "rounded" => Rounded,
 });
-wire_enum!(Unary {
-    atom "neg" => Neg,
-    atom "not" => Not,
-    atom "trim" => Trim,
-    atom "lower" => Lower,
-    atom "upper" => Upper,
-    atom "len" => Len,
-    atom "empty" => Empty,
-    atom "coarsen" => Coarsen,
-    atom "year" => Year,
-    atom "month" => Month,
-    atom "day" => Day,
-    atom "hour" => Hour,
-    atom "dow" => Dow,
-    atom "to-date" => ToDate,
-    atom "abs" => Abs,
-    atom "floor" => Floor,
-    atom "ceil" => Ceil,
-    atom "validate-token" => ValidateToken,
-    atom "to-decimal" => ToDecimal,
-    atom "try-parse-int" => TryParseInt,
-    atom "try-parse-decimal" => TryParseDecimal,
-    atom "try-parse-float" => TryParseFloat,
-    atom "try-parse-bool" => TryParseBool,
-    atom "try-parse-date" => TryParseDate,
-    atom "try-parse-timestamp" => TryParseTimestamp,
-});
+impl Wire for Unary {
+    fn render(&self) -> String {
+        match self {
+            Self::Neg => "neg".into(),
+            Self::Not => "not".into(),
+            Self::Trim => "trim".into(),
+            Self::Lower => "lower".into(),
+            Self::Upper => "upper".into(),
+            Self::Len => "len".into(),
+            Self::Empty => "empty".into(),
+            Self::Coarsen => "coarsen".into(),
+            Self::Year => "year".into(),
+            Self::Month => "month".into(),
+            Self::Day => "day".into(),
+            Self::Hour => "hour".into(),
+            Self::Dow => "dow".into(),
+            Self::ToDate => "to-date".into(),
+            Self::Abs => "abs".into(),
+            Self::Floor => "floor".into(),
+            Self::Ceil => "ceil".into(),
+            Self::ValidateToken => "validate-token".into(),
+            Self::ValidatePattern(pat) => list(vec!["validate-pattern".into(), pat.render()]),
+            Self::ToDecimal => "to-decimal".into(),
+            Self::ToInt => "to-int".into(),
+            Self::ToFloat => "to-float".into(),
+            Self::TryParseInt => "try-parse-int".into(),
+            Self::TryParseDecimal => "try-parse-decimal".into(),
+            Self::TryParseFloat => "try-parse-float".into(),
+            Self::TryParseBool => "try-parse-bool".into(),
+            Self::TryParseDate => "try-parse-date".into(),
+            Self::TryParseTimestamp => "try-parse-timestamp".into(),
+        }
+    }
+
+    fn read(r: &mut Reader) -> Parsed<Self> {
+        if r.peek() == Some(&Token::Open) {
+            r.open()?;
+            r.tag("validate-pattern")?;
+            let pat = r.read()?;
+            r.close()?;
+            return Ok(Self::ValidatePattern(pat));
+        }
+        Ok(match r.atom()?.as_str() {
+            "neg" => Self::Neg,
+            "not" => Self::Not,
+            "trim" => Self::Trim,
+            "lower" => Self::Lower,
+            "upper" => Self::Upper,
+            "len" => Self::Len,
+            "empty" => Self::Empty,
+            "coarsen" => Self::Coarsen,
+            "year" => Self::Year,
+            "month" => Self::Month,
+            "day" => Self::Day,
+            "hour" => Self::Hour,
+            "dow" => Self::Dow,
+            "to-date" => Self::ToDate,
+            "abs" => Self::Abs,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "validate-token" => Self::ValidateToken,
+            "to-decimal" => Self::ToDecimal,
+            "to-int" => Self::ToInt,
+            "to-float" => Self::ToFloat,
+            "try-parse-int" => Self::TryParseInt,
+            "try-parse-decimal" => Self::TryParseDecimal,
+            "try-parse-float" => Self::TryParseFloat,
+            "try-parse-bool" => Self::TryParseBool,
+            "try-parse-date" => Self::TryParseDate,
+            "try-parse-timestamp" => Self::TryParseTimestamp,
+            _ => return Err(Code::Invalid),
+        })
+    }
+}
 
 wire_enum!(Binary {
     atom "mul" => Mul,

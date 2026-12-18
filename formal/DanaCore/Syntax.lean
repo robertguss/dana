@@ -51,7 +51,10 @@ inductive Unary where
   | floor
   | ceil
   | validateToken
+  | validatePattern (pattern : String)
   | toDecimal
+  | toInt
+  | toFloat
   | tryParseInt
   | tryParseDecimal
   | tryParseFloat

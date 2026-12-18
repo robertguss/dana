@@ -209,7 +209,7 @@ theorem exprVal_un_arg {path r₁ r₂ ty l f g op x}
       | error _ => exact filter_prefix_self (exprValidations_prefix _ _ _)
       | ok vx =>
         dsimp only
-        cases unary .validateToken vx.payload with
+        cases unary op vx.payload with
         | error _ => rw [List.filter_append,filter_prefix_self (exprValidations_prefix _ _ _)]; simp [hnot]
         | ok p => cases p with
           | text _ => rw [List.filter_append,filter_prefix_self (exprValidations_prefix _ _ _)]; simp [hnot]
@@ -353,10 +353,10 @@ private theorem floatResult_ne_val (n d : Int) : floatResult n d ≠ .error .val
     · intro h; cases h
     · intro h; cases h
 
-private theorem unary_ne_val (op : Unary) (p : Payload) (ne : op ≠ .validateToken) :
+private theorem unary_ne_val (op : Unary) (p : Payload) (ne : isValidation op = false) :
     unary op p ≠ .error .validation := by
   cases op
-  all_goals try exact absurd rfl ne
+  all_goals simp [isValidation] at ne
   all_goals cases p <;> simp only [unary]
   all_goals first
     | exact intResult_ne_val _
@@ -462,11 +462,11 @@ theorem error_validation_mem {fs r e} (_h : aligned fs r) (valid : validExpr fs 
         | ok _ => simp only [eu] at err; cases err
         | error code =>
           simp only [eu] at err; cases err
-          by_cases hv : op = .validateToken
-          · subst hv; rw [exprValidations]
-            simp only [beq_self_eq_true,↓reduceIte,ex,eu]
+          by_cases hv : isValidation op = true
+          · rw [exprValidations]
+            simp only [hv,↓reduceIte,ex,eu]
             exact ⟨path,List.mem_append_right _ List.mem_cons_self⟩
-          · exact absurd eu (unary_ne_val op vx.payload hv)
+          · exact absurd eu (unary_ne_val op vx.payload (Bool.eq_false_iff.mpr hv))
     | bucket x w =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.bucket x w)) := by simp; omega
       rw [evalExpr_bucket] at err; rw [exprValidations]
@@ -624,9 +624,9 @@ theorem ne_validation_no_err {fs r e} (_h : aligned fs r) (valid : validExpr fs 
         have ix := ih x hx hsub (path ++ [0]) (by rw [ex]; intro z; cases z)
         rw [exprValidations]
         split
-        · rename_i hv; have hv' : op = .validateToken := beq_iff_eq.mp hv; subst hv'
+        · rename_i hv
           simp only [ex]
-          cases eu : unary .validateToken vx.payload with
+          cases eu : unary op vx.payload with
           | error code =>
             simp only [eu] at hne ⊢
             intro pair mem
@@ -642,7 +642,7 @@ theorem ne_validation_no_err {fs r e} (_h : aligned fs r) (valid : validExpr fs 
               · simp at h2; rw [h2]; intro eq; cases eq
             | _ => exact ix
         · rename_i hnv
-          have hnv' : op ≠ .validateToken := by simpa using hnv
+          have hnv' : isValidation op = false := Bool.eq_false_iff.mpr hnv
           split
           · simp only [ex]
             cases eu : unary op vx.payload with

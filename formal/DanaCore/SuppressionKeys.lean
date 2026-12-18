@@ -83,9 +83,8 @@ theorem summary_key_names {p j base ns aggs ctx t}
   constructor
   · apply normalized_subset
     intro k hk
-    have mem : k ∈ [ns] := (List.mem_filter.mp hk).1
-    simp at mem
-    exact mem ▸ List.Subset.refl _
+    have sub := (List.mem_filter.mp hk).2
+    exact fun m hm => List.contains_iff_mem.mp (List.all_eq_true.mp sub m hm)
   · simp only [retain,TableTy.names,List.map_append,List.map_map,Function.comp_def] at unique
     change (keys.map Field.name ++ aggs.map Prod.fst).Nodup at unique
     rw [(lookup_all _ _ _ lookup).1] at unique

@@ -570,9 +570,12 @@ pub(crate) fn check_expr_pushable(expr: &Expr, dialect: SqlDialect) -> Result<()
                     Base::Int | Base::Decimal | Base::Float => Ok(()),
                     _ => Err("unsupported negation type".to_owned()),
                 },
-                Unary::ToDecimal => Ok(()),
-                Unary::ValidateToken => Err("validate_token executes in columnar VM".to_owned()),
-                Unary::Upper
+                Unary::ToDecimal | Unary::ToFloat => Ok(()),
+                Unary::ValidateToken | Unary::ValidatePattern(_) => {
+                    Err("validation executes in columnar VM".to_owned())
+                }
+                Unary::ToInt
+                | Unary::Upper
                 | Unary::Len
                 | Unary::Year
                 | Unary::Month

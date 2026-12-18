@@ -210,13 +210,16 @@ theorem unary_sound {op t out x} (typed : unaryType op t = some out) (input : co
   | none =>
     simp [conforms] at input
     subst opt
-    cases op <;> cases b <;> simp [unaryType] at typed <;> subst out <;> simp [unary,scalarOutcome,conforms]
+    cases op <;> cases b <;> simp [unaryType] at typed
+    all_goals first | subst out | obtain ⟨_,rfl⟩ := typed
+    all_goals simp [unary,scalarOutcome,conforms]
   | int n =>
     simp [conforms] at input; obtain ⟨rfl,hlo,hhi⟩ := input
     cases op <;> simp [unaryType] at typed
     · subst out; exact int_sound (-n) opt
     · subst out; exact int_sound (if n < 0 then -n else n) opt
     · subst out; simp [unary,scalarOutcome,conforms,scale]; omega
+    · subst out; exact float_sound _ _ opt
   | decimal n =>
     simp [conforms] at input; obtain ⟨rfl,hb⟩ := input
     cases op <;> simp [unaryType] at typed
@@ -225,6 +228,8 @@ theorem unary_sound {op t out x} (typed : unaryType op t = some out) (input : co
     · simp [unary,scalarOutcome,conforms]; exact hb
     · exact decimal_sound _ opt
     · exact decimal_sound _ opt
+    · exact int_sound _ opt
+    · exact float_sound _ _ opt
   | float bits =>
     simp [conforms] at input; obtain ⟨rfl,hfin,hnz⟩ := input
     cases op <;> simp [unaryType] at typed
@@ -235,6 +240,7 @@ theorem unary_sound {op t out x} (typed : unaryType op t = some out) (input : co
       have := bits.toNat_lt; omega
     · exact ⟨rfl,floatRoundInt_sound false hfin hnz⟩
     · exact ⟨rfl,floatRoundInt_sound true hfin hnz⟩
+    · exact int_sound _ opt
   | bool bv =>
     simp [conforms] at input; subst b
     cases op <;> simp [unaryType] at typed
@@ -242,13 +248,14 @@ theorem unary_sound {op t out x} (typed : unaryType op t = some out) (input : co
   | text s =>
     simp [conforms] at input; subst b
     cases op <;> simp [unaryType] at typed
-    all_goals subst out
+    all_goals first | subst out | obtain ⟨_,rfl⟩ := typed
     all_goals simp only [unary]
     · exact rfl
     · exact rfl
     · exact rfl
     · simp [scalarOutcome,conforms]; omega
     · exact rfl
+    · split <;> simp [scalarOutcome,conforms]
     · split <;> simp [scalarOutcome,conforms]
     · exact parseIntCanon_sound s
     · exact parseDecimalCanon_sound s

@@ -110,9 +110,29 @@ theorem label_names {t : TableTy} {ns d} (ok : t.labels ns = .ok d) : ns ⊆ t.n
 theorem matched_lookup {a b : TableTy} {ns x y n}
     (left : rowConforms a x) (right : rowConforms b y) (la : ns ⊆ a.names) (lb : ns ⊆ b.names)
     (hit : matchesOn a.names b.names ns x y) (mem : n ∈ ns) :
-    (a.names.zip x).lookup n = (b.names.zip y).lookup n := by
+    ((a.names.zip x).lookup n).map Value.payload = ((b.names.zip y).lookup n).map Value.payload := by
   simp [matchesOn] at hit
-  rw [← lookup_project (row_width left) la mem,← lookup_project (row_width right) lb mem,hit.2]
+  have ha := lookup_project (row_width left) la mem
+  have hb := lookup_project (row_width right) lb mem
+  rw [← ha,← hb]
+  have hzip : (ns.zip (project a.names ns x)).map (fun p => (p.1, p.2.payload)) =
+      (ns.zip (project b.names ns y)).map (fun p => (p.1, p.2.payload)) := by
+    have hmap : ∀ (l : List String) (vs : List Value),
+        (l.zip vs).map (fun p => (p.1, p.2.payload)) = l.zip (vs.map Value.payload) := by
+      intro l vs
+      induction l generalizing vs with
+      | nil => rfl
+      | cons m ms ih => cases vs with | nil => rfl | cons v ws => simp [ih]
+    rw [hmap,hmap,hit.2]
+  have hlk : ∀ (ps : List (String × Value)) (m : String),
+      (ps.lookup m).map Value.payload = (ps.map fun p => (p.1, p.2.payload)).lookup m := by
+    intro ps m
+    induction ps with
+    | nil => rfl
+    | cons p ps ih =>
+      simp only [List.map_cons,List.lookup]
+      cases (m == p.1) <;> simp [ih]
+  rw [hlk,hlk,hzip]
 
 theorem right_lookup {a b : TableTy} {ns x y n} (kind : Kind)
     (left : rowConforms a x) (right : rowConforms b y)
@@ -140,9 +160,11 @@ theorem right_reflect {a b : TableTy} {ns x x' y y' k l kind}
   intro n hn
   have same := (project_agree _ _ _ _ size).mp eq n (sub hn)
   by_cases mem : n ∈ ns
-  · rw [← matched_lookup hx hy la lb hit mem,← matched_lookup hx' hy' la lb hit' mem]
-    rw [joined,joined,lookup_prefix (row_width hx) (la mem),lookup_prefix (row_width hx') (la mem)] at same
-    exact same
+  · have hpay : ((b.names.zip y).lookup n).map Value.payload = ((b.names.zip y').lookup n).map Value.payload := by
+      rw [← matched_lookup hx hy la lb hit mem,← matched_lookup hx' hy' la lb hit' mem]
+      rw [joined,joined,lookup_prefix (row_width hx) (la mem),lookup_prefix (row_width hx') (la mem)] at same
+      exact congrArg (Option.map Value.payload) same
+    exact lookup_eq_of_payload ((row_types hy).trans (row_types hy').symm) n hpay
   by_cases present : n ∈ b.names
   · have rest : n ∈ extraNames b ns := by simp [extraNames,present,mem]
     rw [right_lookup kind hx hy unique rest,right_lookup kind hx' hy' unique rest] at same
@@ -222,7 +244,8 @@ theorem join_key {kind a b ns xs ys k}
     have identical := same_key_row rkey my mw same
     subst w
     simp [matchesOn] at hit hit'
-    exact ne (hit.2.trans hit'.2.symm)
+    exact ne (project_eq_of_payload ((row_types (left.2 x hx)).trans (row_types (left.2 z hz)).symm)
+      (hit.2.trans hit'.2.symm))
 
 end DanaCore
 
@@ -232,8 +255,9 @@ theorem join_grain (kind a b ns out xs ys) (checked : joinType kind a b ns = .ok
     (unique : out.names.Nodup) (left : typedBag a xs) (right : typedBag b ys)
     (ga : grainHolds a.names a.grain xs) (gb : grainHolds b.names b.grain ys) :
     grainHolds out.names out.grain (xs.flatMap (joinRow kind a b ns ys)) := by
+  have tx := fun x hx => row_types (left.2 x hx)
+  have ty := fun y hy => row_types (right.2 y hy)
   have sx := fun x hx => row_width (left.2 x hx)
-  have sy := fun y hy => row_width (right.2 y hy)
   have typed := join_schema _ _ _ _ _ _ _ checked right.1 left.2 right.2
   unfold joinType at checked
   obtain ⟨_,_,checked⟩ := ok_bind checked
@@ -242,7 +266,7 @@ theorem join_grain (kind a b ns out xs ys) (checked : joinType kind a b ns = .ok
   obtain ⟨_,_,checked⟩ := ok_bind checked
   obtain ⟨g,hg,checked⟩ := ok_bind checked
   cases checked
-  refine ⟨join_singleton kind a b ns xs ys g sx sy ga gb hg,?_⟩
+  refine ⟨join_singleton kind a b ns xs ys g tx ty ga gb hg,?_⟩
   unfold joinGrain at hg
   split at hg
   · rename_i h
@@ -267,7 +291,7 @@ theorem join_grain (kind a b ns out xs ys) (checked : joinType kind a b ns = .ok
     · split at h <;> try contradiction
       rename_i covered
       exact build (.inl ⟨k,List.Subset.refl _,ga.2 k h⟩)
-        (.inl fun x _ => left_copy_bound _ _ _ _ _ _ sy gb (.inr (.inr covered)))
+        (.inl fun x _ => left_copy_bound _ _ _ _ _ _ ty gb (.inr (.inr covered)))
     · split at h <;> try contradiction
       rename_i safe
       simp at safe

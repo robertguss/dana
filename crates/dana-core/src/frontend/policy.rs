@@ -675,7 +675,12 @@ fn check_persisted_columns(
                 ),
             ));
         }
-        if !col_lock.non_additive && f.grain.risk != Risk::Current {
+        let is_unique_dest_key = f.grain.risk == Risk::FannedOut
+            && dest_lock
+                .keys
+                .iter()
+                .any(|k| k.contains(&f.name) && input.grain.covers(k));
+        if !col_lock.non_additive && f.grain.risk != Risk::Current && !is_unique_dest_key {
             return Err(Diagnostic::new(
                 "E0203",
                 span,

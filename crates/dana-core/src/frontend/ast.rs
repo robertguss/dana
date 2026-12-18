@@ -336,7 +336,10 @@ impl Drop for Expr {
                 | ExprKind::Bucket(mut x, _)
                 | ExprKind::Coarsen(mut x)
                 | ExprKind::ValidateToken(mut x)
+                | ExprKind::ValidatePattern(mut x, _)
                 | ExprKind::ToDecimal(mut x)
+                | ExprKind::ToInt(mut x)
+                | ExprKind::ToFloat(mut x)
                 | ExprKind::TryParse(_, mut x)
                 | ExprKind::Un(_, mut x) => stack.push(take(&mut x)),
                 ExprKind::If(mut c, mut a, mut b) => {
@@ -387,7 +390,10 @@ pub enum ExprKind {
     Bucket(Box<Expr>, RawNum),
     Coarsen(Box<Expr>),
     ValidateToken(Box<Expr>),
+    ValidatePattern(Box<Expr>, String),
     ToDecimal(Box<Expr>),
+    ToInt(Box<Expr>),
+    ToFloat(Box<Expr>),
     TryParse(Base, Box<Expr>),
     Method(Box<Expr>, MethodKind),
     Un(UnOp, Box<Expr>),

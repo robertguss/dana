@@ -137,6 +137,7 @@ pub(crate) fn expr_is_total(expr: &Expr) -> bool {
                 | Unary::Dow
                 | Unary::ToDate
                 | Unary::ToDecimal
+                | Unary::ToFloat
                 | Unary::TryParseInt
                 | Unary::TryParseDecimal
                 | Unary::TryParseFloat
@@ -145,7 +146,7 @@ pub(crate) fn expr_is_total(expr: &Expr) -> bool {
                 | Unary::TryParseTimestamp => true,
                 Unary::Neg | Unary::Abs => matches!(a.ty.base, Base::Decimal | Base::Float),
                 Unary::Floor | Unary::Ceil => a.ty.base == Base::Float,
-                Unary::ValidateToken => false,
+                Unary::ToInt | Unary::ValidateToken | Unary::ValidatePattern(_) => false,
             }
         }
         Term::Bin(op, a, b) => {

@@ -75,23 +75,44 @@ end DanaCore
 
 namespace DanaCore
 
+theorem row_types {t : TableTy} {r : List Value} (h : rowConforms t r) :
+    r.map Value.ty = t.fields.map Field.ty := by
+  obtain ⟨len,all⟩ := h
+  generalize t.fields = fs at len all
+  induction fs generalizing r with
+  | nil => cases r with | nil => rfl | cons _ _ => simp at len
+  | cons f fs ih =>
+    cases r with
+    | nil => simp at len
+    | cons v vs =>
+      simp only [List.length_cons,Nat.succ.injEq] at len
+      simp only [List.map_cons,List.cons.injEq]
+      refine ⟨(all (f,v) List.mem_cons_self).1,ih len (fun p hp => all p (List.mem_cons_of_mem _ hp))⟩
+
 theorem symmetric_match (a b ns x y) :
     matchesOn a b ns x y = matchesOn b a ns y x := by
   unfold matchesOn
-  by_cases h : project a ns x = project b ns y
+  dsimp only
+  have hany : ∀ (vs : List Value), vs.any (·.payload == .none) = (vs.map Value.payload).any (· == .none) := by
+    intro vs; induction vs with | nil => rfl | cons v ws ih => simp [ih]
+  rw [hany,hany]
+  by_cases h : (project a ns x).map Value.payload = (project b ns y).map Value.payload
   · simp [h]
   · simp [beq_eq_false_iff_ne.mpr h,beq_eq_false_iff_ne.mpr (Ne.symm h)]
 
 theorem left_copy_bound (kind a b ns ys x)
-    (shape : ∀ y ∈ ys, y.length = b.names.length)
+    (types : ∀ y ∈ ys, y.map Value.ty = b.fields.map Field.ty)
     (valid : grainHolds b.names b.grain ys)
     (safe : kind = .semi ∨ kind = .anti ∨ b.grain.covers ns) :
     (joinRow kind a b ns ys x).length ≤ 1 := by
+  have shape : ∀ y ∈ ys, y.length = b.names.length := by
+    intro y hy
+    simpa [TableTy.names] using congrArg List.length (types y hy)
   rw [join_multiplicity]
   rcases safe with rfl|rfl|covered
   · simp [copies]; split <;> decide
   · simp [copies]; split <;> decide
-  have bound := unique_matches a b ns x ys (covers_unique shape valid covered)
+  have bound := unique_matches a b ns x ys types (covers_unique shape valid covered)
   cases kind <;> simp [copies,Kind.outer] <;> first | omega | split <;> omega
 
 theorem index_count (rows : Rows) (start : Nat) (y : List Value × Nat) :
@@ -111,18 +132,21 @@ theorem index_count (rows : Rows) (start : Nat) (y : List Value × Nat) :
     · simpa using ih (start+1)
 
 theorem right_copy_bound (kind : Kind) (a b : TableTy) (ns) (xs ys : Rows) (y : List Value × Nat)
-    (shape : ∀ x ∈ xs, x.length = a.names.length)
+    (types : ∀ x ∈ xs, x.map Value.ty = a.fields.map Field.ty)
     (valid : grainHolds a.names a.grain xs)
     (safe : kind = .semi ∨ kind = .anti ∨ a.grain.covers ns) :
     (rightContributions kind (fun x z => matchesOn a.names b.names ns x z.1) xs
       (List.zipIdx (ys : Rows))).count y ≤ 1 := by
+  have shape : ∀ x ∈ xs, x.length = a.names.length := by
+    intro x hx
+    simpa [TableTy.names] using congrArg List.length (types x hx)
   rw [right_multiplicity]
   split
   · decide
   rename_i active
   have covered : a.grain.covers ns := by
     rcases safe with rfl|rfl|h <;> simp_all
-  have bound := unique_matches b a ns y.1 xs (covers_unique shape valid covered)
+  have bound := unique_matches b a ns y.1 xs types (covers_unique shape valid covered)
   simp only [symmetric_match a.names b.names]
   exact Nat.mul_le_mul bound (index_count _ _ _)
 
@@ -142,17 +166,19 @@ theorem inner_single_right (kind : Kind) (a b : TableTy) (ns) (xs : Rows) (y)
     cases kind <;> simp [Kind.outer,copies] at inner ordinary ⊢ <;> split <;> simp [Nat.add_comm]
 
 theorem join_singleton (kind a b ns xs ys g)
-    (leftShape : ∀ x ∈ xs, x.length = a.names.length)
-    (rightShape : ∀ y ∈ ys, y.length = b.names.length)
+    (leftTypes : ∀ x ∈ xs, x.map Value.ty = a.fields.map Field.ty)
+    (rightTypes : ∀ y ∈ ys, y.map Value.ty = b.fields.map Field.ty)
     (left : grainHolds a.names a.grain xs) (right : grainHolds b.names b.grain ys)
     (checked : joinGrain kind a b ns = .ok g) (single : g.singleton) :
     (xs.flatMap (joinRow kind a b ns ys)).length ≤ 1 := by
+  have leftShape : ∀ x ∈ xs, x.length = a.names.length := fun x hx => by
+    simpa [TableTy.names] using congrArg List.length (leftTypes x hx)
   have fromLeft (small : xs.length ≤ 1)
       (safe : kind = .semi ∨ kind = .anti ∨ b.grain.covers ns) :
       (xs.flatMap (joinRow kind a b ns ys)).length ≤ 1 := by
     match xs with
     | [] => simp
-    | [x] => simpa using left_copy_bound kind a b ns ys x rightShape right safe
+    | [x] => simpa using left_copy_bound kind a b ns ys x rightTypes right safe
     | _::_::_ => simp at small
   unfold joinGrain at checked
   split at checked
@@ -176,7 +202,7 @@ theorem join_singleton (kind a b ns xs ys g)
       simp [joinRow,joinPartners,Kind.outer,zero]
   | [y] =>
     rw [inner_single_right _ _ _ _ _ _ inner ordinary]
-    exact unique_matches _ _ _ _ _ (covers_unique leftShape left safe)
+    exact unique_matches _ _ _ _ _ leftTypes (covers_unique leftShape left safe)
   | _::_::_ => simp at small
 
 end DanaCore

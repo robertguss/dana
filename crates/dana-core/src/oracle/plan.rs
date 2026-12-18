@@ -159,7 +159,11 @@ pub fn evaluate(
                 let k = project(x, &l);
                 let mut matched = false;
                 for y in rows(*b) {
-                    if k.iter().any(|v| v.1 == Payload::None) || project(y, &r) != k {
+                    let rk = project(y, &r);
+                    if k.iter().any(|v| v.1 == Payload::None)
+                        || rk.len() != k.len()
+                        || rk.iter().zip(&k).any(|(a, b)| a.1 != b.1)
+                    {
                         continue;
                     }
                     matched = true;

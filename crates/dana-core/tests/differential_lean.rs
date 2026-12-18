@@ -580,6 +580,8 @@ mod gaps_ops;
 mod gaps_security;
 #[path = "differential_lean/grain_origins.rs"]
 mod grain_origins;
+#[path = "differential_lean/phase3_ir.rs"]
+mod phase3_ir;
 #[path = "differential_lean/release_and_authz.rs"]
 mod release_and_authz;
 #[path = "differential_lean/scalar_ops_and_parsing.rs"]

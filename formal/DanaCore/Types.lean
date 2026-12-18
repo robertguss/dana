@@ -1,4 +1,5 @@
 import DanaCore.Wire
+import DanaCore.Pattern
 
 namespace DanaCore
 
@@ -28,6 +29,10 @@ def introIndex (p : Program) (i : Nat) (arm : Arm) : Option Nat :=
 
 def numeric (b : Base) := [Base.int,.decimal,.float].contains b
 
+def isValidation : Unary → Bool
+  | .validateToken | .validatePattern _ => true
+  | _ => false
+
 def isTryParse : Unary → Bool
   | .tryParseInt | .tryParseDecimal | .tryParseFloat
   | .tryParseBool | .tryParseDate | .tryParseTimestamp => true
@@ -36,7 +41,8 @@ def isTryParse : Unary → Bool
 def unaryArithFallible (op : Unary) (b : Base) : Bool :=
   match op,b with
   | .neg,.int | .neg,.duration | .abs,.int
-  | .floor,.decimal | .ceil,.decimal => true
+  | .floor,.decimal | .ceil,.decimal
+  | .toInt,.decimal | .toInt,.float => true
   | _,_ => false
 
 def binaryArithFallible (op : Binary) : Bool :=
@@ -49,12 +55,15 @@ def unaryType (op : Unary) (t : ScalarTy) : Option ScalarTy :=
   | .floor,.decimal | .floor,.float | .ceil,.decimal | .ceil,.float
   | .not,.bool | .trim,.text | .lower,.text | .upper,.text
   | .validateToken,.text | .coarsen,.date => some t
+  | .validatePattern pat,.text => if validPattern pat then some t else none
   | .empty,.text => some ⟨.bool,t.nullable⟩
   | .len,.text | .year,.date | .year,.timestamp | .month,.date | .month,.timestamp
   | .day,.date | .day,.timestamp | .dow,.date | .dow,.timestamp
   | .hour,.timestamp => some ⟨.int,t.nullable⟩
   | .toDate,.timestamp => some ⟨.date,t.nullable⟩
   | .toDecimal,.int => some ⟨.decimal,t.nullable⟩
+  | .toInt,.decimal | .toInt,.float => some ⟨.int,t.nullable⟩
+  | .toFloat,.int | .toFloat,.decimal => some ⟨.float,t.nullable⟩
   | .tryParseInt,.text => some ⟨.int,true⟩
   | .tryParseDecimal,.text => some ⟨.decimal,true⟩
   | .tryParseFloat,.text => some ⟨.float,true⟩
@@ -175,8 +184,8 @@ def annotations (fields : List Field) (t : ScalarTy) (term : Term) (children : L
   match term with
   | .if c .. | .bin .and c _ | .bin .or c _ | .bin .default c _ => return (l,f.join c.label,g)
   | .un op x =>
-    let outL := if (op == .validateToken && !t.nullable) || (isTryParse op && !x.ty.nullable) then ⟨l.tags,x.failure.trust⟩ else l
-    let outF := if op == .validateToken || unaryArithFallible op x.ty.base then f.join l else f
+    let outL := if (isValidation op && !t.nullable) || (isTryParse op && !x.ty.nullable) then ⟨l.tags,x.failure.trust⟩ else l
+    let outF := if isValidation op || unaryArithFallible op x.ty.base then f.join l else f
     return (outL,outF,g)
   | .bucket .. | .round .. => return (l,f.join l,g)
   | .bin op _ y =>

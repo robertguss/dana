@@ -285,7 +285,10 @@ impl SqlGen {
                     Unary::Empty => Ok(format!("(({sa}) = '')")),
                     Unary::Coarsen => Ok(format!("(date_trunc('month', ({sa})::timestamp)::date)")),
                     Unary::ToDecimal => Ok(format!("(({sa})::numeric)")),
-                    Unary::ValidateToken
+                    Unary::ToFloat => Ok(format!("(({sa})::double precision)")),
+                    Unary::ToInt
+                    | Unary::ValidateToken
+                    | Unary::ValidatePattern(_)
                     | Unary::Upper
                     | Unary::Len
                     | Unary::Year

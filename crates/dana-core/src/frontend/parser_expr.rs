@@ -401,9 +401,23 @@ impl Parser {
                     span: tok.span.join(end),
                 })
             }
+            TokenKind::ValidatePattern => {
+                self.advance();
+                self.expect(&TokenKind::LParen, "'('")?;
+                let e = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "','")?;
+                let (pat, _) = self.expect_str()?;
+                let end = self.expect(&TokenKind::RParen, "')'")?.span;
+                Ok(Expr {
+                    kind: ExprKind::ValidatePattern(Box::new(e), pat),
+                    span: tok.span.join(end),
+                })
+            }
             TokenKind::Coarsen
             | TokenKind::ValidateToken
             | TokenKind::ToDecimal
+            | TokenKind::ToInt
+            | TokenKind::ToFloat
             | TokenKind::TryParseInt
             | TokenKind::TryParseDecimal
             | TokenKind::TryParseFloat
@@ -418,6 +432,8 @@ impl Parser {
                     TokenKind::Coarsen => ExprKind::Coarsen(Box::new(e)),
                     TokenKind::ValidateToken => ExprKind::ValidateToken(Box::new(e)),
                     TokenKind::ToDecimal => ExprKind::ToDecimal(Box::new(e)),
+                    TokenKind::ToInt => ExprKind::ToInt(Box::new(e)),
+                    TokenKind::ToFloat => ExprKind::ToFloat(Box::new(e)),
                     TokenKind::TryParseInt => ExprKind::TryParse(Base::Int, Box::new(e)),
                     TokenKind::TryParseDecimal => ExprKind::TryParse(Base::Decimal, Box::new(e)),
                     TokenKind::TryParseFloat => ExprKind::TryParse(Base::Float, Box::new(e)),

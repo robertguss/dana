@@ -368,7 +368,10 @@ pub(crate) fn check_expr_scope(
                 | ExprKind::Bucket(x, _)
                 | ExprKind::Coarsen(x)
                 | ExprKind::ValidateToken(x)
+                | ExprKind::ValidatePattern(x, _)
                 | ExprKind::ToDecimal(x)
+                | ExprKind::ToInt(x)
+                | ExprKind::ToFloat(x)
                 | ExprKind::TryParse(_, x)
                 | ExprKind::Un(_, x) => stack.push(ScopeStep::Expr(x)),
                 ExprKind::Method(x, m) => {
@@ -430,7 +433,10 @@ fn helper_dependencies(body: &Expr) -> Vec<&str> {
             | ExprKind::Bucket(x, _)
             | ExprKind::Coarsen(x)
             | ExprKind::ValidateToken(x)
+            | ExprKind::ValidatePattern(x, _)
             | ExprKind::ToDecimal(x)
+            | ExprKind::ToInt(x)
+            | ExprKind::ToFloat(x)
             | ExprKind::TryParse(_, x)
             | ExprKind::Un(_, x) => stack.push(x),
             ExprKind::Method(x, m) => {

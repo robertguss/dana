@@ -18,7 +18,7 @@ use budget::{LowerBudget, MAX_EXPR_DEPTH, expanded_metrics, term_literal_bytes};
 use budget::{MAX_EXPR_BYTES, MAX_EXPR_NODES, MAX_PROGRAM_IR_BYTES, MAX_PROGRAM_IR_NODES};
 use methods::{
     lower_bucket, lower_call, lower_coarsen, lower_let, lower_method, lower_to_decimal,
-    lower_try_parse, lower_validate_token,
+    lower_to_float, lower_to_int, lower_try_parse, lower_validate_pattern, lower_validate_token,
 };
 
 pub(super) enum VarScope<'a> {
@@ -379,7 +379,12 @@ fn lower_res_step(
         ExprKind::Bucket(inner, w) => lower_bucket(inner, w, env, budget),
         ExprKind::Coarsen(inner) => lower_coarsen(inner, env, budget),
         ExprKind::ValidateToken(inner) => lower_validate_token(inner, env, budget),
+        ExprKind::ValidatePattern(inner, pat) => {
+            lower_validate_pattern(inner, pat, expr.span, env, budget)
+        }
         ExprKind::ToDecimal(inner) => lower_to_decimal(inner, env, budget),
+        ExprKind::ToInt(inner) => lower_to_int(inner, env, budget),
+        ExprKind::ToFloat(inner) => lower_to_float(inner, env, budget),
         ExprKind::TryParse(base, inner) => lower_try_parse(*base, inner, env, budget),
         ExprKind::Method(recv, method) => lower_method(recv, method, env, budget),
         ExprKind::Un(UnOp::Neg, inner) => {

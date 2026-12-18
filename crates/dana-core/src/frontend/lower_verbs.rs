@@ -163,7 +163,7 @@ impl<'a> LowerState<'a> {
                             format!("unknown right join key '.{k}'"),
                         )
                     })?;
-                    if lf.ty != rf.ty {
+                    if lf.ty.base != rf.ty.base {
                         return Err(Diagnostic::new(
                             "E0102",
                             Some(span),

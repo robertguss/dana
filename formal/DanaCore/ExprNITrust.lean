@@ -111,12 +111,12 @@ theorem expr_ni_trust_arith {fs r₁ r₂ e path}
               simp [huf] at tr
               have eqx := expr_ni_trust_val h₁ h₂ eq hsub tr.2 veqx ex₁ ex₂
               subst eqx; simp only [eu]; rfl
-            · by_cases hv : op = .validateToken
-              · subst hv
-                cases vp : vx₁.payload <;> rw [vp] at eu <;> simp [unary] at eu
-                split at eu <;> cases eu
+            · by_cases hv : isValidation op = true
+              · cases op <;> simp [isValidation] at hv
+                all_goals cases vp : vx₁.payload <;> rw [vp] at eu <;> simp [unary] at eu
+                all_goals split at eu <;> cases eu
               · have sx := safe_value (expression_sound _ _ (aligned_bindings h₁) x hsub) ex₁
-                obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 (Bool.eq_false_iff.mpr huf) hv
+                obtain ⟨_,hok⟩ := unary_non_arith_ok hty sx.2 (Bool.eq_false_iff.mpr huf) (Bool.eq_false_iff.mpr hv)
                 rw [hok] at eu; cases eu
     | bucket x w =>
       have hx : sizeOf x < sizeOf (Expr.e ty l f g (.bucket x w)) := by simp; omega

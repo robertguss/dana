@@ -98,6 +98,34 @@ pub(super) fn lower_validate_token(
     Ok(make_expr(x.ty, Term::Un(Unary::ValidateToken, Box::new(x))))
 }
 
+pub(super) fn lower_validate_pattern(
+    inner: &Expr,
+    pat: &str,
+    span: Span,
+    env: LowerEnv<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let x = lower_res(inner, Some(Base::Text), env, budget)?;
+    if x.ty.base != Base::Text {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(inner.span),
+            "validate_pattern requires Text input",
+        )));
+    }
+    if !crate::ir::pattern::valid_pattern(pat) {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(span),
+            "invalid or over-budget regular pattern in validate_pattern",
+        )));
+    }
+    Ok(make_expr(
+        x.ty,
+        Term::Un(Unary::ValidatePattern(pat.to_owned()), Box::new(x)),
+    ))
+}
+
 pub(super) fn lower_to_decimal(
     inner: &Expr,
     env: LowerEnv<'_>,
@@ -117,6 +145,50 @@ pub(super) fn lower_to_decimal(
             nullable: x.ty.nullable,
         },
         Term::Un(Unary::ToDecimal, Box::new(x)),
+    ))
+}
+
+pub(super) fn lower_to_int(
+    inner: &Expr,
+    env: LowerEnv<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let x = lower_res(inner, None, env, budget)?;
+    if !matches!(x.ty.base, Base::Decimal | Base::Float) {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(inner.span),
+            "to_int requires Decimal or Float input",
+        )));
+    }
+    Ok(make_expr(
+        ScalarTy {
+            base: Base::Int,
+            nullable: x.ty.nullable,
+        },
+        Term::Un(Unary::ToInt, Box::new(x)),
+    ))
+}
+
+pub(super) fn lower_to_float(
+    inner: &Expr,
+    env: LowerEnv<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let x = lower_res(inner, None, env, budget)?;
+    if !matches!(x.ty.base, Base::Int | Base::Decimal) {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(inner.span),
+            "to_float requires Int or Decimal input",
+        )));
+    }
+    Ok(make_expr(
+        ScalarTy {
+            base: Base::Float,
+            nullable: x.ty.nullable,
+        },
+        Term::Un(Unary::ToFloat, Box::new(x)),
     ))
 }
 

@@ -145,7 +145,7 @@ fn text_slice(s: &str, start: i64, len: i64) -> String {
     s.chars().skip(skip).take(take).collect()
 }
 
-pub fn eval_unary(op: Unary, x: Payload) -> Parsed<Payload> {
+pub fn eval_unary(op: &Unary, x: Payload) -> Parsed<Payload> {
     use Payload::*;
     Ok(match (op, x) {
         (_, None) => None,
@@ -178,10 +178,32 @@ pub fn eval_unary(op: Unary, x: Payload) -> Parsed<Payload> {
         (Unary::Ceil, Decimal(i)) => Decimal(decimal_ceil(i)?),
         (Unary::Ceil, Float(f)) => return float(f64::from_bits(f).ceil()),
         (Unary::ToDecimal, Int(i)) => Decimal(i128::from(i) * SCALE),
+        (Unary::ToInt, Decimal(i)) => Int(i64::try_from(i / SCALE).map_err(|_| Code::Arithmetic)?),
+        (Unary::ToInt, Float(bits)) => {
+            let f = f64::from_bits(bits);
+            if !f.is_finite()
+                || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+            {
+                return Err(Code::Arithmetic);
+            }
+            Int(f.trunc() as i64)
+        }
+        (Unary::ToFloat, Int(i)) => return float(i as f64),
+        (Unary::ToFloat, Decimal(i)) => {
+            let s = display(&Decimal(i));
+            let f = s.parse::<f64>().map_err(|_| Code::Arithmetic)?;
+            return float(f);
+        }
         (Unary::ValidateToken, Text(s)) => {
             if !(1..=64).contains(&s.len())
                 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
+                return Err(Code::Validation);
+            }
+            Text(s)
+        }
+        (Unary::ValidatePattern(pat), Text(s)) => {
+            if !pattern::match_pattern(pat, &s) {
                 return Err(Code::Validation);
             }
             Text(s)
@@ -322,7 +344,7 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
     enum Step<'a> {
         Visit(&'a Expr),
         Choose(&'a Expr, &'a Expr),
-        Unary(Unary),
+        Unary(&'a Unary),
         Right(Binary, &'a Expr),
         Combine(Binary, Payload),
         TerMid(Ternary, &'a Expr, &'a Expr),
@@ -351,7 +373,7 @@ pub fn eval_expr(e: &Expr, fields: &[Field], row: &[Value]) -> Parsed<Value> {
                         .clone()
                 }
                 Term::If(c, a, b) => steps.extend([Step::Choose(a, b), Step::Visit(c)]),
-                Term::Un(op, a) => steps.extend([Step::Unary(*op), Step::Visit(a)]),
+                Term::Un(op, a) => steps.extend([Step::Unary(op), Step::Visit(a)]),
                 Term::Bin(op, a, b) => steps.extend([Step::Right(*op, b), Step::Visit(a)]),
                 Term::Ter(op, a, b, c) => steps.extend([Step::TerMid(*op, b, c), Step::Visit(a)]),
                 Term::Interpolate(s, parts) => match parts.first() {

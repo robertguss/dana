@@ -4,7 +4,7 @@ use super::{check::*, *};
 fn numeric(b: Base) -> bool {
     matches!(b, Base::Int | Base::Decimal | Base::Float)
 }
-fn unary(op: Unary, t: ScalarTy) -> Parsed<ScalarTy> {
+fn unary(op: &Unary, t: ScalarTy) -> Parsed<ScalarTy> {
     use Unary::*;
     let opt = t.nullable;
     Ok(match (op, t.base) {
@@ -28,6 +28,13 @@ fn unary(op: Unary, t: ScalarTy) -> Parsed<ScalarTy> {
             base: Base::Text,
             nullable: opt,
         },
+        (ValidatePattern(pat), Base::Text) => {
+            require(pattern::valid_pattern(pat))?;
+            ScalarTy {
+                base: Base::Text,
+                nullable: opt,
+            }
+        }
         (Len, Base::Text) => ScalarTy {
             base: Base::Int,
             nullable: opt,
@@ -44,6 +51,14 @@ fn unary(op: Unary, t: ScalarTy) -> Parsed<ScalarTy> {
         }
         (ToDecimal, Base::Int) => ScalarTy {
             base: Base::Decimal,
+            nullable: opt,
+        },
+        (ToInt, Base::Decimal | Base::Float) => ScalarTy {
+            base: Base::Int,
+            nullable: opt,
+        },
+        (ToFloat, Base::Int | Base::Decimal) => ScalarTy {
+            base: Base::Float,
             nullable: opt,
         },
         (TryParseInt, Base::Text) => ScalarTy::optional(Base::Int),
@@ -152,8 +167,8 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
         }
         Term::Un(op, x) => {
             let t = child(x)?;
-            fallible = *op == Unary::ValidateToken || op.is_arith_fallible(t.base);
-            unary(*op, t)?
+            fallible = op.is_validation() || op.is_arith_fallible(t.base);
+            unary(op, t)?
         }
         Term::Bin(op, x, y) => {
             let t = binary(*op, child(x)?, child(y)?)?;
@@ -193,7 +208,7 @@ fn infer(e: &Expr, fields: &[Field]) -> Parsed<(ScalarTy, Label, Label, ColGrain
         failure = failure.join(&label)
     }
     if let Term::Un(op, x) = &e.term
-        && ((*op == Unary::ValidateToken && !ty.nullable) || (op.is_try_parse() && !x.ty.nullable))
+        && ((op.is_validation() && !ty.nullable) || (op.is_try_parse() && !x.ty.nullable))
     {
         label.trust = x.failure.trust;
     }
@@ -233,7 +248,7 @@ fn rebuild<E>(
                 Box::new(args.remove(0)),
                 Box::new(args.remove(0)),
             ),
-            Term::Un(op, _) => Term::Un(*op, Box::new(args.remove(0))),
+            Term::Un(op, _) => Term::Un(op.clone(), Box::new(args.remove(0))),
             Term::Bin(op, ..) => Term::Bin(*op, Box::new(args.remove(0)), Box::new(args.remove(0))),
             Term::Ter(op, ..) => Term::Ter(
                 *op,

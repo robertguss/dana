@@ -47,7 +47,7 @@ pub fn compile_expr(e: &Expr, fields: &[Field]) -> Parsed<CompiledExpr> {
             Box::new(compile_expr(t, fields)?),
             Box::new(compile_expr(f, fields)?),
         ),
-        Term::Un(op, a) => CompiledTerm::Un(*op, Box::new(compile_expr(a, fields)?)),
+        Term::Un(op, a) => CompiledTerm::Un(op.clone(), Box::new(compile_expr(a, fields)?)),
         Term::Bin(op, a, b) => CompiledTerm::Bin(
             *op,
             Box::new(compile_expr(a, fields)?),
@@ -80,7 +80,7 @@ pub fn expr_can_error(e: &Expr) -> bool {
             expr_can_error(c) || expr_can_error(t) || expr_can_error(f)
         }
         Term::Un(op, a) => {
-            *op == Unary::ValidateToken || op.is_arith_fallible(a.ty.base) || expr_can_error(a)
+            op.is_validation() || op.is_arith_fallible(a.ty.base) || expr_can_error(a)
         }
         Term::Bin(op, a, b) => op.is_arith_fallible() || expr_can_error(a) || expr_can_error(b),
         Term::Interpolate(_, parts) => parts.iter().any(|(x, _)| expr_can_error(x)),
@@ -119,10 +119,10 @@ fn eval_term_row(term: &CompiledTerm, batch: &ColumnBatch, row: usize) -> Parsed
         }
         CompiledTerm::Un(op, a) => {
             if let CompiledTerm::Field(idx) = &a.root {
-                return eval_unary_col_fast(*op, &batch.cols[*idx], row);
+                return eval_unary_col_fast(op, &batch.cols[*idx], row);
             }
             let val = eval_term_row(&a.root, batch, row)?;
-            eval_unary(*op, val)
+            eval_unary(op, val)
         }
         CompiledTerm::Bin(op, a, b) => {
             if matches!(
@@ -169,7 +169,7 @@ fn eval_term_row(term: &CompiledTerm, batch: &ColumnBatch, row: usize) -> Parsed
     }
 }
 
-fn eval_unary_col_fast(op: Unary, col: &Column, row: usize) -> Parsed<Payload> {
+fn eval_unary_col_fast(op: &Unary, col: &Column, row: usize) -> Parsed<Payload> {
     if !col.is_valid(row) {
         return Ok(Payload::None);
     }

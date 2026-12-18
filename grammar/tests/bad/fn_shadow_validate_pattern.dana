@@ -1,0 +1,3 @@
+fn validate_pattern(s: Text) -> Text {
+    s
+}

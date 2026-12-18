@@ -9,7 +9,7 @@ fn join(kind: Kind, a: &TableTy, b: &TableTy, n: &[String]) -> Parsed<TableTy> {
         .join(&a.labels(n)?)
         .join(&b.labels(n)?);
     for k in n {
-        require(a.field(k)?.ty == b.field(k)?.ty)?
+        require(a.field(k)?.ty.base == b.field(k)?.ty.base)?
     }
     let shift = grain::next_stream(a);
     let mut t = a.clone();

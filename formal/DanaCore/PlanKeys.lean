@@ -40,7 +40,7 @@ theorem summary_keys (j ns aggs) : preservesKeys (.summarize j ns aggs) := by
   intro p i ctx t inputs bags perms macs ys _ prior typed check run
   simp only [inferRaw] at check
   obtain ⟨_,h,check⟩ := ok_bind check
-  obtain ⟨q,xs,hq,rfl,hx,tx,_⟩ := prior j _ h
+  obtain ⟨q,xs,hq,rfl,hx,tx,gx⟩ := prior j _ h
   unfold summaryType at check
   obtain ⟨_,_,check⟩ := ok_bind check
   obtain ⟨_,_,check⟩ := ok_bind check
@@ -55,7 +55,7 @@ theorem summary_keys (j ns aggs) : preservesKeys (.summarize j ns aggs) := by
   rw [names] at unique
   change grainHolds (keys.map Field.name ++ aggs.map Prod.fst) _ ys
   rw [names]
-  exact retained_group (summary_grain _ _ _ _ _ _ _ tx found unique run)
+  exact summary_grain _ _ _ _ _ _ _ tx gx found unique run
 
 theorem wider_keys (j n v cols) : preservesKeys (.wider j n v cols) := by
   intro p i ctx t inputs bags perms macs ys _ prior typed check run

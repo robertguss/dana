@@ -79,7 +79,7 @@ def joinGrain (kind : Kind) (a b : TableTy) (ns : List String) : Except Code Gra
 def joinType (kind : Kind) (a b : TableTy) (ns : List String) : Except Code TableTy := do
   require (!ns.isEmpty)
   let d := ((a.axes.join b.axes).join (← a.labels ns)).join (← b.labels ns)
-  for n in ns do require ((← a.lookup n).ty == (← b.lookup n).ty)
+  for n in ns do require ((← a.lookup n).ty.base == (← b.lookup n).ty.base)
   let t := {(a.both d) with outcome := a.outcome.join b.outcome}
   let grain ← joinGrain kind a b ns
   return {t with fields := canonicalizeFields (joinFields kind a b ns d), grain}
@@ -116,7 +116,7 @@ def summaryType (t : TableTy) (reads : List Nat) (j : Nat) (ns : List String) (a
   let outcome := aggs.foldl (fun l x =>
     let next := measureFailure l x.2.arg
     match x.2 with | .min _ | .max _ => next | _ => next.join (measureLabel d x.2.arg)) t.outcome
-  return retain ⟨fields,axis,axis,⟨[ns],ns.isEmpty⟩,outcome⟩ ns
+  return retain ⟨fields,axis,axis,⟨ns::t.grain.keys,ns.isEmpty || t.grain.singleton⟩,outcome⟩ ns
 
 def Win.arg : Win → Option Expr
   | .lag e | .lead e | .runningSum e | .rollingMean e _ => some e
@@ -189,6 +189,7 @@ def certified (p : Program) : Nat → Nat → String → Bool
       | some (.e _ _ _ _ (.field old)) => recur j old
       | _ => false
     | some (.select j ns) => ns.contains n && recur j n
+    | some (.summarize j ns _) => ns.contains n && recur j n
     | some (.drop j ns) => !ns.contains n && recur j n
     | some (.window j _ _ ws) => !ws.any (·.1 == n) && recur j n
     | some (.where j _) | some (.sort j _)
@@ -260,6 +261,7 @@ def generalized (p : Program) : Nat → Nat → String → Bool
       | some old => recur j old
       | none => !pairs.any (·.2 == n) && recur j n
     | some (.select j ns) => ns.contains n && recur j n
+    | some (.summarize j ns _) => ns.contains n && recur j n
     | some (.drop j ns) | some (.redact j ns) => !ns.contains n && recur j n
     | some (.window j _ _ ws) => !ws.any (·.1 == n) && recur j n
     | some (.pseudonymize j x ..) => x != n && recur j n
