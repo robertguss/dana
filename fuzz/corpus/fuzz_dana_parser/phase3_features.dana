@@ -1,0 +1,5 @@
+param year: Text
+schema R { id: Int, code: Text, amt: Decimal, key(.id) }
+source s = file("in/${year}.csv") as R
+pipeline p = s.ok |> derive(ok: validate_pattern(.code, "^[A-Z]{2}-[0-9]{1,4}$"), n: to_int(.amt), f: to_float(.amt))
+sink out = file("out/${year}.parquet") from p

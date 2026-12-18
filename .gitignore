@@ -2,6 +2,9 @@
 /build/
 /tmp/
 formal/.lake/
+fuzz/target/
+fuzz/artifacts/
+fuzz/Cargo.lock
 *.swp
 *.swo
 .DS_Store

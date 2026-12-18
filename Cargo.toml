@@ -2,9 +2,10 @@
 resolver = "3"
 members = ["crates/dana-core", "crates/dana-exec"]
 default-members = ["crates/dana-core", "crates/dana-exec"]
+exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.10.0-alpha"
+version = "0.11.0-alpha"
 edition = "2024"
 
 [workspace.lints.rust]

@@ -1,0 +1,57 @@
+[package]
+name = "dana-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dana-core = { path = "../crates/dana-core" }
+dana-exec = { path = "../crates/dana-exec" }
+
+[workspace]
+
+[[bin]]
+name = "fuzz_dana_parser"
+path = "fuzz_targets/fuzz_dana_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wire_decoder"
+path = "fuzz_targets/fuzz_wire_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parquet_reader"
+path = "fuzz_targets/fuzz_parquet_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_postgres_codec"
+path = "fuzz_targets/fuzz_postgres_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_host_meta"
+path = "fuzz_targets/fuzz_host_meta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mcp_jsonrpc"
+path = "fuzz_targets/fuzz_mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false

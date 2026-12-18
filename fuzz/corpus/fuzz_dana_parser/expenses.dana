@@ -1,0 +1,34 @@
+schema Expense {
+  category: Text from "Category"
+  amount: Decimal from "Amount" where .amount >= 0.00
+}
+
+source receipts = file("expenses.csv") as Expense
+
+pipeline totals = receipts.ok
+  |> group_by(.category)
+  |> summarize(total: sum(.amount))
+  |> sort(asc(.category))
+
+sink report = stdout from totals
+sink rejected = stdout from receipts.bad |> select(.line, .column, .error_kind)
+
+test "exact cents and one rejected receipt" {
+  fake_file(receipts, table {
+    | category | amount |
+    | --- | --- |
+    | "Travel" | 0.10 |
+    | "Travel" | 0.20 |
+    | "Travel" | -1.00 |
+  })
+  assert table(totals) == table {
+    | category | total |
+    | --- | --- |
+    | "Travel" | 0.30 |
+  }
+  assert table(receipts.bad) == table {
+    | line | column | error_kind |
+    | --- | --- | --- |
+    | 3 | "amount" | "constraint" |
+  }
+}

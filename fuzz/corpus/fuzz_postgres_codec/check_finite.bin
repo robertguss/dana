@@ -1,0 +1,1 @@
+CHECK (x <> 'NaN'::double precision AND x <> 'Infinity'::double precision AND x <> '-Infinity'::double precision)

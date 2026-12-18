@@ -1,0 +1,2 @@
+allow read file "in/*.csv" [pii]
+allow write file "out/*.parquet" []

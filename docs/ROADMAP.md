@@ -1,6 +1,6 @@
 # Dana Roadmap
 
-Current baseline: **`0.10.0-alpha`** *(Phase 2 complete and tagged `v0.10.0-alpha`; Phase 3 `0.11.0-alpha` in progress)*. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
+Current baseline: **`0.11.0-alpha`** *(Phase 3 complete pending adversarial review and human approval; Phase 4 `0.12.0-beta` next)*. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
 > **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
@@ -44,19 +44,19 @@ Make regulated jobs genuinely operable and eliminate fragile NIH runtime mainten
   - Added mandatory owner-only `dana.ledger` (`0600`/`0700`, `O_NOFOLLOW`, `nlink == 1`, exclusive `File::lock()`) on all regulated `dana run --allow-export` and `release_budget`-governed runs, with pre-effect `prepared` → `sink_committed` → `committed`/`failed` JSONL records, cross-run `release_budget` enforcement debited at `prepared` time, `--resume <run_id>` multi-sink recovery, `--idempotency-key`, `dana ledger status [--json]`, `--expected-policy-sha256`, `--expected-lock-sha256`, `--input-manifest` + post-read file TOCTOU detection, and MCP ledger isolation.
   - Added Linux reference host deployment with OS isolation (`deploy/systemd/dana-mcp.socket`, `deploy/systemd/dana-mcp@.service`, `deploy/systemd/dana-run@.service`, `deploy/host-run.sh`, [DEPLOYMENT.md](DEPLOYMENT.md)).
 
-### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth
+### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth *(implemented; pending adversarial review & human approval)*
 Remove everyday ETL blockers and replace smoke checks with real verification.
 
-- **Close core ETL language/runtime walls:**
-  - Safe parameterized/template file paths confined under `--root`.
-  - Numeric casts (`to_int`, `to_float`), regex or custom `validate_pattern`, nullable-compatible joins, and `db_upsert` support after `group_by(.person_id) |> summarize(...)`.
-  - Fix `fn` shadowing collision with built-in scalar names (`bucket`, `coarsen`, etc.) and `column_lineage` `SemiJoin`/`AntiJoin` attribution.
-  - Global VM memory caps/spill (joins, sorts, windows, `median`/`percentile`, key sets) and deduplicate `HashAggregateState::group_people` allocations.
-- **Formal and test depth:**
-  - Wire `formal/DanaCore/witnesses.sexpr` and `observer` into Lean differential checks.
-  - Prove unified `suppress_small_groups(drop) |> shuffle() |> public_file` confidentiality in Lean.
-  - Replace deterministic `fuzz_parsers.rs` smoke loops with coverage-guided fuzzing (`cargo-fuzz`) covering the Dana parser, wire decoder, Parquet, Postgres, `schema.lock`/`dana.policy`, and MCP JSON-RPC.
-  - Expand macOS CI (`.github/workflows/ci.yml`) to run full Rust, formal, and Postgres checks.
+- [x] **Close core ETL language/runtime walls (Slices 3A–3C):**
+  - Safe single-segment `${param}` file path templates confined under `--root` plus single-segment `*` wildcards in `dana.policy` & `schema.lock` (exact wins, ambiguous wildcards fail closed, concrete Core IR `Grant` emission).
+  - Numeric casts (`to_int`, `to_float`), bounded linear-time Thompson NFA `validate_pattern(.col, "...")` (Rust + Lean 4 lockstep), nullable-compatible joins (`T` ↔ `T?`), and `db_upsert` support after `group_by(.person_id) |> summarize(...)`.
+  - Blocked `fn` shadowing of built-in scalar names (`bucket`, `coarsen`, `to_decimal`, `to_int`, `to_float`, `validate_token`, `validate_pattern`, `try_parse_*`) and fixed `column_lineage` `SemiJoin`/`AntiJoin` attribution.
+  - Added fail-closed global VM/admission/sink memory caps (`--max-memory-mb` / `DANA_MAX_MEMORY_MB`, default 512 MiB; rejected on `dana mcp`) and per-summary `u32` `HashAggregateState::group_people` interning (no unencrypted disk spill).
+- [x] **Formal and test depth (Slices 3D–3E):**
+  - Wired all 32 `formal/DanaCore/witnesses.sexpr` pairs (`danacore witnesses` in `make formal` + `witnesses.rs`) and `observe` / `observe-released` (`--det-handle`, `--clearance`, sorted/deduped redaction tags) into Lean differential parity checks (`differential_lean/observer_parity.rs`).
+  - Proved `bag_independent_of_non_ancestor_perms`, generalized `shuffle_schedule_coupling_released`, and `coupled_released_observer_noninterference` in Lean 4 (standard axioms only), covering `suppress_small_groups(drop) |> shuffle() |> public_file`.
+  - Added standalone `fuzz/` (`cargo-fuzz` + `libfuzzer-sys`) covering 6 targets (`fuzz_dana_parser`, `fuzz_wire_decoder`, `fuzz_parquet_reader`, `fuzz_postgres_codec`, `fuzz_host_meta`, `fuzz_mcp_jsonrpc`) with checked-in corpora replayed on stable Rust in `fuzz_parsers.rs`.
+  - Expanded `.github/workflows/ci.yml` `macos` (`macos-15`) job to run `make formal`, `cargo-vet`, `bison`, live PostgreSQL (`DANA_REQUIRE_POSTGRES=1`), clippy, and full workspace tests.
 
 ### Phase 4 (`0.12.0-beta`) — Human Review & Frontier Agent Validation
 Collect honest external evidence before considering `1.0`.

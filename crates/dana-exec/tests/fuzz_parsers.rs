@@ -5,10 +5,19 @@ mod parquet_test;
 #[path = "common/temp.rs"]
 mod temp;
 
-use dana_core::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
+use dana_core::frontend::json::parse as parse_json;
+use dana_core::frontend::{check_source, format_source, parse_source};
+use dana_core::host::lock::{ColLock, DbEngine, EntryLock, NativeType, parse_lock};
+use dana_core::host::lock_fmt::format_lock;
+use dana_core::host::policy::{Policy, parse_policy};
+use dana_core::ir::pattern::{match_pattern, valid_pattern};
 use dana_core::ir::{
-    Adapter, Base, ColGrain, Column as IrColumn, Field, Gen, Grain, Label, Risk, ScalarTy, Source,
-    SourceTy, TableTy, Trust,
+    Adapter, Base, ColGrain, Column as IrColumn, Field, Gen, Grain, Label, Program, Request,
+    Result as IrResult, Risk, ScalarTy, Source, SourceTy, TableTy, Trust, decode, encode,
+};
+use dana_exec::db::postgres::admission::pg_check_proves_float_finite;
+use dana_exec::db::postgres::codec::{
+    decode_binary_numeric, decode_binary_numeric_i64, decode_pg_cell,
 };
 use dana_exec::db::sqlite::{
     SqliteConn, SqliteOpenMode, stream_sqlite_source, verify_sqlite_table_lock,
@@ -17,11 +26,18 @@ use dana_exec::formats::StreamSinks;
 use dana_exec::formats::compress::{CompressionKind, StreamDecoder};
 use dana_exec::formats::csv::stream_csv_source;
 use dana_exec::formats::json_io::{stream_json_array_source, stream_jsonl_source};
-use dana_exec::formats::parquet::reader::{parquet_bytes, read_parquet_metadata};
+use dana_exec::formats::parquet::reader::{
+    parquet_bytes, read_parquet_metadata, stream_parquet_source_budgeted,
+};
+use dana_exec::mcp::McpConfig;
+use dana_exec::mcp::rpc::serve_stdio;
 use dana_exec::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
+use dana_exec::vm::budget::VmMemoryBudget;
 use parquet_test::read_parquet_fields;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::io::{Cursor, Read};
+use std::path::PathBuf;
 
 struct Rng(u64);
 
@@ -453,6 +469,159 @@ fn fuzz_sqlite_decoder_and_corrupt_files() -> Result<(), Box<dyn Error>> {
             &source,
             &mut |_| Ok(()),
         );
+    }
+    Ok(())
+}
+
+fn corpus_files(target: &str) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("cannot resolve repo root")?;
+    let dir = repo_root.join("fuzz/corpus").join(target);
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            out.push(path);
+        }
+    }
+    out.sort();
+    if out.is_empty() {
+        return Err(format!("empty fuzz corpus directory: {}", dir.display()).into());
+    }
+    Ok(out)
+}
+
+#[test]
+fn replay_checked_in_fuzz_corpora() -> Result<(), Box<dyn Error>> {
+    for path in corpus_files("fuzz_dana_parser")? {
+        let data = std::fs::read(&path)?;
+        let _ = parse_source(&data);
+        let _ = format_source(&data);
+        let _ = check_source(&data, &Policy::default(), None);
+        if let Ok(text) = std::str::from_utf8(&data)
+            && text.len() <= 256
+            && valid_pattern(text)
+        {
+            let _ = match_pattern(text, text);
+        }
+    }
+
+    for path in corpus_files("fuzz_wire_decoder")? {
+        let data = std::fs::read(&path)?;
+        if let Ok(req) = decode::<Request>(&data) {
+            assert_eq!(decode::<Request>(&encode(&req)), Ok(req));
+        }
+        if let Ok(prog) = decode::<Program>(&data) {
+            assert_eq!(decode::<Program>(&encode(&prog)), Ok(prog));
+        }
+        if let Ok(res) = decode::<IrResult>(&data) {
+            assert_eq!(decode::<IrResult>(&encode(&res)), Ok(res));
+        }
+    }
+
+    let pq_src = fuzz_source("fuzz.parquet");
+    let csv_src = fuzz_source("fuzz.csv");
+    let jsonl_src = fuzz_source("fuzz.jsonl");
+    let json_src = fuzz_source("fuzz.json");
+    let budget = VmMemoryBudget::new(4 * 1024 * 1024);
+    for path in corpus_files("fuzz_parquet_reader")? {
+        let data = std::fs::read(&path)?;
+        let _ = read_parquet_metadata(parquet_bytes(&data));
+        let mut sinks = StreamSinks {
+            collect_ok: true,
+            collect_bad: true,
+            on_ok: &mut |_| Ok(()),
+            on_bad: &mut |_| Ok(()),
+        };
+        let _ = stream_parquet_source_budgeted(
+            parquet_bytes(&data),
+            &pq_src,
+            None,
+            Some(&budget),
+            &mut sinks,
+        );
+        let _ = stream_csv_source(
+            Cursor::new(data.as_slice()),
+            &csv_src,
+            b',',
+            DEFAULT_BATCH_SIZE,
+            &mut sinks,
+        );
+        let _ = stream_jsonl_source(
+            Cursor::new(data.as_slice()),
+            &jsonl_src,
+            DEFAULT_BATCH_SIZE,
+            &mut sinks,
+        );
+        let _ = stream_json_array_source(
+            Cursor::new(data.as_slice()),
+            &json_src,
+            DEFAULT_BATCH_SIZE,
+            &mut sinks,
+        );
+    }
+
+    const OIDS: [u32; 16] = [
+        16, 17, 20, 21, 23, 25, 700, 701, 1042, 1043, 1082, 1114, 1184, 1186, 1700, 2950,
+    ];
+    const BASES: [Base; 9] = [
+        Base::Int,
+        Base::Decimal,
+        Base::Float,
+        Base::Bool,
+        Base::Text,
+        Base::Bytes,
+        Base::Date,
+        Base::Timestamp,
+        Base::Duration,
+    ];
+    for path in corpus_files("fuzz_postgres_codec")? {
+        let data = std::fs::read(&path)?;
+        if data.len() < 2 {
+            continue;
+        }
+        let oid = OIDS[usize::from(data[0]) % OIDS.len()];
+        let base = BASES[usize::from(data[1] >> 2) % BASES.len()];
+        let nullable = (data[1] & 1) != 0;
+        let format_code = i16::from((data[1] >> 1) & 1);
+        let body = &data[2..];
+        let _ = decode_pg_cell(
+            oid,
+            format_code,
+            Some(body),
+            "c",
+            ScalarTy { base, nullable },
+        );
+        let _ = decode_binary_numeric(body);
+        let _ = decode_binary_numeric_i64(body);
+        if let Ok(expr) = std::str::from_utf8(body) {
+            let mut checks = BTreeSet::new();
+            checks.insert(expr.to_owned());
+            let _ = pg_check_proves_float_finite("x", &checks);
+        }
+    }
+
+    for path in corpus_files("fuzz_host_meta")? {
+        let data = std::fs::read(&path)?;
+        let _ = parse_policy(&data);
+        if let Ok(lock) = parse_lock(&data) {
+            let formatted = format_lock(&lock);
+            assert!(parse_lock(formatted.as_bytes()).is_ok());
+        }
+        if let Ok(text) = std::str::from_utf8(&data) {
+            let _ = parse_json(text);
+        }
+    }
+
+    let tmp = temp::TempDir::new("fuzz_mcp_replay")?;
+    let mcp_cfg = McpConfig::new(tmp.path.clone(), Policy::default(), None)?;
+    for path in corpus_files("fuzz_mcp_jsonrpc")? {
+        let data = std::fs::read(&path)?;
+        let mut out = Vec::new();
+        let _ = serve_stdio(&mcp_cfg, Cursor::new(data), &mut out);
     }
     Ok(())
 }
