@@ -19,7 +19,8 @@ use crate::runtime::{
 use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use crate::vm::budget::{
-    DEFAULT_MAX_MEMORY_BYTES, MemoryReservation, VmMemoryBudget, batch_bytes, batches_bytes,
+    DEFAULT_MAX_MEMORY_BYTES, MemoryReservation, VmMemoryBudget, batch_bytes,
+    expanded_batches_rows_bytes,
 };
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::{PushFlow, VmError};
@@ -402,15 +403,20 @@ fn execute_dry_run_live(
         let slot = &collected_ref[si];
         let mut rows_mem = host.budget.reservation();
         let full_rows = if !slot.diff_batches.is_empty() {
-            rows_mem
-                .reserve(batches_bytes(&slot.diff_batches))
-                .map_err(|e| {
-                    if has_secret_data {
-                        "dry-run failed [stage=diff code=host]".to_owned()
-                    } else {
-                        e.into_message()
-                    }
-                })?;
+            let expanded = expanded_batches_rows_bytes(&slot.diff_batches).ok_or_else(|| {
+                if has_secret_data {
+                    "dry-run failed [stage=diff code=host]".to_owned()
+                } else {
+                    "memory limit exceeded (expanded dry-run rows overflow)".to_owned()
+                }
+            })?;
+            rows_mem.reserve(expanded).map_err(|e| {
+                if has_secret_data {
+                    "dry-run failed [stage=diff code=host]".to_owned()
+                } else {
+                    e.into_message()
+                }
+            })?;
             Some(batches_to_rows(&slot.diff_batches))
         } else {
             None

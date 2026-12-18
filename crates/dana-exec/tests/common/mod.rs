@@ -176,7 +176,7 @@ pub fn generate_self_signed_cert(cert_path: &Path, key_path: &Path) -> Result<()
     let cfg_path = cert_path.with_extension("cnf");
     let cfg = "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n\n[dn]\nCN = localhost\n\n[v3_ext]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n";
     fs::write(&cfg_path, cfg).map_err(|e| format!("failed to write openssl config: {e}"))?;
-    let out = Command::new("openssl")
+    let out_res = Command::new("openssl")
         .args([
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config",
         ])
@@ -185,9 +185,9 @@ pub fn generate_self_signed_cert(cert_path: &Path, key_path: &Path) -> Result<()
         .arg(key_path)
         .arg("-out")
         .arg(cert_path)
-        .output()
-        .map_err(|e| format!("failed to run openssl: {e}"))?;
+        .output();
     let _ = fs::remove_file(&cfg_path);
+    let out = out_res.map_err(|e| format!("failed to run openssl: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "openssl cert generation failed: {}",

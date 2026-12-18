@@ -57,7 +57,7 @@ fn filter_before_sorting_or_hashing() -> Parsed<()> {
     assert_eq!(ordered_human[0], r#"(((text true) none) "[REDACTED:pii]")"#);
 
     t.membership.tags = vec!["health".into()];
-    assert_eq!(render(&t, &vec![], &vec![], true), None);
+    assert_eq!(render(&t, &[], &vec![], true), None);
     assert_eq!(render(&t, &rows, &vec![], true), None);
     Ok(())
 }

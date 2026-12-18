@@ -2,7 +2,7 @@
 
 use crate::vm::batch::{ColumnBatch, ColumnData};
 use crate::vm::stream::VmError;
-use dana_core::ir::Payload;
+use dana_core::ir::{Payload, Value};
 use std::cell::Cell;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -118,6 +118,16 @@ impl MemoryReservation {
     pub fn reserved_bytes(&self) -> usize {
         self.reserved
     }
+
+    #[must_use]
+    pub fn budget(&self) -> &VmMemoryBudget {
+        &self.budget
+    }
+
+    pub fn absorb(&mut self, mut other: Self) {
+        self.reserved = self.reserved.saturating_add(other.reserved);
+        other.reserved = 0;
+    }
 }
 
 impl Drop for MemoryReservation {
@@ -202,4 +212,38 @@ pub fn batch_bytes(batch: &ColumnBatch) -> usize {
 #[must_use]
 pub fn batches_bytes(batches: &[ColumnBatch]) -> usize {
     batches.iter().map(batch_bytes).sum()
+}
+
+#[must_use]
+pub fn expanded_batches_rows_bytes(batches: &[ColumnBatch]) -> Option<usize> {
+    let row_hdr = std::mem::size_of::<Vec<Value>>();
+    let val_sz = std::mem::size_of::<Value>();
+    let mut total = 0usize;
+    for batch in batches {
+        let per_row = batch.cols.len().checked_mul(val_sz)?.checked_add(row_hdr)?;
+        let fixed = batch.len.checked_mul(per_row)?;
+        total = total.checked_add(fixed)?;
+        for col in &batch.cols {
+            let heap = match &col.data {
+                ColumnData::Text { data, .. } | ColumnData::Bytes { data, .. } => data.len(),
+                _ => 0,
+            };
+            total = total.checked_add(heap)?;
+        }
+    }
+    Some(total)
+}
+
+#[must_use]
+pub fn value_row_bytes(row: &[Value]) -> usize {
+    std::mem::size_of::<Vec<Value>>()
+        + std::mem::size_of_val(row)
+        + row
+            .iter()
+            .map(|v| match &v.1 {
+                Payload::Text(s) => s.len(),
+                Payload::Bytes(b) => b.len(),
+                _ => 0,
+            })
+            .sum::<usize>()
 }

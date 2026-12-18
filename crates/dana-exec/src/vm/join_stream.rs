@@ -47,21 +47,23 @@ impl BatchConsumer for JoinProbeConsumer {
         let next = &mut self.next;
         let step = self.step;
         let done = &mut self.done;
-        self.index.probe_batch(
-            &batch,
-            &mut self.bb,
-            &mut self.scratch,
-            &mut |out| -> Result<PushFlow, VmError> {
+        self.index
+            .probe_batch(&batch, &mut self.bb, &mut self.scratch, &mut |out,
+                                                                        out_mem|
+             -> Result<
+                PushFlow,
+                VmError,
+            > {
                 if *done {
                     return Ok(PushFlow::Done);
                 }
                 let flow = next.push(out).map_err(|e| e.at_step(step))?;
+                drop(out_mem);
                 if flow == PushFlow::Done {
                     *done = true;
                 }
                 Ok(flow)
-            },
-        )?;
+            })?;
         Ok(if self.done {
             PushFlow::Done
         } else {
@@ -72,9 +74,13 @@ impl BatchConsumer for JoinProbeConsumer {
     fn finish(&mut self) -> Result<(), VmError> {
         if !self.done
             && let Some(rem) = self.bb.flush()
-            && self.next.push(rem).map_err(|e| e.at_step(self.step))? == PushFlow::Done
         {
-            self.done = true;
+            let rem_mem = self.scratch.take_mem(self.index.budget());
+            let flow = self.next.push(rem).map_err(|e| e.at_step(self.step))?;
+            drop(rem_mem);
+            if flow == PushFlow::Done {
+                self.done = true;
+            }
         }
         self.next.finish()
     }

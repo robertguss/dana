@@ -222,6 +222,59 @@ pub(crate) struct JoinProbeScratch {
     key_buf: Vec<u8>,
     row_buf: Vec<Payload>,
     left_row_cache: Vec<Payload>,
+    bb_mem: MemoryReservation,
+}
+
+impl JoinProbeScratch {
+    pub(crate) fn take_mem(&mut self, budget: &VmMemoryBudget) -> MemoryReservation {
+        std::mem::replace(&mut self.bb_mem, budget.reservation())
+    }
+}
+
+fn slot_bytes(ty: ScalarTy) -> usize {
+    let base = match ty.base {
+        dana_core::ir::Base::Int
+        | dana_core::ir::Base::Float
+        | dana_core::ir::Base::Timestamp
+        | dana_core::ir::Base::Duration => 8,
+        dana_core::ir::Base::Decimal => 16,
+        dana_core::ir::Base::Date => 4,
+        dana_core::ir::Base::Bool => 1,
+        dana_core::ir::Base::Text | dana_core::ir::Base::Bytes => std::mem::size_of::<usize>(),
+    };
+    base + usize::from(ty.nullable)
+}
+
+fn payloads_row_bytes(row: &[Payload], tys: &[ScalarTy]) -> usize {
+    let mut total = 0usize;
+    for (p, &ty) in row.iter().zip(tys) {
+        total = total.saturating_add(slot_bytes(ty));
+        match p {
+            Payload::Text(s) => total = total.saturating_add(s.len()),
+            Payload::Bytes(b) => total = total.saturating_add(b.len()),
+            _ => {}
+        }
+    }
+    total.max(1)
+}
+
+fn batch_row_bytes(batch: &ColumnBatch, row: usize) -> usize {
+    let mut total = 0usize;
+    for col in &batch.cols {
+        total = total.saturating_add(slot_bytes(col.ty));
+        if col.is_valid(row) {
+            match &col.data {
+                crate::vm::batch::ColumnData::Text { .. } => {
+                    total = total.saturating_add(col.data.text_at(row).map_or(0, str::len));
+                }
+                crate::vm::batch::ColumnData::Bytes { .. } => {
+                    total = total.saturating_add(col.data.bytes_at(row).map_or(0, <[u8]>::len));
+                }
+                _ => {}
+            }
+        }
+    }
+    total.max(1)
 }
 
 impl RightJoinIndex {
@@ -272,6 +325,10 @@ impl RightJoinIndex {
         })
     }
 
+    pub(crate) fn budget(&self) -> &VmMemoryBudget {
+        self._mem.budget()
+    }
+
     pub(crate) fn new_probe_builder(&self) -> BatchBuilder {
         BatchBuilder::new(self.out_tys.clone(), self.batch_size)
     }
@@ -281,16 +338,42 @@ impl RightJoinIndex {
             key_buf: Vec::with_capacity(64),
             row_buf: Vec::with_capacity(self.out_tys.len()),
             left_row_cache: Vec::with_capacity(self.left_len),
+            bb_mem: self._mem.budget().reservation(),
         }
     }
 
-    pub(crate) fn probe_batch<E, R>(
+    fn reserve_probe_row<R>(
+        &self,
+        row_bytes: usize,
+        bb: &mut BatchBuilder,
+        scratch: &mut JoinProbeScratch,
+        emit: &mut impl FnMut(ColumnBatch, MemoryReservation) -> Result<R, VmError>,
+    ) -> Result<bool, VmError>
+    where
+        R: crate::vm::stream::IntoPushFlow,
+    {
+        use crate::vm::stream::PushFlow;
+        if scratch.bb_mem.reserve(row_bytes).is_err() {
+            if !bb.is_empty()
+                && let Some(full) = bb.flush()
+            {
+                let flushed_mem = scratch.take_mem(self.budget());
+                if emit(full, flushed_mem)?.into_push_flow() == PushFlow::Done {
+                    return Ok(true);
+                }
+            }
+            scratch.bb_mem.reserve(row_bytes)?;
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn probe_batch<R>(
         &self,
         lb: &ColumnBatch,
         bb: &mut BatchBuilder,
         scratch: &mut JoinProbeScratch,
-        emit: &mut impl FnMut(ColumnBatch) -> Result<R, E>,
-    ) -> Result<(), E>
+        emit: &mut impl FnMut(ColumnBatch, MemoryReservation) -> Result<R, VmError>,
+    ) -> Result<(), VmError>
     where
         R: crate::vm::stream::IntoPushFlow,
     {
@@ -310,11 +393,19 @@ impl RightJoinIndex {
             match self.kind {
                 Kind::Semi => {
                     if matched {
+                        let rb = batch_row_bytes(lb, lr);
+                        if self.reserve_probe_row(rb, bb, scratch, emit)? {
+                            return Ok(());
+                        }
                         bb.push_batch_row(lb, lr);
                     }
                 }
                 Kind::Anti => {
                     if !matched {
+                        let rb = batch_row_bytes(lb, lr);
+                        if self.reserve_probe_row(rb, bb, scratch, emit)? {
+                            return Ok(());
+                        }
                         bb.push_batch_row(lb, lr);
                     }
                 }
@@ -334,12 +425,18 @@ impl RightJoinIndex {
                                     .row_buf
                                     .push(self.right_batches[rbi].cols[rj].get_payload(rr));
                             }
+                            let rb = payloads_row_bytes(&scratch.row_buf, &self.out_tys);
+                            if self.reserve_probe_row(rb, bb, scratch, emit)? {
+                                return Ok(());
+                            }
                             bb.push_payloads(&scratch.row_buf);
                             if bb.is_full()
                                 && let Some(full) = bb.flush()
-                                && emit(full)?.into_push_flow() == PushFlow::Done
                             {
-                                return Ok(());
+                                let flushed_mem = scratch.take_mem(self.budget());
+                                if emit(full, flushed_mem)?.into_push_flow() == PushFlow::Done {
+                                    return Ok(());
+                                }
                             }
                         }
                     } else if self.kind.outer() {
@@ -350,15 +447,21 @@ impl RightJoinIndex {
                         scratch
                             .row_buf
                             .resize(self.left_len + self.r_rest.len(), Payload::None);
+                        let rb = payloads_row_bytes(&scratch.row_buf, &self.out_tys);
+                        if self.reserve_probe_row(rb, bb, scratch, emit)? {
+                            return Ok(());
+                        }
                         bb.push_payloads(&scratch.row_buf);
                     }
                 }
             }
             if bb.is_full()
                 && let Some(full) = bb.flush()
-                && emit(full)?.into_push_flow() == PushFlow::Done
             {
-                return Ok(());
+                let flushed_mem = scratch.take_mem(self.budget());
+                if emit(full, flushed_mem)?.into_push_flow() == PushFlow::Done {
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -374,14 +477,14 @@ impl RightJoinIndex {
         let mut mem = budget.reservation();
         let mut out = Vec::new();
         for lb in left_batches {
-            self.probe_batch::<VmError, ()>(lb, &mut bb, &mut scratch, &mut |full| {
-                mem.reserve(batch_bytes(&full))?;
+            self.probe_batch::<()>(lb, &mut bb, &mut scratch, &mut |full, flushed_mem| {
+                mem.absorb(flushed_mem);
                 out.push(full);
                 Ok(())
             })?;
         }
         if let Some(rem) = bb.flush() {
-            mem.reserve(batch_bytes(&rem))?;
+            mem.absorb(scratch.take_mem(self.budget()));
             out.push(rem);
         }
         Ok(GuardedBatches::new(out, mem))

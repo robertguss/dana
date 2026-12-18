@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-use super::plan::Rows;
 use crate::ir::{sha256::sha256, *};
 
 #[must_use]
@@ -123,7 +122,7 @@ pub fn observe_cell_with(
 
 pub fn render_bag(
     t: &TableTy,
-    rows: &Rows,
+    rows: &[Vec<Value>],
     clearance: &TagSet,
     agent: bool,
 ) -> Option<Vec<String>> {
@@ -132,7 +131,7 @@ pub fn render_bag(
 
 pub fn render_bag_with(
     t: &TableTy,
-    rows: &Rows,
+    rows: &[Vec<Value>],
     clearance: &TagSet,
     agent: bool,
     handle: &dyn Fn(&[u8]) -> String,
@@ -170,13 +169,18 @@ pub fn render_bag_with(
     Some(visible)
 }
 
-pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Option<Vec<String>> {
+pub fn render(
+    t: &TableTy,
+    rows: &[Vec<Value>],
+    clearance: &TagSet,
+    agent: bool,
+) -> Option<Vec<String>> {
     render_with(t, rows, clearance, agent, &untrusted_handle)
 }
 
 pub fn render_with(
     t: &TableTy,
-    rows: &Rows,
+    rows: &[Vec<Value>],
     clearance: &TagSet,
     agent: bool,
     handle: &dyn Fn(&[u8]) -> String,

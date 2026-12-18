@@ -303,7 +303,7 @@ fn phase3b_validate_pattern_trust_discharge_and_rejection_parity() -> TestResult
         grain: t0.fields[1].grain.clone(),
         generation: Gen::Raw,
     });
-    bad_ty.outcome = untrusted;
+    bad_ty.outcome = untrusted.clone();
     invalid_pat
         .program
         .plans
@@ -371,6 +371,75 @@ fn phase3b_validate_pattern_trust_discharge_and_rejection_parity() -> TestResult
             vec![],
         ),
     )?;
+
+    let boundary_ok_pat = format!("(a{}){{64}}", "()".repeat(13));
+    let boundary_bad_pat = format!("(a{}){{64}}", "()".repeat(14));
+    assert!(pattern::valid_pattern(&boundary_ok_pat));
+    assert!(!pattern::valid_pattern(&boundary_bad_pat));
+
+    let mut b_ok = base_request()?;
+    b_ok.program.sources = r.program.sources.clone();
+    b_ok.program.plans = vec![Plan(t0.clone(), Op::Read(0, Arm::Ok))];
+    b_ok.context.grants = r.context.grants.clone();
+    let b_ok_e = make_un(
+        &t0.fields,
+        Unary::ValidatePattern(boundary_ok_pat),
+        field_expr(&t0.fields, "req")?,
+    );
+    let b_ok_p = append_plan(
+        &mut b_ok.program,
+        Some(&b_ok.context),
+        Op::Derive(0, vec![("ok".into(), b_ok_e)]),
+    )?;
+    let a64 = "a".repeat(64);
+    let a64_row = vec![
+        Value(it, Payload::Int(1)),
+        Value(tt, Payload::Text(a64.clone())),
+        Value(t_opt, Payload::None),
+    ];
+    b_ok.live.inputs = vec![Input::RowsInput(0, vec![Record::Row(a64_row.clone())])];
+    let mut a64_out = a64_row.clone();
+    a64_out.push(Value(tt, Payload::Text(a64)));
+    parity(
+        &b_ok,
+        Result::Ok(
+            vec![(0, vec![a64_row]), (b_ok_p, vec![a64_out])],
+            vec![],
+            vec![],
+        ),
+    )?;
+
+    let mut b_bad = base_request()?;
+    b_bad.program.sources = r.program.sources.clone();
+    b_bad.program.plans = vec![Plan(t0.clone(), Op::Read(0, Arm::Ok))];
+    b_bad.context.grants = r.context.grants.clone();
+    let b_bad_e = Expr {
+        ty: tt,
+        label: bottom(),
+        failure: untrusted,
+        grain: t0.fields[1].grain.clone(),
+        term: Term::Un(
+            Unary::ValidatePattern(boundary_bad_pat),
+            Box::new(field_expr(&t0.fields, "req")?),
+        ),
+    };
+    let mut b_bad_ty = t0.clone();
+    b_bad_ty.fields.push(Field {
+        name: "bad".into(),
+        ty: tt,
+        label: bottom(),
+        grain: t0.fields[1].grain.clone(),
+        generation: Gen::Raw,
+    });
+    b_bad_ty.outcome = Label {
+        tags: vec![],
+        trust: Trust::Untrusted,
+    };
+    b_bad
+        .program
+        .plans
+        .push(Plan(b_bad_ty, Op::Derive(0, vec![("bad".into(), b_bad_e)])));
+    parity(&b_bad, Result::Error(Code::Invalid, bottom()))?;
     Ok(())
 }
 

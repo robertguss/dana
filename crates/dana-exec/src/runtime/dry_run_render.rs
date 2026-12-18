@@ -4,7 +4,7 @@ use crate::db::DbBinding;
 use crate::formats::{ExactKeySet, encode_payload_key};
 use crate::runtime::db_session::DbReadSessions;
 use crate::runtime::dry_run::DryRunUpsertDiff;
-use crate::vm::budget::{VmMemoryBudget, payload_bytes};
+use crate::vm::budget::{VmMemoryBudget, payload_bytes, value_row_bytes};
 use crate::vm::fixtures::format_bounded_payload;
 use crate::vm::stream::VmError;
 use dana_core::host::lock::{ColLock, EntryLock};
@@ -113,6 +113,8 @@ pub(super) fn compute_readonly_upsert_diff(
             None => {
                 inserts += 1;
                 if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
+                    mem.reserve(value_row_bytes(r))
+                        .map_err(VmError::into_message)?;
                     samples.push(UpsertSample::Insert(r.clone()));
                 }
             }
@@ -123,6 +125,9 @@ pub(super) fn compute_readonly_upsert_diff(
                 } else {
                     updates += 1;
                     if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
+                        let sample_bytes =
+                            value_row_bytes(r).saturating_add(prev.iter().map(payload_bytes).sum());
+                        mem.reserve(sample_bytes).map_err(VmError::into_message)?;
                         samples.push(UpsertSample::Update {
                             before: prev.clone(),
                             after: r.clone(),
@@ -164,8 +169,7 @@ pub(super) fn render_sink_preview_bounded(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
-    let owned_rows = rows.to_vec();
-    let Some(rendered_rows) = observer_render(&sink.ty.1, &owned_rows, clearance, true) else {
+    let Some(rendered_rows) = observer_render(&sink.ty.1, rows, clearance, true) else {
         out.push_str("[WITHHELD]\n");
         return out;
     };

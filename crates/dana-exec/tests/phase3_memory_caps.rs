@@ -39,6 +39,7 @@ impl TempDir {
             std::env::temp_dir().join(format!("dana_p3c_{tag}_{}_{}", std::process::id(), id));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path)?;
+        let path = fs::canonicalize(&path)?;
         Ok(Self { path })
     }
 
@@ -693,5 +694,102 @@ sink out = db_upsert(Store, "items", key: .id, allows: []) from s.ok
         .err()
         .ok_or("expected dry-run upsert target scan to fail closed under 32 KiB cap")?;
     assert!(dry_err.contains("memory limit exceeded"), "{dry_err}");
+
+    let big_txt = "x".repeat(64 * 1024);
+    let mut lb = BatchBuilder::new(vec![int_ty, txt_ty], 4);
+    lb.push_payloads(&[Payload::Int(1), Payload::Text(big_txt)]);
+    let lbatch = lb.flush().ok_or("expected left batch")?;
+    let mut rb = BatchBuilder::new(vec![int_ty, int_ty], 128);
+    for i in 0..64_i64 {
+        rb.push_payloads(&[Payload::Int(1), Payload::Int(i)]);
+    }
+    let rbatch = rb.flush().ok_or("expected right batch")?;
+    let jb_tight = VmMemoryBudget::new(1024 * 1024);
+    let lt = plain_table(vec![
+        plain_field("k", Base::Int),
+        plain_field("s", Base::Text),
+    ]);
+    let ot = plain_table(vec![
+        plain_field("k", Base::Int),
+        plain_field("s", Base::Text),
+        plain_field("v2", Base::Int),
+    ]);
+    let idx2 = RightJoinIndex::build(
+        Kind::Many,
+        Rc::new(GuardedBatches::unguarded(vec![rbatch])),
+        &lt,
+        &right_ty,
+        &ot,
+        &["k".to_owned()],
+        BatchLimits::new(4096, &jb_tight),
+    )
+    .map_err(|e| e.into_message())?;
+    let single_batch_err = idx2
+        .probe(&[lbatch], &jb_tight)
+        .err()
+        .ok_or("expected in-progress single join batch to fail under 1 MiB cap")?
+        .into_message();
+    assert!(
+        single_batch_err.contains("memory limit exceeded"),
+        "{single_batch_err}"
+    );
+    drop(idx2);
+    assert_eq!(jb_tight.used_bytes(), 0);
+
+    let dec_opt = ScalarTy::optional(Base::Decimal);
+    let pq_fields = vec![
+        Field {
+            ty: dec_opt,
+            ..plain_field("d1", Base::Decimal)
+        },
+        Field {
+            ty: dec_opt,
+            ..plain_field("d2", Base::Decimal)
+        },
+        Field {
+            ty: dec_opt,
+            ..plain_field("d3", Base::Decimal)
+        },
+        Field {
+            ty: dec_opt,
+            ..plain_field("d4", Base::Decimal)
+        },
+    ];
+    let mut nb = BatchBuilder::new(vec![dec_opt, dec_opt, dec_opt, dec_opt], 20_000);
+    for _ in 0..20_000 {
+        nb.push_payloads(&[Payload::None, Payload::None, Payload::None, Payload::None]);
+    }
+    let null_batch = nb.flush().ok_or("expected null decimal batch")?;
+    let null_pq_path = dir.join("null_decs.parquet");
+    let null_budget = VmMemoryBudget::new(1024 * 1024);
+    let mut null_pw = dana_exec::formats::parquet::writer::ParquetWriter::new_budgeted(
+        fs::File::create(&null_pq_path)?,
+        pq_fields,
+        ParquetCompression::Uncompressed,
+        &null_budget,
+    )?;
+    null_pw.write_batch(&null_batch)?;
+    null_pw.finish()?;
+    assert_eq!(null_budget.used_bytes(), 0);
+    let null_reader = SerializedFileReader::new(fs::File::open(&null_pq_path)?)?;
+    assert!(
+        null_reader.metadata().num_row_groups() > 1,
+        "all-null Decimal columns must trigger bounded row-group flushes, got {}",
+        null_reader.metadata().num_row_groups()
+    );
+
+    let bool_ty = ScalarTy::required(Base::Bool);
+    let mut bb8 = BatchBuilder::new(vec![bool_ty; 8], 10_000);
+    let bool_row = vec![Payload::Bool(true); 8];
+    for _ in 0..10_000 {
+        bb8.push_payloads(&bool_row);
+    }
+    let bbatch = bb8.flush().ok_or("expected bool batch")?;
+    let exp_bytes = dana_exec::vm::budget::expanded_batches_rows_bytes(&[bbatch])
+        .ok_or("expected expanded bytes")?;
+    assert!(
+        exp_bytes >= 4_000_000,
+        "expanded 10k x 8-bool rows must reflect Value size (~4 MiB), got {exp_bytes}"
+    );
     Ok(())
 }
