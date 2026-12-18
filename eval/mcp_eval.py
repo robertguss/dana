@@ -334,15 +334,39 @@ def build_runner_invocation(
 def count_mcp_tool_calls(transcript: str) -> int:
     hits = 0
     for line in transcript.splitlines():
-        low = line.lower()
-        if '"state":"error"' in low or '"state":"active"' in low or '"status":"in_progress"' in low:
+        if not line.strip().startswith("{"):
             continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        item = ev.get("item")
         if (
-            '"servername":"dana_dana"' in low
-            or '"servername":"dana"' in low
-            or ('"type":"mcp_tool_call"' in low and '"server":"dana"' in low)
-            or "mcp__dana__" in low
+            isinstance(item, dict)
+            and item.get("type") == "mcp_tool_call"
+            and item.get("status") == "completed"
+            and item.get("error") is None
+            and item.get("server") == "dana"
+            and item.get("tool") in EXPECTED_MCP_TOOLS
         ):
+            hits += 1
+            continue
+        su = ev.get("step_update")
+        if (
+            isinstance(su, dict)
+            and su.get("tool_name") == "call_mcp_tool"
+            and su.get("state") == "DONE"
+        ):
+            params = su.get("tool_info", {}).get("parameters", {})
+            if (
+                params.get("ServerName") in ("dana", "dana_dana")
+                and params.get("ToolName") in EXPECTED_MCP_TOOLS
+            ):
+                hits += 1
+                continue
+        if ev.get("type") == "assistant" and "mcp__dana__" in line:
             hits += 1
     return hits
 
@@ -477,6 +501,32 @@ def run_self_test(dana_bin: Path) -> int:
         assert (art_dir / "workspace" / "job.dana").is_file()
         assert "sample stderr" in (art_dir / "runner_stderr.txt").read_text(encoding="utf-8")
         assert (art_dir / "grader_stderr.txt").read_text(encoding="utf-8").strip()
+        rejected_codex = json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "mcp_tool_call",
+                    "server": "dana",
+                    "tool": "check",
+                    "status": "failed",
+                    "error": {"message": "requires approval"},
+                },
+            }
+        )
+        ok_codex = json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "mcp_tool_call",
+                    "server": "dana",
+                    "tool": "check",
+                    "status": "completed",
+                    "error": None,
+                },
+            }
+        )
+        assert count_mcp_tool_calls(rejected_codex + "\n") == 0
+        assert count_mcp_tool_calls(rejected_codex + "\n" + ok_codex + "\n") == 1
 
     print(f"Phase 4 MCP eval self-test passed: {len(PHASE4_TASKS)}/{len(PHASE4_TASKS)} reference tasks, mutations, MCP stdio smoke, and runner unit checks")
     return 0
@@ -498,45 +548,49 @@ def run_live_suite(
     suite_dir.mkdir(parents=True, exist_ok=True)
     print(f"timestamp_utc={ts} runner={runner} model={model or 'default'} tasks={len(selected)} out={suite_dir}")
     grades: list[TrialGrade] = []
-    for task in selected:
-        t0 = time.monotonic()
-        with (
-            tempfile.TemporaryDirectory(prefix=f"dana_host_{task.task_id}_") as host_tmp,
-            tempfile.TemporaryDirectory(prefix=f"dana_ws_{task.task_id}_") as ws_tmp,
-        ):
-            host = Path(host_tmp)
-            ws = Path(ws_tmp)
-            host.chmod(0o700)
-            ws.chmod(0o700)
-            (host / "dana.policy").write_text(task.policy, encoding="utf-8")
-            (host / "schema.lock").write_text(task.lock, encoding="utf-8")
-            cmd, env, cwd = build_runner_invocation(
-                runner, bin_path, model, dana_bin, ws, host, build_agent_prompt(task)
-            )
-            try:
-                proc = subprocess.run(
-                    cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_s
+    with tempfile.TemporaryDirectory(prefix="dana_bin_stage_") as bin_tmp:
+        staged_bin = Path(bin_tmp) / "dana"
+        shutil.copy2(dana_bin.resolve(), staged_bin)
+        staged_bin.chmod(0o755)
+        for task in selected:
+            t0 = time.monotonic()
+            with (
+                tempfile.TemporaryDirectory(prefix=f"dana_host_{task.task_id}_") as host_tmp,
+                tempfile.TemporaryDirectory(prefix=f"dana_ws_{task.task_id}_") as ws_tmp,
+            ):
+                host = Path(host_tmp)
+                ws = Path(ws_tmp)
+                host.chmod(0o700)
+                ws.chmod(0o700)
+                (host / "dana.policy").write_text(task.policy, encoding="utf-8")
+                (host / "schema.lock").write_text(task.lock, encoding="utf-8")
+                cmd, env, cwd = build_runner_invocation(
+                    runner, bin_path, model, staged_bin, ws, host, build_agent_prompt(task)
                 )
-                transcript = proc.stdout
-                runner_stderr = proc.stderr
-                runner_rc = proc.returncode
-            except subprocess.TimeoutExpired as exc:
-                transcript = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
-                runner_stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
-                runner_stderr += f"\nTIMEOUT after {timeout_s}s\n"
-                runner_rc = 124
-            elapsed = round(time.monotonic() - t0, 2)
-            grade = grade_workspace(dana_bin, task, ws)
-            grade.elapsed_s = elapsed
-            grade.runner_rc = runner_rc
-            grade.mcp_tool_calls = count_mcp_tool_calls(transcript)
-            save_trial_artifacts(suite_dir / task.task_id, ws, transcript, runner_stderr, grade)
-            grades.append(grade)
-            status = "PASS" if grade.passed else f"FAIL({grade.stage_failed})"
-            print(
-                f"{task.task_id}: {status} elapsed={elapsed}s rc={runner_rc} "
-                f"mcp_calls={grade.mcp_tool_calls} - {grade.note}"
-            )
+                try:
+                    proc = subprocess.run(
+                        cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_s
+                    )
+                    transcript = proc.stdout
+                    runner_stderr = proc.stderr
+                    runner_rc = proc.returncode
+                except subprocess.TimeoutExpired as exc:
+                    transcript = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+                    runner_stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+                    runner_stderr += f"\nTIMEOUT after {timeout_s}s\n"
+                    runner_rc = 124
+                elapsed = round(time.monotonic() - t0, 2)
+                grade = grade_workspace(staged_bin, task, ws)
+                grade.elapsed_s = elapsed
+                grade.runner_rc = runner_rc
+                grade.mcp_tool_calls = count_mcp_tool_calls(transcript)
+                save_trial_artifacts(suite_dir / task.task_id, ws, transcript, runner_stderr, grade)
+                grades.append(grade)
+                status = "PASS" if grade.passed else f"FAIL({grade.stage_failed})"
+                print(
+                    f"{task.task_id}: {status} elapsed={elapsed}s rc={runner_rc} "
+                    f"mcp_calls={grade.mcp_tool_calls} - {grade.note}"
+                )
     passed = sum(1 for g in grades if g.passed)
     summary = {
         "protocol": "phase4-mcp-cli-v1",

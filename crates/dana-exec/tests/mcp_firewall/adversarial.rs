@@ -537,10 +537,21 @@ sink out = stdout from clean
 
     let err = resps[1].obj_get("error").ok_or("expected JSON-RPC error")?;
     assert_eq!(err.obj_get("code"), Some(&Json::Number("-32602".into())));
-    assert!(
-        resps[2].obj_get("result").is_some(),
-        "tools/list with _meta must succeed"
-    );
+    let list_res = resps[2]
+        .obj_get("result")
+        .ok_or("tools/list with _meta must succeed")?;
+    let Some(Json::Array(tools)) = list_res.obj_get("tools") else {
+        return Err("missing tools array".into());
+    };
+    assert_eq!(tools.len(), 6);
+    for tool in tools {
+        let ann = tool
+            .obj_get("annotations")
+            .ok_or("missing tool annotations")?;
+        assert_eq!(ann.obj_get("readOnlyHint"), Some(&Json::Bool(true)));
+        assert_eq!(ann.obj_get("destructiveHint"), Some(&Json::Bool(false)));
+        assert_eq!(ann.obj_get("openWorldHint"), Some(&Json::Bool(false)));
+    }
     assert!(
         resps[3].obj_get("result").is_some(),
         "ping with _meta must succeed"

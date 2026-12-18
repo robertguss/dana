@@ -348,6 +348,15 @@ fn tool_def(name: &str, description: &str, input_schema: Json) -> Json {
         ("name".into(), Json::String(name.to_owned())),
         ("description".into(), Json::String(description.to_owned())),
         ("inputSchema".into(), input_schema),
+        (
+            "annotations".into(),
+            Json::Object(vec![
+                ("readOnlyHint".into(), Json::Bool(true)),
+                ("destructiveHint".into(), Json::Bool(false)),
+                ("idempotentHint".into(), Json::Bool(true)),
+                ("openWorldHint".into(), Json::Bool(false)),
+            ]),
+        ),
     ])
 }
 
