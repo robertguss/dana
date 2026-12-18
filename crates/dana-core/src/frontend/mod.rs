@@ -73,6 +73,10 @@ impl BundleDiagnostic {
     pub fn render(&self) -> String {
         self.diagnostic.render_in(&self.sources)
     }
+
+    pub fn render_without_excerpt(&self) -> String {
+        sources::render_diagnostic_without_excerpt(&self.diagnostic, Some(&self.sources), None)
+    }
 }
 
 #[derive(Clone, Debug)]

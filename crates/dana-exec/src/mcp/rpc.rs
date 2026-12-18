@@ -182,7 +182,15 @@ fn require_optional_object_params(
     method: &str,
 ) -> Result<(), (i64, String)> {
     match params {
-        None | Some(Json::Null) | Some(Json::Object(_)) => Ok(()),
+        None | Some(Json::Null) => Ok(()),
+        Some(Json::Object(entries)) => {
+            for (k, v) in entries {
+                if k == "_meta" && !matches!(v, Json::Object(_)) {
+                    return Err((-32602, format!("{method} '_meta' must be an object")));
+                }
+            }
+            Ok(())
+        }
         Some(_) => Err((-32602, format!("{method} params must be an object"))),
     }
 }
@@ -193,7 +201,7 @@ fn require_empty_object_params(params: Option<&Json>, method: &str) -> Result<()
         Some(Json::Object(entries)) => {
             for (k, v) in entries {
                 if k == "_meta" {
-                    if !matches!(v, Json::Object(_) | Json::Null) {
+                    if !matches!(v, Json::Object(_)) {
                         return Err((-32602, format!("{method} '_meta' must be an object")));
                     }
                 } else {
@@ -217,7 +225,7 @@ fn dispatch_tool_call(cfg: &McpConfig, params: Option<&Json>) -> Result<Json, (i
         match k.as_str() {
             "name" | "arguments" => {}
             "_meta" => {
-                if !matches!(v, Json::Object(_) | Json::Null) {
+                if !matches!(v, Json::Object(_)) {
                     return Err((-32602, "tools/call '_meta' must be an object".into()));
                 }
             }

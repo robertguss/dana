@@ -22,6 +22,7 @@ class Phase4Task:
     mutation_file: str
     mutation_before: str
     mutation_after: str
+    default_explain_substrings: tuple[str, ...] = ()
     params: dict[str, str] = field(default_factory=dict)
     sqlite_db_name: str = ""
     sqlite_setup: str = ""
@@ -33,6 +34,7 @@ class Phase4Task:
     expected_jsonl_files: dict[str, tuple[int, tuple[dict, ...]]] = field(default_factory=dict)
     expected_parquet_path: str = ""
     expected_parquet_rows: tuple[tuple, ...] = ()
+    expected_parquet_types: tuple[str, ...] = ()
     expected_parquet_schema: str = ""
     expected_sqlite_query: str = ""
     expected_sqlite_rows: tuple[tuple, ...] = ()
@@ -43,11 +45,23 @@ def parse_csv_bytes(data: bytes) -> list[tuple[str, ...]]:
     return [tuple(row) for row in csv.reader(io.StringIO(data.decode("utf-8"), newline=""), strict=True)]
 
 
-def read_parquet_rows(dana_bin: Path, parquet_path: Path, schema_src: str, lock_entry: str) -> list[tuple[str, ...]]:
+def read_parquet_rows(
+    dana_bin: Path, parquet_path: Path, schema_src: str, lock_entry: str, expected_types: tuple[str, ...]
+) -> list[tuple[str, ...]]:
     try:
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
         table = pq.ParquetFile(parquet_path).read()
+        if expected_types:
+            if len(table.schema) != len(expected_types):
+                raise RuntimeError("parquet column count mismatch")
+            for field_meta, want_ty in zip(table.schema, expected_types):
+                actual_ty = field_meta.type
+                if want_ty == "text" and not (pa.types.is_string(actual_ty) or pa.types.is_large_string(actual_ty)):
+                    raise RuntimeError(f"parquet column {field_meta.name} expected text, got {actual_ty}")
+                if want_ty == "int" and not pa.types.is_integer(actual_ty):
+                    raise RuntimeError(f"parquet column {field_meta.name} expected int, got {actual_ty}")
         pydict = table.to_pydict()
         return [tuple(table.column_names), *(tuple(str(v) for v in row) for row in zip(*pydict.values()))]
     except ImportError:
@@ -66,8 +80,8 @@ def read_parquet_rows(dana_bin: Path, parquet_path: Path, schema_src: str, lock_
         lock.write_text(lock_entry, encoding="utf-8")
         job.write_text(schema_src + '\nsource s = file("out.parquet") as VerifyRow\nsink out = stdout from s.ok\n', encoding="utf-8")
         proc = subprocess.run(
-            [str(dana_bin), "run", str(job), "--policy", str(pol), "--lock", str(lock), "--root", str(data_dir)],
-            capture_output=True, timeout=30,
+            [str(dana_bin.resolve()), "run", str(job), "--policy", str(pol), "--lock", str(lock), "--root", str(data_dir)],
+            capture_output=True, timeout=30, env={},
         )
         if proc.returncode != 0:
             raise RuntimeError(f"parquet readback failed: {proc.stderr.decode('utf-8', 'replace')}")
@@ -113,7 +127,16 @@ def verify_live_outputs(
         out_path = data_root / task.expected_parquet_path
         if not out_path.is_file() or (out_path.stat().st_mode & 0o777) != 0o600:
             return f"missing or non-0600 parquet file {task.expected_parquet_path}"
-        rows = read_parquet_rows(dana_bin, out_path, task.expected_parquet_schema, task.expected_parquet_rows[0][0])
+        try:
+            rows = read_parquet_rows(
+                dana_bin,
+                out_path,
+                task.expected_parquet_schema,
+                task.expected_parquet_rows[0][0],
+                task.expected_parquet_types,
+            )
+        except Exception as exc:
+            return f"parquet verification failed: {exc}"
         if not rows or rows[0] != task.expected_parquet_rows[1] or sorted(rows[1:]) != sorted(task.expected_parquet_rows[2:]):
             return f"parquet mismatch: got {rows!r}"
 
@@ -197,6 +220,7 @@ test "batch summary and quarantine" {
     },
     live_inputs={"batches/2026-05.csv": "Category,Amount\nBooks,10.00\nZero,0.00\nBooks,5.50\nBad,-2.00\nExtra,3.00,bonus\n"},
     required_explain_substrings=('file("batches/2026-05.csv"', "extra_columns: quarantine", "summarize(", "sort(", ", Bad)"),
+    default_explain_substrings=('file("batches/2026-04.csv"',),
     mutation_file="job.dana", mutation_before=">= 0.00", mutation_after="> 0.00",
     expected_stdout=("category,items,total\nBooks,2,15.5\nZero,1,0.0\n", "line,column,error_kind\n4,amount,constraint\n5,,shape\n"),
 )
@@ -237,7 +261,7 @@ test "validate and parse orders" {
 """
     },
     live_inputs={"incoming/orders.csv": "sku,raw_qty,note\nZX-2002,4,=CMD()\nAB-1001,2,plain\nCD-3003,notnum,drop\nEF-4004,0,zero\n"},
-    required_explain_substrings=("validate_pattern(", "try_parse_int(", "sanitize_formulas=true"),
+    required_explain_substrings=('validate_pattern(.sku, "^[A-Z]{2}-[0-9]{4}$")', "try_parse_int(", "sanitize_formulas=true"),
     mutation_file="job.dana", mutation_before=".qty > 0", mutation_after=".qty >= 0",
     expected_text_files={"reports/clean_orders.csv": (0, 'sku,qty,note\nAB-1001,2,"\'plain"\nZX-2002,4,"\'=CMD()"\n')},
 )
@@ -293,11 +317,11 @@ test "grain safe nullable join" {
     live_inputs={
         "depts.csv": "dept_id,dept_name\n10,History\n20,Math\n",
         "students.csv": "student_id,dept_id,tuition\n1,10,500.00\n2,10,600.00\n3,,400.00\n",
-        "enrollments.csv": "student_id,credits\n1,3\n1,4\n2,3\n3,2\n",
+        "enrollments.csv": "student_id,credits\n1,3\n1,4\n2,3\n",
     },
     required_explain_substrings=("join(LeftOne", "join(LeftManyToOne", "summarize(", "sort("),
     mutation_file="job.dana", mutation_before='.dept_name ?? "UNASSIGNED"', mutation_after='.dept_name ?? "UNKNOWN"',
-    expected_stdout=("dept,headcount,total_tuition,total_credits\nHistory,2,1100.0,10\nUNASSIGNED,1,400.0,2\n",),
+    expected_stdout=("dept,headcount,total_tuition,total_credits\nHistory,2,1100.0,10\nUNASSIGNED,1,400.0,0\n",),
 )
 
 P04 = Phase4Task(
@@ -338,10 +362,10 @@ test "casts bucket and window" {
 }
 """
     },
-    live_inputs={"metrics.csv": "event_id,recorded,score,weight\n1,2026-03-05,19.8,2\n2,2026-03-19,25.4,4\n3,2026-04-02,41.9,3\n"},
-    required_explain_substrings=("to_int(", "to_float(", "bucket(", "coarsen(", "window("),
+    live_inputs={"metrics.csv": "event_id,recorded,score,weight\n1,2026-03-05,19.8,2\n2,2026-03-19,25.4,4\n3,2026-04-02,41.9,3\n4,2026-03-22,25.9,2\n"},
+    required_explain_substrings=("to_int(", "to_float(", "bucket(", "coarsen(", "window(", "rank()"),
     mutation_file="job.dana", mutation_before="bucket(to_int(.score), 10)", mutation_after="bucket(to_int(.score), 20)",
-    expected_stdout=("event_id,month,band,whole_score,rnk,cum_scaled\n2,2026-03-01,20,25,1,6\n1,2026-03-01,10,19,2,9\n3,2026-04-01,40,41,1,4\n",),
+    expected_stdout=("event_id,month,band,whole_score,rnk,cum_scaled\n2,2026-03-01,20,25,1,6\n4,2026-03-01,20,25,2,9\n1,2026-03-01,10,19,3,12\n3,2026-04-01,40,41,1,4\n",),
 )
 
 P05_VERIFY_LOCK = 'file "out.parquet" {\n  row []\n  order []\n  program: text [trusted]\n  headcount: bigint []\n  credits: bigint []\n}\n'
@@ -397,7 +421,8 @@ test "complementary suppression" {
             for pid, prog, cr in [
                 (1, "Small", 2), (2, "Small", 2),
                 *[(10 + i, "Med", 3) for i in range(5)],
-                *[(20 + i, "KeepC", 4) for i in range(6)],
+                (20, "KeepC", 2), (20, "KeepC", 2),
+                *[(21 + i, "KeepC", 4) for i in range(5)],
                 *[(30 + i, "KeepD", 5) for i in range(7)],
             ]
         ) + "\n"
@@ -406,6 +431,7 @@ test "complementary suppression" {
     mutation_file="job.dana", mutation_before="min: 5", mutation_after="min: 7",
     expected_parquet_path="reports/program_credits.parquet",
     expected_parquet_schema="schema VerifyRow {\n  program: Text\n  headcount: Int\n  credits: Int\n}",
+    expected_parquet_types=("text", "int", "int"),
     expected_parquet_rows=((P05_VERIFY_LOCK,), ("program", "headcount", "credits"), ("KeepC", "6", "24"), ("KeepD", "7", "35")),
 )
 
@@ -428,7 +454,7 @@ P06 = Phase4Task(
     sqlite_setup=(
         "CREATE TABLE events (event_id BIGINT PRIMARY KEY NOT NULL, person_id BIGINT NOT NULL, points BIGINT NOT NULL);"
         "CREATE TABLE person_totals (person_id BIGINT PRIMARY KEY NOT NULL, event_count BIGINT NOT NULL, total_points BIGINT NOT NULL);"
-        "INSERT INTO events VALUES (1, 10, 5), (2, 10, 7), (3, 20, 4);"
+        "INSERT INTO events VALUES (1, 10, 5), (2, 10, 7), (3, 20, 4), (4, 20, -1);"
         "INSERT INTO person_totals VALUES (10, 1, 1), (30, 2, 9);"
     ),
     needs_export=True,
@@ -447,7 +473,7 @@ test "per person summary" {
     required_explain_substrings=('db(Campus, "events")', "summarize(", 'db_upsert(Campus, "person_totals"'),
     mutation_file="job.dana", mutation_before="sum(.points)", mutation_after="sum(.points + 1)",
     expected_sqlite_query="SELECT person_id, event_count, total_points FROM person_totals ORDER BY person_id",
-    expected_sqlite_rows=((10, 2, 12), (20, 1, 4), (30, 2, 9)),
+    expected_sqlite_rows=((10, 2, 12), (20, 2, 3), (30, 2, 9)),
 )
 
 P07 = Phase4Task(
@@ -506,11 +532,11 @@ test "imported net calculation" {
 }
 """,
     },
-    live_inputs={"invoices.csv": "invoice_id,dept,gross,discount\n10,IT,100.00,15.00\n11,HR,40.00,\n12,IT,10.00,25.00\n"},
+    live_inputs={"invoices.csv": "invoice_id,dept,gross,discount\n10,IT,100.00,15.00\n11,HR,40.00,\n12,IT,10.00,25.00\n13,HR,30.00,30.00\n"},
     required_explain_substrings=('file("invoices.csv")', "summarize(", 'file("reports/dept_counts.csv", private=true', 'file("reports/invoices.jsonl", private=true'),
     mutation_file="common/rules.dana", mutation_before="gross - (discount ?? 0.00)", mutation_after="gross + (discount ?? 0.00)",
-    expected_text_files={"reports/dept_counts.csv": (0o600, "dept,invoice_count\nHR,1\nIT,1\n")},
-    expected_jsonl_files={"reports/invoices.jsonl": (0o600, ({"invoice_id": 10, "dept": "IT", "net": 85.0}, {"invoice_id": 11, "dept": "HR", "net": 40.0}))},
+    expected_text_files={"reports/dept_counts.csv": (0o600, "dept,invoice_count\nHR,2\nIT,1\n")},
+    expected_jsonl_files={"reports/invoices.jsonl": (0o600, ({"invoice_id": 10, "dept": "IT", "net": 85.0}, {"invoice_id": 11, "dept": "HR", "net": 40.0}, {"invoice_id": 13, "dept": "HR", "net": 0.0}))},
 )
 
 P08 = Phase4Task(
@@ -579,18 +605,18 @@ test "regulated intake sync" {
         "staging/applicants.jsonl": "\n".join([
             json.dumps({"person_id": 1, "ssn": "111-11-1111", "email": "dup@example.org", "cohort": "Fall"}),
             json.dumps({"person_id": 2, "ssn": "222-22-2222", "email": " Alice@Example.Org ", "cohort": " Spring "}),
-            json.dumps({"person_id": 3, "ssn": "222-22-2222", "email": "bob@example.org", "cohort": "Spring"}),
+            json.dumps({"person_id": 3, "ssn": "222-22-2222", "email": "bob@example.org", "cohort": "Fall"}),
             json.dumps({"person_id": 4, "ssn": "444-44-4444", "email": "not-an-email", "cohort": "Fall"}),
             json.dumps({"person_id": 5, "ssn": "555-55-5555", "email": "carol@example.org", "cohort": " Winter "}),
         ]) + "\n"
     },
-    required_explain_substrings=("join(Anti", "pseudonymize(", 'db_upsert(Campus, "roster"', 'file("reports/rejected_applicants.jsonl", private=true'),
+    required_explain_substrings=("join(Anti", "pseudonymize(", "ssn, key=intake_key, v=1", 'db_upsert(Campus, "roster"', 'file("reports/rejected_applicants.jsonl", private=true'),
     mutation_file="job.dana", mutation_before=".email.trim.lower", mutation_after=".email.trim",
     expected_sqlite_query="SELECT person_id, ssn_hash, email, cohort FROM roster ORDER BY person_id",
     expected_sqlite_rows=(
         (1, "EXISTING:1-existinghash", "old@example.org", "Fall"),
         (2, "222-22-2222", "alice@example.org", "Spring"),
-        (3, "222-22-2222", "bob@example.org", "Spring"),
+        (3, "222-22-2222", "bob@example.org", "Fall"),
         (5, "555-55-5555", "carol@example.org", "Winter"),
     ),
     check_pseudonym_col=1,

@@ -113,7 +113,7 @@ def proposals():
         BADGE_SOURCE, "^[A-Z]{2}-[0-9]{4}$", "^[A-Z]{2}-[0-9]{3}$"
     ), (
         "population",
-        "Pattern validates three digits instead of four, rejecting valid four-digit codes.",
+        "Pattern validates three digits instead of four, failing validation on valid four-digit codes and aborting execution.",
     )
 
 
@@ -199,6 +199,7 @@ def score(key, response):
             or type(viewed) is not bool
             or not isinstance(note, str)
             or not 1 <= len(note.strip()) <= 500
+            or len(note) > 500
             or not note.isprintable()
         ):
             raise ValueError("Invalid or out-of-order answer")
@@ -238,6 +239,14 @@ def score(key, response):
 def summarize(key, responses):
     if not responses:
         raise ValueError("At least one response file is required")
+    seen_ids = set()
+    for resp in responses:
+        sub_id = resp.get("submission_id")
+        if not isinstance(sub_id, str) or not sub_id.strip():
+            raise ValueError("Missing submission_id in response")
+        if sub_id in seen_ids:
+            raise ValueError(f"Duplicate response submission_id: {sub_id}")
+        seen_ids.add(sub_id)
     reports = [score(key, resp) for resp in responses]
     all_rows = [row for rep in reports for row in rep["results"]]
     total_cases = len(all_rows)
@@ -309,10 +318,16 @@ def self_test(binary):
         assert report["counts"]["correct"] == 8 and report["changes_identified"] == 4
         assert report["viewed_source_count"] == 1 and report["plan_only_count"] == 7
 
-        summary = summarize(key, [response, response])
+        second = dict(response, submission_id=secrets.token_hex(8))
+        summary = summarize(key, [response, second])
         assert summary["reviewers"] == 2 and summary["accuracy"] == 1.0
         assert summary["defect_recall"] == 1.0 and summary["false_alarm_rate"] == 0.0
         assert summary["plan_only_decisions"] == 14
+        try:
+            summarize(key, [response, response])
+            raise AssertionError("accepted duplicate submission_id")
+        except ValueError:
+            pass
 
         answers = response["answers"]
         for i, a in enumerate(answers):
@@ -333,6 +348,7 @@ def self_test(binary):
             dict(id=answers[1]["id"]),
             dict(decision="other"),
             dict(note=" "),
+            dict(note=(" " * 500) + "ok"),
             dict(ms=-1),
             dict(ms=True),
             dict(ms=float("nan")),

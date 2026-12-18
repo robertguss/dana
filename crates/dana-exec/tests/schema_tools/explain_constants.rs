@@ -210,6 +210,86 @@ test "fixtures stay hidden even with show-constants" {
         .output()?;
     assert!(!bad_eq.status.success());
 
+    let misassoc = Command::new(dana_bin())
+        .args([
+            "explain",
+            "--policy",
+            "--show-constants",
+            pol_p.to_str().ok_or("non-utf8")?,
+            job_p.to_str().ok_or("non-utf8")?,
+        ])
+        .output()?;
+    assert!(!misassoc.status.success());
+
+    let cred_src = r#"schema Record {
+  code: Text
+  dept: Text
+  score: Int
+  amount: Decimal
+}
+source records = file("records.csv") as Record
+pipeline p = records.ok
+  |> where(.dept != "Authorization: Bearer SUPER_SECRET_BEARER_TOKEN_123456" and .dept != "postgres://admin:TOP_SECRET_PASS_999@db.example.org:5432/app")
+sink out = stdout from p
+"#;
+    let cred_text = explain_source_with_constants(
+        cred_src.as_bytes(),
+        &policy,
+        Some(&lock),
+        ExplainConstants::Concrete,
+    )?;
+    let cred_json = explain_source_json_with_constants(
+        cred_src.as_bytes(),
+        &policy,
+        Some(&lock),
+        ExplainConstants::Concrete,
+    )?;
+    for report in [&cred_text, &cred_json] {
+        assert!(
+            !report.contains("SUPER_SECRET_BEARER_TOKEN_123456"),
+            "{report}"
+        );
+        assert!(!report.contains("TOP_SECRET_PASS_999"), "{report}");
+        assert!(report.contains("[REDACTED:secret]"), "{report}");
+    }
+    let _ = json::parse(&cred_json)?;
+
+    let broken_fixture_src = r#"schema Record {
+  code: Text
+  dept: Text
+  score: Int
+  amount: Decimal
+}
+source records = file("records.csv") as Record
+sink out = stdout from records.ok
+test "broken fixture" {
+  fake_secret("k", "FIXTURE_CANARY_NEVER_ECHO_123456")
+  assert false == 1
+}
+"#;
+    for mode in [ExplainConstants::Masked, ExplainConstants::Concrete] {
+        let err = explain_source_with_constants(
+            broken_fixture_src.as_bytes(),
+            &policy,
+            Some(&lock),
+            mode,
+        )
+        .err()
+        .ok_or("expected explain failure")?;
+        assert!(err.contains("error[E"), "{err}");
+        assert!(!err.contains("FIXTURE_CANARY_NEVER_ECHO_123456"), "{err}");
+        let jerr = explain_source_json_with_constants(
+            broken_fixture_src.as_bytes(),
+            &policy,
+            Some(&lock),
+            mode,
+        )
+        .err()
+        .ok_or("expected explain json failure")?;
+        assert!(jerr.contains("error[E"), "{jerr}");
+        assert!(!jerr.contains("FIXTURE_CANARY_NEVER_ECHO_123456"), "{jerr}");
+    }
+
     for forbidden_cmd in [
         "check",
         "run",

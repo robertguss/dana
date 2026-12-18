@@ -8,6 +8,7 @@ use crate::plan::{PlanAnalysis, StepDecision, analyze_program};
 use crate::runtime::args::parse_explain_args;
 use crate::runtime::loader::load_entry_workspace;
 use dana_core::discover::{label_json, risk_name, scalar_ty_name, string_array};
+use dana_core::firewall::FirewallRules;
 use dana_core::frontend::json::Json;
 use dana_core::frontend::{SourceBundle, check_bundle};
 use dana_core::host::lock::SchemaLock;
@@ -100,7 +101,8 @@ pub fn explain_bundle_with_constants(
     lock: Option<&SchemaLock>,
     constants: ExplainConstants,
 ) -> Result<String, String> {
-    let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
+    let unit =
+        check_bundle(bundle, params, policy, lock).map_err(|d| d.render_without_excerpt())?;
     let analysis = analyze_program(&unit.program, lock);
     Ok(render_explain(
         &unit.program,
@@ -127,7 +129,8 @@ pub fn explain_bundle_json_with_constants(
     lock: Option<&SchemaLock>,
     constants: ExplainConstants,
 ) -> Result<String, String> {
-    let unit = check_bundle(bundle, params, policy, lock).map_err(|d| d.render())?;
+    let unit =
+        check_bundle(bundle, params, policy, lock).map_err(|d| d.render_without_excerpt())?;
     let analysis = analyze_program(&unit.program, lock);
     Ok(build_explain_json(
         &unit.program,
@@ -325,10 +328,10 @@ fn render_explain(
                 ),
             )),
             Op::Shuffle(_) => Some(("shuffle", String::new())),
-            Op::Declassify(_, col, reason) => Some((
-                "declassify",
-                format!("{col} reason=\"{}\"", sanitize_display(reason)),
-            )),
+            Op::Declassify(_, col, reason) => {
+                let clean = FirewallRules::<Vec<u8>>::default().scrub_text(reason, false);
+                Some(("declassify", format!("{col} reason=\"{clean}\"")))
+            }
             _ => None,
         };
         if let Some((reason_kind, detail)) = kind {
@@ -593,10 +596,10 @@ fn build_explain_json(
                 ),
             )),
             Op::Shuffle(_) => Some(("shuffle", String::new())),
-            Op::Declassify(_, col, reason) => Some((
-                "declassify",
-                format!("{col} reason=\"{}\"", sanitize_display(reason)),
-            )),
+            Op::Declassify(_, col, reason) => {
+                let clean = FirewallRules::<Vec<u8>>::default().scrub_text(reason, false);
+                Some(("declassify", format!("{col} reason=\"{clean}\"")))
+            }
             _ => None,
         };
         if let Some((reason_kind, detail)) = kind {

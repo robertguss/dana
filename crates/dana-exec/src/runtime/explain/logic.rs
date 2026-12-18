@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use dana_core::discover::scalar_ty_name;
+use dana_core::firewall::FirewallRules;
 use dana_core::host::sanitize_display;
 use dana_core::ir::fixtures::plan_ancestors;
 use dana_core::ir::{
@@ -183,8 +184,9 @@ fn window(w: &Win, constants: ExplainConstants) -> String {
 }
 
 fn escape_dana_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let scrubbed = FirewallRules::<Vec<u8>>::default().scrub_text(s, true);
+    let mut out = String::with_capacity(scrubbed.len());
+    let mut chars = scrubbed.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => out.push_str("\\\\"),

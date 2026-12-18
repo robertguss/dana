@@ -1,4 +1,5 @@
 import json
+import secrets
 import time
 from pathlib import Path
 from textwrap import fill
@@ -67,7 +68,11 @@ def review(session, cases):
                         note=note,
                     )
                 )
-            json.dump(dict(session=session, answers=answers), out, indent=2)
+            json.dump(
+                dict(session=session, submission_id=secrets.token_hex(8), answers=answers),
+                out,
+                indent=2,
+            )
     except FileExistsError:
         raise SystemExit("A response file already exists. Ask for a fresh packet.")
     except (EOFError, KeyboardInterrupt):

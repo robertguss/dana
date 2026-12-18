@@ -167,6 +167,23 @@ pub(crate) fn render_diagnostic(
     sources: Option<&SourceMap>,
     fallback_src: Option<&str>,
 ) -> String {
+    render_diagnostic_opts(diag, sources, fallback_src, true)
+}
+
+pub(crate) fn render_diagnostic_without_excerpt(
+    diag: &Diagnostic,
+    sources: Option<&SourceMap>,
+    fallback_src: Option<&str>,
+) -> String {
+    render_diagnostic_opts(diag, sources, fallback_src, false)
+}
+
+fn render_diagnostic_opts(
+    diag: &Diagnostic,
+    sources: Option<&SourceMap>,
+    fallback_src: Option<&str>,
+    include_excerpt: bool,
+) -> String {
     let resolved = match diag.span {
         Some(sp) => {
             if let Some(map) = sources {
@@ -191,7 +208,9 @@ pub(crate) fn render_diagnostic(
             None => format!("{line}:{col}: "),
         };
         let mut s = format!("error[{}]: {loc}{msg}", diag.code);
-        append_excerpt(&mut s, text, line, start, end);
+        if include_excerpt {
+            append_excerpt(&mut s, text, line, start, end);
+        }
         s
     } else {
         format!("error[{}]: {msg}", diag.code)

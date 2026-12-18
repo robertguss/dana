@@ -576,33 +576,18 @@ pub(crate) fn read_host_policy_and_lock(
 }
 
 pub fn parse_explain_args(rest: &[String]) -> Result<ExplainArgs, String> {
-    let mut json = false;
-    let mut constants = ExplainConstants::Masked;
-    let mut filtered: Vec<String> = Vec::with_capacity(rest.len());
-    for arg in rest {
-        if arg == "--json" {
-            json = true;
-        } else if arg == "--show-constants" {
-            constants = ExplainConstants::Concrete;
-        } else {
-            filtered.push(arg.clone());
-        }
-    }
-    let source = parse_source_args(&filtered, "explain").map_err(|e| {
-        if e.starts_with("usage: dana explain ") {
-            "usage: dana explain [--policy PATH]... [--lock PATH] [--param NAME=VALUE]... [--json] [--show-constants] FILE".to_owned()
-        } else {
-            e
-        }
-    })?;
-    Ok(ExplainArgs {
-        source,
-        json,
-        constants,
-    })
+    parse_source_args_inner(rest, "explain", true)
 }
 
 pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, String> {
+    parse_source_args_inner(rest, cmd, false).map(|e| e.source)
+}
+
+fn parse_source_args_inner(
+    rest: &[String],
+    cmd: &str,
+    allow_explain_flags: bool,
+) -> Result<ExplainArgs, String> {
     if rest
         .iter()
         .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
@@ -615,7 +600,7 @@ pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, Strin
     {
         return Err("--allow-preview is only accepted by 'dana dry-run'".into());
     }
-    if cmd != "explain"
+    if !allow_explain_flags
         && rest
             .iter()
             .any(|a| a == "--show-constants" || a.starts_with("--show-constants="))
@@ -625,6 +610,8 @@ pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, Strin
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
     let mut params: BTreeMap<String, String> = BTreeMap::new();
+    let mut json = false;
+    let mut constants = ExplainConstants::Masked;
     let mut file: Option<PathBuf> = None;
     let mut i = 0;
     while i < rest.len() {
@@ -659,6 +646,12 @@ pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, Strin
                     ));
                 }
             }
+            "--json" if allow_explain_flags => {
+                json = true;
+            }
+            "--show-constants" if allow_explain_flags => {
+                constants = ExplainConstants::Concrete;
+            }
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for dana {cmd}",
@@ -678,15 +671,23 @@ pub fn parse_source_args(rest: &[String], cmd: &str) -> Result<SourceArgs, Strin
         i += 1;
     }
     let file = file.ok_or_else(|| {
-        format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] [--param NAME=VALUE]... FILE")
+        if allow_explain_flags {
+            "usage: dana explain [--policy PATH]... [--lock PATH] [--param NAME=VALUE]... [--json] [--show-constants] FILE".to_owned()
+        } else {
+            format!("usage: dana {cmd} [--policy PATH]... [--lock PATH] [--param NAME=VALUE]... FILE")
+        }
     })?;
 
     let (maybe_policy, lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
-    Ok(SourceArgs {
-        file,
-        policy: maybe_policy.unwrap_or_default(),
-        lock,
-        params,
+    Ok(ExplainArgs {
+        source: SourceArgs {
+            file,
+            policy: maybe_policy.unwrap_or_default(),
+            lock,
+            params,
+        },
+        json,
+        constants,
     })
 }
 
