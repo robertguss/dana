@@ -220,6 +220,30 @@ test "probe shared rules" {
 """
 
 
+P07_NORM_ONLY_PROBE_SRC = """import "common/rules.dana"
+source probe_in = file("invoices.csv") as Invoice
+pipeline probe_norm = normalized(probe_in.ok) |> select(.invoice_id, .dept, .net) |> sort(asc(.invoice_id))
+sink probe_out = file("reports/invoices.jsonl", private: true, allows: [billing]) from probe_norm
+test "probe normalized depends on net_amount" {
+  fake_file(probe_in, table {
+    | invoice_id | dept | gross | discount |
+    | --- | --- | --- | --- |
+    | 1 | "IT" | 100.00 | 15.00 |
+    | 2 | "HR" | 40.00 | none |
+    | 3 | "IT" | 10.00 | 25.00 |
+    | 4 | "HR" | 30.00 | 30.00 |
+  })
+  assert table(probe_norm) == table {
+    | invoice_id | dept | net |
+    | --- | --- | --- |
+    | 1 | "IT" | 85.0 |
+    | 2 | "HR" | 40.0 |
+    | 4 | "HR" | 0.0 |
+  }
+}
+"""
+
+
 def verify_p07_shared_rules(
     dana_bin: Path,
     task: Phase4Task,
@@ -258,12 +282,14 @@ def verify_p07_shared_rules(
     rules_p = snap_ws / "common" / "rules.dana"
     orig_rules = rules_p.read_bytes()
     try:
+        probe_p.write_text(P07_NORM_ONLY_PROBE_SRC, encoding="utf-8")
         rules_p.write_text("\n\n".join(fn_mut_blocks) + "\n", encoding="utf-8")
         pr_fn = subprocess.run(
             [str(dana_bin.resolve()), "test", str(probe_p), "--policy", str(pol_p), "--lock", str(lock_p)],
             cwd=snap_ws, capture_output=True, timeout=timeout_s, env={},
         )
-        if pr_fn.returncode == 0:
+        fn_diag = (pr_fn.stderr + pr_fn.stdout).decode("utf-8", "replace")
+        if pr_fn.returncode == 0 or "error[E0301]" not in fn_diag or "table mismatch" not in fn_diag:
             return "normalized does not depend on net_amount"
 
         rules_p.write_text("\n\n".join(norm_mut_blocks) + "\n", encoding="utf-8")
@@ -287,8 +313,17 @@ def verify_p07_shared_rules(
                 ],
                 cwd=snap_ws, capture_output=True, timeout=timeout_s, env={},
             )
-            if dep_run.returncode == 0 and not verify_live_outputs(task, dana_bin, dep_run.stdout, droot, None, lpath):
-                return "job.dana sinks do not depend on common/rules.dana normalized pipeline"
+            counts_p = droot / "reports/dept_counts.csv"
+            details_p = droot / "reports/invoices.jsonl"
+            if (
+                dep_run.returncode != 0
+                or dep_run.stderr
+                or not counts_p.is_file()
+                or not details_p.is_file()
+                or counts_p.read_text(encoding="utf-8") != "dept,invoice_count\n"
+                or details_p.read_text(encoding="utf-8").strip() != ""
+            ):
+                return "job.dana sinks must both depend on common/rules.dana normalized pipeline"
     except subprocess.TimeoutExpired:
         return "shared rules dependency probe timed out"
     finally:

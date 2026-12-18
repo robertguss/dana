@@ -375,12 +375,12 @@ def _is_valid_tool_output(tool: str, val: object) -> bool:
     if tool == "test":
         return bool(re.fullmatch(r"ok \(\d+ passed\)", s))
     if tool == "guide":
-        return "# Dana v2 language reference" in s
+        return s.startswith("# Dana v2 language reference") and "error[E" not in s and not re.search(r'"isError"\s*:\s*true', s)
     try:
         obj = json.loads(s)
     except json.JSONDecodeError:
         return False
-    if not isinstance(obj, dict):
+    if not isinstance(obj, dict) or obj.get("isError") or obj.get("error") is not None:
         return False
     if tool == "explain":
         return isinstance(obj.get("digest"), str) and obj.get("constants") == "masked" and isinstance(obj.get("plan"), list) and isinstance(obj.get("sinks"), list)
@@ -622,6 +622,11 @@ def run_self_test(dana_bin: Path) -> int:
             a_ev(None, None), a_ev("check", ok_dig, {"message": "fail"}), a_ev("check", None),
             a_ev("check", "null"), a_ev("check", "workspace file missing, outside workspace, or forbidden symlink"),
             a_ev("check", {"isError": True}), a_ev("check", '{"isError" : true}'), a_ev(["check"], ok_dig),
+            a_ev("guide", '{"isError":true,"text":"# Dana v2 language reference"}'),
+            a_ev("guide", "error[E0001]: # Dana v2 language reference"),
+            a_ev("column_lineage", json.dumps({"digest": "a" * 64, "targets": [], "error": "permission denied"})),
+            a_ev("explain", json.dumps({"digest": "a" * 64, "constants": "masked", "plan": [], "sinks": [], "isError": True})),
+            a_ev("lock_catalog", json.dumps({"lock_loaded": True, "policy": {}, "entries": [], "error": "failure"})),
             json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "call mcp__dana__check"}]}}),
             json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_bad", "name": "mcp__dana__check", "input": {}}]}}),
             json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_bad", "is_error": False, "content": [{"type": "text", "text": "permission denied"}]}]}}),
@@ -646,7 +651,10 @@ def run_self_test(dana_bin: Path) -> int:
             ("bypass", "schema InvoiceStub { x: Int }\nfn net_amount_stub(a: Int) -> Int { a }\npipeline normalized_stub(t: Table(InvoiceStub)) = t\n",
              'import "common/rules.dana"\n' + p07_ref_r.replace("schema Invoice", "schema  Invoice").replace("fn net_amount", "fn  net_amount").replace("pipeline normalized", "pipeline  normalized") + "\n" + p07_ref_j.replace('import "common/rules.dana"\n', "")),
             ("bad_fn", p07_ref_r.replace("gross - (discount ?? 0.00)", "gross + (discount ?? 0.00)").replace("net_amount(.gross, .discount)", ".gross - (.discount ?? 0.00)"), p07_ref_j),
+            ("unused_fn", p07_ref_r.replace("net_amount(.gross, .discount)", ".gross - (.discount ?? 0.00)"), p07_ref_j),
             ("id_norm", p07_ref_r.replace("t |> derive(net: net_amount(.gross, .discount)) |> where(.net >= 0.00)", "t"), p07_ref_j.replace("normalized(invoices.ok)", "invoices.ok |> derive(net: .gross - (.discount ?? 0.00)) |> where(.net >= 0.00)")),
+            ("bypass_counts", p07_ref_r, p07_ref_j.replace("pipeline dept_counts = clean", "pipeline dept_counts = invoices.ok |> derive(net: .gross - (.discount ?? 0.00)) |> where(.net >= 0.00)")),
+            ("bypass_details", p07_ref_r, p07_ref_j.replace("pipeline details = clean", "pipeline details = invoices.ok |> derive(net: .gross - (.discount ?? 0.00)) |> where(.net >= 0.00)")),
         ]
         for label, r_src, j_src in p07_cases:
             cdir = root / f"p07_{label}"
