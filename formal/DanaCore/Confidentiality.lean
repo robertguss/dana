@@ -569,4 +569,136 @@ theorem released_observer_noninterference (handle : Payload → String) (L : Tag
         simp only [List.getElem_map,observeReleasedIntent,hidx₁,hidx₂,hs,Option.bind_some,hob]
       rw [filterMap_eq_of_map_eq _ hmap,hts₁,hts₂]
 
+private theorem runPlans_ok_size (r : Request) (inputs : Array (Rows × Rows))
+    (ps : List Plan) (bags : Array Rows) (l l' : Label)
+    (h : (runPlans r inputs ps bags l).status = .ok l') :
+    (runPlans r inputs ps bags l).bags.size = bags.size + ps.length := by
+  induction ps generalizing bags l with
+  | nil => simp [runPlans]
+  | cons q qs ih =>
+    unfold runPlans at h ⊢
+    cases hev : evalPlan r.program bags.size q inputs bags r.live.permutations r.live.macs with
+    | error e => rw [hev] at h; dsimp only at h; cases h
+    | ok rows =>
+      rw [hev] at h; dsimp only at h ⊢
+      have := ih (bags.push rows) (l.join q.ty.outcome) h
+      simp at this ⊢; omega
+
+theorem coupled_released_observer_noninterference (handle : Payload → String) (L : TagSet)
+    (p : Program) (ctx : Context) (tests : List Environment) (a b : Environment)
+    (x y : List SourceResult) (keys : List DrawKey)
+    (checked : check p (some ctx) = .ok ())
+    (left : prepareSources p a = some x) (right : prepareSources p b = some y)
+    (htests : tests.length = p.tests.length)
+    (same : lowInputs L p.sources a.inputs b.inputs)
+    (macs : a.macs = b.macs)
+    (hnodup : keys.Nodup)
+    (hnoshuf : noShuffleInReleaseAncestors L p ctx)
+    (hrel : ∀ d : Schedule keys,
+      releaseTrace L ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩ =
+        releaseTrace L ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩)
+    (hokA : ∀ d : Schedule keys, ∃ os is ts,
+      (execute ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩).result = .ok os is ts)
+    (hokB : ∀ d : Schedule keys, ∃ os is ts,
+      (execute ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩).result = .ok os is ts) :
+    uniformEquivalent
+      (fun d : Schedule keys =>
+        observeReleased handle L p (some ctx)
+          (execute ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩))
+      (fun d : Schedule keys =>
+        observeReleased handle L p (some ctx)
+          (execute ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩)) := by
+  cases hjob : (jobOutcome p).within L with
+  | true =>
+    refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ?_⟩
+    unfold observeReleased releasedTranscript
+    simp only [hjob,↓reduceIte]
+    exact observer_noninterference handle L p ctx tests
+      {a with permutations := permutationsFor d} {b with permutations := permutationsFor d}
+      x y checked left right same rfl macs
+  | false =>
+    have extract : ∀ (env : Environment) (srcs : List SourceResult)
+        (os : List (Nat × Rows)) (is : List Intent) (ts : List Bool),
+        prepareSources p env = some srcs →
+        (execute ⟨p,ctx,env,tests⟩).result = .ok os is ts →
+        (∃ l, (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).status = .ok l ∧
+          ∃ d, stage (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).bags 0 p.sinks l = .ok (is,d)) ∧
+          ts = p.tests.map (fun _ => true) := by
+      intro env srcs os is ts hprep hres
+      unfold execute at hres
+      rw [checked] at hres; dsimp only at hres
+      split at hres
+      · cases hres
+      · rw [hprep] at hres; dsimp only at hres
+        unfold finish materialize at hres
+        cases hst : (evaluatedPrefix ⟨p,ctx,env,tests⟩ srcs).status with
+        | error e => simp only [hst,Except.map] at hres; cases hres
+        | ok l =>
+          simp only [hst,Except.map] at hres
+          split at hres
+          · cases hres
+          · rename_i is' d' hstg
+            split at hres
+            · cases hres
+            · injection hres with _ his hts
+              subst his; subst hts; exact ⟨⟨l,rfl,d',hstg⟩,rfl⟩
+    cases hg₁ : gather p.sources x bottom with
+    | error e =>
+      refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ?_⟩
+      obtain ⟨os₁,is₁,ts₁,hres₁⟩ := hokA d
+      obtain ⟨⟨l,hst,_⟩,_⟩ := extract {a with permutations := permutationsFor d} x os₁ is₁ ts₁ left hres₁
+      unfold evaluatedPrefix at hst; rw [hg₁] at hst; cases hst
+    | ok pair₁ =>
+      cases hg₂ : gather p.sources y bottom with
+      | error e =>
+        refine ⟨id,id,fun _ => rfl,fun _ => rfl,fun d => ?_⟩
+        obtain ⟨os₂,is₂,ts₂,hres₂⟩ := hokB d
+        obtain ⟨⟨l,hst,_⟩,_⟩ := extract {b with permutations := permutationsFor d} y os₂ is₂ ts₂ right hres₂
+        unfold evaluatedPrefix at hst; rw [hg₂] at hst; cases hst
+      | ok pair₂ =>
+        rcases pair₁ with ⟨ins₁,o₁⟩
+        rcases pair₂ with ⟨ins₂,o₂⟩
+        have hsizeB : ∀ d : Schedule keys,
+            (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩ y).bags.size = p.plans.length := by
+          intro d
+          obtain ⟨os₂,is₂,ts₂,hres₂⟩ := hokB d
+          obtain ⟨⟨l,hst,_⟩,_⟩ := extract {b with permutations := permutationsFor d} y os₂ is₂ ts₂ right hres₂
+          unfold evaluatedPrefix at hst ⊢; rw [hg₂] at hst ⊢
+          have := runPlans_ok_size ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩ ins₂.toArray p.plans #[] o₂ l hst
+          simpa using this
+        obtain ⟨F,G,hGF,hFG,_,hlow⟩ := shuffle_schedule_coupling_released
+          checked left right htests same macs hnodup hnoshuf hrel hsizeB ins₁ ins₂ o₁ o₂ hg₁ hg₂
+        refine ⟨F,G,hGF,hFG,fun d => ?_⟩
+        obtain ⟨os₁,is₁,ts₁,hres₁⟩ := hokA d
+        obtain ⟨os₂,is₂,ts₂,hres₂⟩ := hokB (F d)
+        unfold observeReleased releasedTranscript
+        simp only [hjob,Bool.false_eq_true,↓reduceIte,hres₁,hres₂]
+        cases hgate : (!ctx.exportEnabled || !hasVisibleSinkOutcome p (some ctx) L) with
+        | true => rfl
+        | false =>
+          simp only [Bool.false_eq_true,↓reduceIte]
+          obtain ⟨⟨l₁,_,d₁,hst₁⟩,hts₁⟩ := extract {a with permutations := permutationsFor d} x os₁ is₁ ts₁ left hres₁
+          obtain ⟨⟨l₂,_,d₂,hst₂⟩,hts₂⟩ := extract {b with permutations := permutationsFor (F d)} y os₂ is₂ ts₂ right hres₂
+          have hlen₁ : is₁.length = p.sinks.length := stage_length hst₁
+          have hlen₂ : is₂.length = p.sinks.length := stage_length hst₂
+          have hintents := intents_low_of_bags (handle := handle)
+            (a := {a with permutations := permutationsFor d})
+            (b := {b with permutations := permutationsFor (F d)})
+            checked left right (hlow d) hres₁ hres₂
+          have hmap : is₁.map (observeReleasedIntent handle L p (some ctx)) =
+              is₂.map (observeReleasedIntent handle L p (some ctx)) := by
+            apply List.ext_getElem (by simp [hlen₁,hlen₂])
+            intro k hk₁ hk₂
+            have hks : k < p.sinks.length := by simpa [hlen₁] using hk₁
+            have hs : p.sinks[k]? = some (p.sinks[k]'hks) := List.getElem?_eq_getElem hks
+            have hi₁ : is₁[k]? = some (is₁[k]'(by simpa using hk₁)) := List.getElem?_eq_getElem (by simpa using hk₁)
+            have hi₂ : is₂[k]? = some (is₂[k]'(by simpa using hk₂)) := List.getElem?_eq_getElem (by simpa using hk₂)
+            obtain ⟨r₁,_,hm₁⟩ := stage_get hst₁ k _ _ hs hi₁
+            obtain ⟨r₂,_,hm₂⟩ := stage_get hst₂ k _ _ hs hi₂
+            have hidx₁ : (is₁[k]'(by simpa using hk₁)).sink = k := by simpa using intent_index hm₁
+            have hidx₂ : (is₂[k]'(by simpa using hk₂)).sink = k := by simpa using intent_index hm₂
+            have hob := (hintents k _ _ _ hs hi₁ hi₂).2
+            simp only [List.getElem_map,observeReleasedIntent,hidx₁,hidx₂,hs,Option.bind_some,hob]
+          rw [filterMap_eq_of_map_eq _ hmap,hts₁,hts₂]
+
 end DanaCore

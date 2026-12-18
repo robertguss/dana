@@ -1,4 +1,4 @@
-import DanaCore.ConfDispatch
+import DanaCore.ConfAncestry
 
 namespace DanaCore
 
@@ -16,70 +16,6 @@ def noShuffleOrderClear (L : TagSet) (p : Program) : Prop :=
 def noNewlyVisibleRelease (L : TagSet) (p : Program) (ctx : Context) : Prop :=
   ∀ i q before, p.plans[i]? = some q → baselineReleaseType p i q.op ctx = some before →
     newlyVisible L before q.ty = false
-
-theorem runPlans_bags_prefix (r : Request) (inputs : Array (Rows × Rows))
-    (plans : List Plan) (bags : Array Rows) (l : Label) (k : Nat) (row : Rows)
-    (h : bags[k]? = some row) :
-    (runPlans r inputs plans bags l).bags[k]? = some row := by
-  induction plans generalizing bags l with
-  | nil => exact h
-  | cons q qs ih =>
-    unfold runPlans
-    split
-    · exact h
-    · apply ih
-      have hlt : k < bags.size := (Array.getElem?_eq_some_iff.mp h).1
-      rw [Array.getElem?_push,ite_eq_right_iff.mpr (fun heq => by omega)]; exact h
-
-theorem runPlans_step_eq (r : Request) (inputs : Array (Rows × Rows))
-    (k : Nat) (qs : List Plan) (bags : Array Rows) (l : Label)
-    (hsize : bags.size = k) (hqs : ∀ m, qs[m]? = r.program.plans[k + m]?)
-    (i : Nat) (q : Plan) (row : Rows)
-    (hi : k ≤ i) (hq : r.program.plans[i]? = some q)
-    (hbag : (runPlans r inputs qs bags l).bags[i]? = some row) :
-    ∃ pre : Array Rows, pre.size = i ∧
-      (∀ m, m < i → pre[m]? = (runPlans r inputs qs bags l).bags[m]?) ∧
-      evalPlan r.program i q inputs pre r.live.permutations r.live.macs = .ok row := by
-  induction qs generalizing k bags l with
-  | nil =>
-    simp only [runPlans] at hbag
-    have hlt := (Array.getElem?_eq_some_iff.mp hbag).1
-    omega
-  | cons q0 rest ih =>
-    have hq0 : r.program.plans[k]? = some q0 := by simpa using (hqs 0).symm
-    unfold runPlans at hbag
-    rw [hsize] at hbag
-    cases hev : evalPlan r.program k q0 inputs bags r.live.permutations r.live.macs with
-    | error e =>
-      rw [hev] at hbag; dsimp only at hbag
-      have hlt := (Array.getElem?_eq_some_iff.mp hbag).1
-      omega
-    | ok rows0 =>
-      have hstep_run : runPlans r inputs (q0 :: rest) bags l =
-          runPlans r inputs rest (bags.push rows0) (l.join q0.ty.outcome) := by
-        conv => lhs; unfold runPlans
-        rw [hsize,hev]
-      rw [hev] at hbag; dsimp only at hbag
-      by_cases hki : k = i
-      · subst hki
-        rw [hq0] at hq; injection hq with heq; subst heq
-        have hget : (runPlans r inputs rest (bags.push rows0) (l.join q0.ty.outcome)).bags[k]? = some rows0 :=
-          runPlans_bags_prefix r inputs rest (bags.push rows0) _ k rows0 (by rw [← hsize,Array.getElem?_push_size])
-        rw [hget] at hbag; injection hbag with hr; subst hr
-        refine ⟨bags,hsize,?_,hev⟩
-        intro m hm
-        have hlt : m < bags.size := by omega
-        have hbm : (bags.push rows0)[m]? = bags[m]? := by
-          rw [Array.getElem?_push,ite_eq_right_iff.mpr (fun heq => by omega)]
-        cases hbm' : bags[m]? with
-        | none => have := Array.getElem?_eq_none_iff.mp hbm'; omega
-        | some v =>
-          rw [hstep_run]
-          exact (runPlans_bags_prefix r inputs rest (bags.push rows0) _ m v (by rw [hbm,hbm'])).symm
-      · have hqs' : ∀ m, rest[m]? = r.program.plans[k + 1 + m]? := fun m => by
-          rw [show k + 1 + m = k + (m + 1) by omega]; exact hqs (m + 1)
-        rw [hstep_run]
-        exact ih (k + 1) (bags.push rows0) (l.join q0.ty.outcome) (by simp [hsize]) hqs' (by omega) hbag
 
 theorem runPlans_take_agree (r : Request) (inputs : Array (Rows × Rows))
     (k : Nat) (l₁ l₂ : Label) :
@@ -208,6 +144,10 @@ private def causal {keys : List DrawKey} (k : Nat) (F : Schedule keys → Schedu
 private def fixesGe {keys : List DrawKey} (k : Nat) (F : Schedule keys → Schedule keys) : Prop :=
   ∀ d c, k ≤ c.val.1 → F d c = d c
 
+private def fixesFrozen {keys : List DrawKey} (frozen : Nat → Prop)
+    (F : Schedule keys → Schedule keys) : Prop :=
+  ∀ d c, frozen c.val.1 → F d c = d c
+
 theorem drawRows_eq_of_visible {L : TagSet} {t : TableTy} {a b : Rows}
     (heq : a.map (visibleRow L t) = b.map (visibleRow L t)) (idxs : List Nat) :
     (idxs.filterMap fun k => a[k]?).map (visibleRow L t) =
@@ -246,20 +186,33 @@ private theorem schedule_val_congr {keys : List DrawKey} (d : Schedule keys) {i 
     (d ⟨(i,n),h1⟩).val = (d ⟨(i,m),h2⟩).val := by
   subst h; rfl
 
-theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
+theorem shuffle_schedule_coupling_gen {L : TagSet} {p : Program} {ctx : Context}
     {tests : List Environment} {a b : Environment} {x y : List SourceResult}
     {keys : List DrawKey}
+    (frozen : Nat → Prop)
     (hchk : check p (some ctx) = .ok ())
     (hleft : prepareSources p a = some x) (hright : prepareSources p b = some y)
     (hsame : lowInputs L p.sources a.inputs b.inputs)
     (hmacs : a.macs = b.macs)
     (hnodup : keys.Nodup)
-    (hnodet : noNewlyVisibleRelease L p ctx)
+    (hfrozen_shuf : ∀ (i j : Nat) (q prev : Plan),
+      frozen i → p.plans[i]? = some q → q.op = .shuffle j → p.plans[j]? = some prev →
+      q.ty.membership.within L = true → q.ty.order.within L = true → prev.ty.order.within L = true)
+    (hrel_step : ∀ (d d' : Schedule keys) (i : Nat) (q : Plan) (before : TableTy)
+      (row₁ row₂ : Rows),
+      p.plans[i]? = some q →
+      baselineReleaseType p i q.op ctx = some before →
+      newlyVisible L before q.ty = true →
+      (∀ c, frozen c.val.1 → d' c = d c) →
+      (evaluatedPrefix ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩ x).bags[i]? = some row₁ →
+      (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor d'},tests⟩ y).bags[i]? = some row₂ →
+      disclosure L q.ty row₁ = disclosure L q.ty row₂)
     (ins₁ ins₂ : List (Rows × Rows)) (o₁ o₂ : Label)
     (hg₁ : gather p.sources x bottom = .ok (ins₁,o₁))
     (hg₂ : gather p.sources y bottom = .ok (ins₂,o₂)) :
     ∃ (F G : Schedule keys → Schedule keys),
       (∀ d, G (F d) = d) ∧ (∀ d, F (G d) = d) ∧
+      (∀ d c, frozen c.val.1 → F d c = d c) ∧
       ∀ (d : Schedule keys) (i : Nat) (q : Plan) (row₁ row₂ : Rows),
         p.plans[i]? = some q →
         (evaluatedPrefix ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩ x).bags[i]? = some row₁ →
@@ -314,6 +267,7 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
       ∃ (F G : Schedule keys → Schedule keys),
         (∀ d, G (F d) = d) ∧ (∀ d, F (G d) = d) ∧
         causal k F ∧ causal k G ∧ fixesGe k F ∧ fixesGe k G ∧
+        fixesFrozen frozen F ∧ fixesFrozen frozen G ∧
         ∀ d i q row₁ row₂, i < k → p.plans[i]? = some q →
           (bagsA k d)[i]? = some row₁ → (bagsB k (F d))[i]? = some row₂ →
           lowTable L q.ty row₁ row₂ := by
@@ -323,12 +277,14 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
       intro _
       refine ⟨id,id,fun _ => rfl,fun _ => rfl,
         fun _ _ h c hc => h c hc,fun _ _ h c hc => h c hc,
+        fun _ _ _ => rfl,fun _ _ _ => rfl,
         fun _ _ _ => rfl,fun _ _ _ => rfl,fun _ _ _ _ _ hi => by omega⟩
     | succ k ih =>
       intro hkle
-      obtain ⟨Fk,Gk,hGF,hFG,hcaF,hcaG,hfixF,hfixG,hlow⟩ := ih (by omega)
+      obtain ⟨Fk,Gk,hGF,hFG,hcaF,hcaG,hfixF,hfixG,hfrF,hfrG,hlow⟩ := ih (by omega)
       have hstep_low : ∀ (F : Schedule keys → Schedule keys),
           (∀ d c, c.val.1 < k → F d c = Fk d c) →
+          fixesFrozen frozen F →
           (∀ d j prev row₁ row₂ q, p.plans[k]? = some q → q.op = .shuffle j → p.plans[j]? = some prev →
             q.ty.membership.within L = true → q.ty.order.within L = true →
             (bagsA (k + 1) d)[k]? = some row₁ → (bagsB (k + 1) (F d))[k]? = some row₂ →
@@ -336,7 +292,7 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
           ∀ d i q row₁ row₂, i < k + 1 → p.plans[i]? = some q →
             (bagsA (k + 1) d)[i]? = some row₁ → (bagsB (k + 1) (F d))[i]? = some row₂ →
             lowTable L q.ty row₁ row₂ := by
-        intro F hFlt hshuf_k d i q row₁ row₂ hi hq hb₁ hb₂
+        intro F hFlt hFfr hshuf_k d i q row₁ row₂ hi hq hb₁ hb₂
         have hbagA_lt : ∀ m < k, (bagsA (k + 1) d)[m]? = (bagsA k d)[m]? := fun m hm => by
           rw [hbagsA_eq d (k + 1) m (by omega),hbagsA_eq d k m hm]
         have hbagB_lt : ∀ m < k, (bagsB (k + 1) (F d))[m]? = (bagsB k (Fk d))[m]? := fun m hm => by
@@ -378,7 +334,7 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
               rw [← hdepB i (F d) (Fk d) (hFlt d),hbagsB_eq (F d) i j hj]; exact hp₂
             exact hlow d j prev r₁ r₂ hj hpj h1 h2
           exact evalPlan_conf_step hchk hq htpre₁ htpre₂ hins hprev_k hmacs hev₁ hev₂
-            (fun before hbase hnew => absurd hnew (by rw [hnodet i q before hq hbase]; decide))
+            (fun before hbase hnew => hrel_step d (F d) i q before row₁ row₂ hq hbase hnew (hFfr d) hb₁' hb₂')
             (fun j prev hop hpj hm ho => hshuf_k d j prev row₁ row₂ q hq hop hpj hm ho hb₁ hb₂)
       cases hqk : p.plans[k]? with
       | none => have := List.getElem?_eq_none_iff.mp hqk; omega
@@ -526,8 +482,17 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
               have hfixG' : fixesGe (k + 1) bwd := fun d c hc => by
                 have hne : c.val.1 ≠ k := by omega
                 dsimp only [bwd]; simp only [hne,↓reduceDIte]; exact hfixG d c (by omega)
-              refine ⟨fwd,bwd,hGF',hFG',hcaF',hcaG',hfixF',hfixG',?_⟩
-              apply hstep_low fwd hfwd_lt
+              have hnot_fr : ¬ frozen k := fun hfk => by
+                have := hfrozen_shuf k j q prev hfk hqk hop hpj hqm hqo
+                rw [hpo] at this; cases this
+              have hfrF' : fixesFrozen frozen fwd := fun d c hfc => by
+                have hne : c.val.1 ≠ k := fun heq => hnot_fr (heq ▸ hfc)
+                dsimp only [fwd]; simp only [hne,↓reduceDIte]; exact hfrF d c hfc
+              have hfrG' : fixesFrozen frozen bwd := fun d c hfc => by
+                have hne : c.val.1 ≠ k := fun heq => hnot_fr (heq ▸ hfc)
+                dsimp only [bwd]; simp only [hne,↓reduceDIte]; exact hfrG d c hfc
+              refine ⟨fwd,bwd,hGF',hFG',hcaF',hcaG',hfixF',hfixG',hfrF',hfrG',?_⟩
+              apply hstep_low fwd hfwd_lt hfrF'
               intro d j' prev' row₁ row₂ q' hqk' hop' hpj' _ _ hb₁ hb₂
               rw [hqk] at hqk'; injection hqk' with hqq; subst hqq
               rw [hop] at hop'; injection hop' with hjj; subst hjj
@@ -581,14 +546,14 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
                 simpa [drawRows,hfwd_val] using hdrawn
               · simp only [hmem_k,↓reduceDIte] at hev₁; cases hev₁
             · refine ⟨Fk,Gk,hGF,hFG,fun d₁ d₂ hlt c hc => ?_,fun d₁ d₂ hlt c hc => ?_,
-                fun d c hc => hfixF d c (by omega),fun d c hc => hfixG d c (by omega),?_⟩
+                fun d c hc => hfixF d c (by omega),fun d c hc => hfixG d c (by omega),hfrF,hfrG,?_⟩
               · by_cases hck : c.val.1 < k
                 · exact hcaF d₁ d₂ (fun c' hc' => hlt c' (by omega)) c hck
                 · rw [hfixF d₁ c (by omega),hfixF d₂ c (by omega)]; exact hlt c hc
               · by_cases hck : c.val.1 < k
                 · exact hcaG d₁ d₂ (fun c' hc' => hlt c' (by omega)) c hck
                 · rw [hfixG d₁ c (by omega),hfixG d₂ c (by omega)]; exact hlt c hc
-              · apply hstep_low Fk (fun _ _ _ => rfl)
+              · apply hstep_low Fk (fun _ _ _ => rfl) hfrF
                 intro d j' prev' row₁ row₂ q' hqk' hop' hpj' hqm hqo hb₁ hb₂
                 rw [hqk] at hqk'; injection hqk' with hqq; subst hqq
                 rw [hop] at hop'; injection hop' with hjj; subst hjj
@@ -635,22 +600,116 @@ theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
                 · simp only [hmem_k,↓reduceDIte] at hev₁; cases hev₁
         | _ =>
           refine ⟨Fk,Gk,hGF,hFG,fun d₁ d₂ hlt c hc => ?_,fun d₁ d₂ hlt c hc => ?_,
-            fun d c hc => hfixF d c (by omega),fun d c hc => hfixG d c (by omega),?_⟩
+            fun d c hc => hfixF d c (by omega),fun d c hc => hfixG d c (by omega),hfrF,hfrG,?_⟩
           · by_cases hck : c.val.1 < k
             · exact hcaF d₁ d₂ (fun c' hc' => hlt c' (by omega)) c hck
             · rw [hfixF d₁ c (by omega),hfixF d₂ c (by omega)]; exact hlt c hc
           · by_cases hck : c.val.1 < k
             · exact hcaG d₁ d₂ (fun c' hc' => hlt c' (by omega)) c hck
             · rw [hfixG d₁ c (by omega),hfixG d₂ c (by omega)]; exact hlt c hc
-          · apply hstep_low Fk (fun _ _ _ => rfl)
+          · apply hstep_low Fk (fun _ _ _ => rfl) hfrF
             intro _ _ _ _ _ q' hqk' hop'
             rw [hqk] at hqk'; injection hqk' with hqq; subst hqq
             rw [hop] at hop'; cases hop'
-  obtain ⟨F,G,hGF,hFG,_,_,_,_,hlow⟩ := hprefix p.plans.length (Nat.le_refl _)
-  refine ⟨F,G,hGF,hFG,fun d i q row₁ row₂ hq hb₁ hb₂ => ?_⟩
+  obtain ⟨F,G,hGF,hFG,_,_,_,_,hfrF,_,hlow⟩ := hprefix p.plans.length (Nat.le_refl _)
+  refine ⟨F,G,hGF,hFG,hfrF,fun d i q row₁ row₂ hq hb₁ hb₂ => ?_⟩
   have hilt : i < p.plans.length := (List.getElem?_eq_some_iff.mp hq).1
   rw [← hbagsA_eq d p.plans.length i hilt] at hb₁
   rw [← hbagsB_eq (F d) p.plans.length i hilt] at hb₂
   exact hlow d i q row₁ row₂ hilt hq hb₁ hb₂
+
+theorem shuffle_schedule_coupling {L : TagSet} {p : Program} {ctx : Context}
+    {tests : List Environment} {a b : Environment} {x y : List SourceResult}
+    {keys : List DrawKey}
+    (hchk : check p (some ctx) = .ok ())
+    (hleft : prepareSources p a = some x) (hright : prepareSources p b = some y)
+    (hsame : lowInputs L p.sources a.inputs b.inputs)
+    (hmacs : a.macs = b.macs)
+    (hnodup : keys.Nodup)
+    (hnodet : noNewlyVisibleRelease L p ctx)
+    (ins₁ ins₂ : List (Rows × Rows)) (o₁ o₂ : Label)
+    (hg₁ : gather p.sources x bottom = .ok (ins₁,o₁))
+    (hg₂ : gather p.sources y bottom = .ok (ins₂,o₂)) :
+    ∃ (F G : Schedule keys → Schedule keys),
+      (∀ d, G (F d) = d) ∧ (∀ d, F (G d) = d) ∧
+      ∀ (d : Schedule keys) (i : Nat) (q : Plan) (row₁ row₂ : Rows),
+        p.plans[i]? = some q →
+        (evaluatedPrefix ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩ x).bags[i]? = some row₁ →
+        (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor (F d)},tests⟩ y).bags[i]? = some row₂ →
+        lowTable L q.ty row₁ row₂ := by
+  obtain ⟨F,G,hGF,hFG,_,hlow⟩ := shuffle_schedule_coupling_gen (fun _ => False) hchk hleft hright hsame hmacs hnodup
+    (fun _ _ _ _ hf => False.elim hf)
+    (fun _ _ i q before _ _ hq hbase hnew _ _ _ => absurd hnew (by rw [hnodet i q before hq hbase]; decide))
+    ins₁ ins₂ o₁ o₂ hg₁ hg₂
+  exact ⟨F,G,hGF,hFG,hlow⟩
+
+theorem shuffle_schedule_coupling_released {L : TagSet} {p : Program} {ctx : Context}
+    {tests : List Environment} {a b : Environment} {x y : List SourceResult}
+    {keys : List DrawKey}
+    (hchk : check p (some ctx) = .ok ())
+    (hleft : prepareSources p a = some x) (hright : prepareSources p b = some y)
+    (htests : tests.length = p.tests.length)
+    (hsame : lowInputs L p.sources a.inputs b.inputs)
+    (hmacs : a.macs = b.macs)
+    (hnodup : keys.Nodup)
+    (hnoshuf : noShuffleInReleaseAncestors L p ctx)
+    (hrel : ∀ d : Schedule keys,
+      releaseTrace L ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩ =
+        releaseTrace L ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩)
+    (hsizeB : ∀ d : Schedule keys,
+      (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩ y).bags.size = p.plans.length)
+    (ins₁ ins₂ : List (Rows × Rows)) (o₁ o₂ : Label)
+    (hg₁ : gather p.sources x bottom = .ok (ins₁,o₁))
+    (hg₂ : gather p.sources y bottom = .ok (ins₂,o₂)) :
+    ∃ (F G : Schedule keys → Schedule keys),
+      (∀ d, G (F d) = d) ∧ (∀ d, F (G d) = d) ∧
+      (∀ d c, isReleaseAncestor L p ctx c.val.1 → F d c = d c) ∧
+      ∀ (d : Schedule keys) (i : Nat) (q : Plan) (row₁ row₂ : Rows),
+        p.plans[i]? = some q →
+        (evaluatedPrefix ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩ x).bags[i]? = some row₁ →
+        (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor (F d)},tests⟩ y).bags[i]? = some row₂ →
+        lowTable L q.ty row₁ row₂ := by
+  apply shuffle_schedule_coupling_gen (isReleaseAncestor L p ctx) hchk hleft hright hsame hmacs hnodup hnoshuf
+    _ ins₁ ins₂ o₁ o₂ hg₁ hg₂
+  intro d d' i q before row₁ row₂ hq hbase hnew hagree hb₁ hb₂
+  have hilt : i < p.plans.length := (List.getElem?_eq_some_iff.mp hq).1
+  have hltB : i < (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩ y).bags.size := by
+    rw [hsizeB d]; exact hilt
+  let row₂_d := (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩ y).bags[i]'hltB
+  have hb₂_d : (evaluatedPrefix ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩ y).bags[i]? = some row₂_d :=
+    Array.getElem?_eq_getElem hltB
+  have hrun₂ : (runPlans ⟨p,ctx,{b with permutations := permutationsFor d'},tests⟩ ins₂.toArray p.plans #[] o₂).bags[i]? = some row₂ := by
+    unfold evaluatedPrefix at hb₂; rw [hg₂] at hb₂; exact hb₂
+  have hrun₂_d : (runPlans ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩ ins₂.toArray p.plans #[] o₂).bags[i]? = some row₂_d := by
+    unfold evaluatedPrefix at hb₂_d; rw [hg₂] at hb₂_d; exact hb₂_d
+  have hrow_eq : row₂ = row₂_d :=
+    bag_independent_of_non_ancestor_perms
+      (env₁ := {b with permutations := permutationsFor d'})
+      (env₂ := {b with permutations := permutationsFor d})
+      rfl (fun m n hanc => by
+        rw [permutationsFor_filter_unique hnodup d' m n, permutationsFor_filter_unique hnodup d m n]
+        split
+        · rename_i hm
+          have hfr : isReleaseAncestor L p ctx m := ⟨i, ⟨q, before, hq, hbase, hnew⟩, hanc⟩
+          rw [hagree ⟨(m, n), hm⟩ hfr]
+        · rfl) hrun₂ hrun₂_d
+  have hinf : inferPlan p i q.op (some ctx) = .ok q.ty :=
+    (graph_checked hchk).2 (q,i) (List.mem_zipIdx_iff_getElem?.mpr hq)
+  obtain ⟨raw,hraw,hfl,hm,_,_,_⟩ := inferPlan_raw_fields hinf
+  have hrelty : releaseType p i q.op (some ctx) = .ok raw := by
+    unfold baselineReleaseType at hbase
+    cases hop : q.op <;> simp [hop,releasePoint] at hbase
+    all_goals unfold inferRaw at hraw; rw [hop] at hraw; exact hraw
+  obtain ⟨before',hbase',happ_imp⟩ := release_baseline_facts hrelty
+  rw [hbase] at hbase'; injection hbase' with hbe; subst hbe
+  have hnew_raw : newlyVisible L before raw = true := by
+    unfold newlyVisible at hnew ⊢; rw [← hm,← hfl]; exact hnew
+  have happ : ctx.approvals.any (·.1 == i) = true := happ_imp L hnew_raw
+  have hm₁ := (releaseTrace_mem_unique (r := ⟨p,ctx,{a with permutations := permutationsFor d},tests⟩)
+    hchk hleft htests happ hq hbase hnew hb₁).1
+  rw [hrel d] at hm₁
+  rw [hrow_eq]
+  exact (releaseTrace_mem_unique (r := ⟨p,ctx,{b with permutations := permutationsFor d},tests⟩)
+    hchk hright htests happ hq hbase hnew hb₂_d).2 _ hm₁
 
 end DanaCore

@@ -83,6 +83,8 @@ import DanaCore
 #print axioms DanaCore.release_rendering
 #print axioms DanaCore.observer_noninterference
 #print axioms DanaCore.released_observer_noninterference
+#print axioms DanaCore.bag_independent_of_non_ancestor_perms
+#print axioms DanaCore.coupled_released_observer_noninterference
 
 #print axioms DanaCore.join_grain
 #print axioms DanaCore.summary_grain

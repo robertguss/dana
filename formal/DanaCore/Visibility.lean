@@ -10,11 +10,22 @@ def lowTable (L : TagSet) (t : TableTy) (a b : Rows) : Prop :=
     if t.order.within L then a.map (visibleRow L t) = b.map (visibleRow L t)
     else (a.map (visibleRow L t)).Perm (b.map (visibleRow L t))
 
+def redactedTags (tags : TagSet) : String :=
+  "[REDACTED:" ++ String.intercalate "," ((tags.mergeSort (· ≤ ·)).eraseDups) ++ "]"
+
+def detHandle : Payload → String
+  | .text s =>
+    let bs := s.toUTF8.data
+    "[UNTRUSTED_DET:len=" ++ toString bs.size ++ ":hex=" ++ bytesHex bs ++ "]"
+  | .bytes bs =>
+    "[UNTRUSTED_DET:len=" ++ toString bs.size ++ ":hex=" ++ bytesHex bs ++ "]"
+  | _ => ""
+
 def renderVisible (handle : Payload → String) (L : TagSet) : List Field → List Value → List Sx
   | [],_ => []
   | f::fs,vs =>
     if !f.label.within L then
-      .str ("[REDACTED:" ++ String.intercalate "," f.label.tags ++ "]") :: renderVisible handle L fs vs
+      .str (redactedTags f.label.tags) :: renderVisible handle L fs vs
     else match vs with
       | [] => []
       | v::rest =>
@@ -120,6 +131,11 @@ inductive Transcript where
   | failure (code : Code)
   | success (outputs : List (Nat × List String)) (tests : List Bool)
   deriving BEq, Repr
+
+def renderTranscript : Transcript → String
+  | .withheld => "(withheld)\n"
+  | .failure code => (Sx.seq [.atom "failure", put code]).render ++ "\n"
+  | .success outputs tests => (Sx.seq [.atom "success", put outputs, put tests]).render ++ "\n"
 
 def observeIntent (handle : Payload → String) (L : TagSet) (p : Program) (x : Intent) :=
   p.sinks[x.sink]?.bind fun s =>

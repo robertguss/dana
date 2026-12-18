@@ -25,6 +25,8 @@ required = {
     "DanaCore.schema_soundness",
     "DanaCore.confidentiality",
     "DanaCore.released_observer_noninterference",
+    "DanaCore.bag_independent_of_non_ancestor_perms",
+    "DanaCore.coupled_released_observer_noninterference",
     "DanaCore.integrity",
     "DanaCore.grain_soundness",
     "DanaCore.ternary_sound",

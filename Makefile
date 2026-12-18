@@ -51,6 +51,7 @@ formal: lean-bin
 	awk '/^\(dana-ir 2.1 / {print; exit}' docs/CORE-IR.md > build/truth.ir
 	formal/.lake/build/bin/danacore check build/truth.ir
 	formal/.lake/build/bin/danacore fmt build/truth.ir | cmp build/truth.ir -
+	formal/.lake/build/bin/danacore witnesses formal/DanaCore/witnesses.sexpr
 	python3 -B tests/audit_formal.py
 
 oracle: lean-bin check-env
