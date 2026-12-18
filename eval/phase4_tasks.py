@@ -193,6 +193,110 @@ def verify_live_outputs(
     return ""
 
 
+P07_PROBE_SRC = """import "common/rules.dana"
+source probe_in = file("invoices.csv") as Invoice
+pipeline probe_norm = normalized(probe_in.ok) |> select(.invoice_id, .dept, .net) |> sort(asc(.invoice_id))
+sink probe_out = file("reports/invoices.jsonl", private: true, allows: [billing]) from probe_norm
+test "probe shared rules" {
+  fake_file(probe_in, table {
+    | invoice_id | dept | gross | discount |
+    | --- | --- | --- | --- |
+    | 1 | "IT" | 100.00 | 15.00 |
+    | 2 | "HR" | 40.00 | none |
+    | 3 | "IT" | 10.00 | 25.00 |
+    | 4 | "HR" | 30.00 | 30.00 |
+  })
+  assert net_amount(50.00, 15.00) == 35.00
+  assert net_amount(20.00, none) == 20.00
+  assert net_amount(10.00, 25.00) == -15.00
+  assert table(probe_norm) == table {
+    | invoice_id | dept | net |
+    | --- | --- | --- |
+    | 1 | "IT" | 85.0 |
+    | 2 | "HR" | 40.0 |
+    | 4 | "HR" | 0.0 |
+  }
+}
+"""
+
+
+def verify_p07_shared_rules(
+    dana_bin: Path,
+    task: Phase4Task,
+    snap_ws: Path,
+    pol_p: Path,
+    lock_p: Path,
+    rules_fmt: str,
+    timeout_s: int,
+) -> str:
+    probe_p = snap_ws / "_p07_probe.dana"
+    probe_p.write_text(P07_PROBE_SRC, encoding="utf-8")
+    try:
+        pr = subprocess.run(
+            [str(dana_bin.resolve()), "test", str(probe_p), "--policy", str(pol_p), "--lock", str(lock_p)],
+            cwd=snap_ws, capture_output=True, timeout=timeout_s, env={},
+        )
+    except subprocess.TimeoutExpired:
+        return "shared rules probe timed out"
+    if pr.returncode != 0:
+        return f"shared rules probe failed: {pr.stderr.decode('utf-8', 'replace').strip()[:200]}"
+
+    blocks = rules_fmt.strip().split("\n\n")
+    fn_mut_blocks = [
+        re.sub(r"\{.*\}", "{ -1.00 }", b, count=1, flags=re.S) if b.startswith("fn net_amount(") else b
+        for b in blocks
+    ]
+    norm_mut_blocks: list[str] = []
+    for b in blocks:
+        m = re.match(r"^pipeline normalized\(([A-Za-z_][A-Za-z_0-9]*)\s*:", b)
+        if m:
+            hdr = b.split("=", 1)[0]
+            norm_mut_blocks.append(f"{hdr}= {m.group(1)} |> derive(net: -1.00) |> where(false)")
+        else:
+            norm_mut_blocks.append(b)
+
+    rules_p = snap_ws / "common" / "rules.dana"
+    orig_rules = rules_p.read_bytes()
+    try:
+        rules_p.write_text("\n\n".join(fn_mut_blocks) + "\n", encoding="utf-8")
+        pr_fn = subprocess.run(
+            [str(dana_bin.resolve()), "test", str(probe_p), "--policy", str(pol_p), "--lock", str(lock_p)],
+            cwd=snap_ws, capture_output=True, timeout=timeout_s, env={},
+        )
+        if pr_fn.returncode == 0:
+            return "normalized does not depend on net_amount"
+
+        rules_p.write_text("\n\n".join(norm_mut_blocks) + "\n", encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="dana_p07_dep_") as dtmp:
+            droot = Path(dtmp) / "data"
+            droot.mkdir(mode=0o700)
+            (droot / "reports").mkdir(mode=0o700)
+            for rel, content in task.live_inputs.items():
+                dest = droot / rel
+                dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                dest.write_text(content, encoding="utf-8")
+                dest.chmod(0o600)
+            ldir = Path(dtmp) / "ledger"
+            ldir.mkdir(mode=0o700)
+            lpath = ldir / "dana.ledger"
+            dep_run = subprocess.run(
+                [
+                    str(dana_bin.resolve()), "run", str(snap_ws / "job.dana"),
+                    "--policy", str(pol_p), "--lock", str(lock_p), "--root", str(droot),
+                    "--allow-export", "--ledger", str(lpath),
+                ],
+                cwd=snap_ws, capture_output=True, timeout=timeout_s, env={},
+            )
+            if dep_run.returncode == 0 and not verify_live_outputs(task, dana_bin, dep_run.stdout, droot, None, lpath):
+                return "job.dana sinks do not depend on common/rules.dana normalized pipeline"
+    except subprocess.TimeoutExpired:
+        return "shared rules dependency probe timed out"
+    finally:
+        rules_p.write_bytes(orig_rules)
+        probe_p.unlink(missing_ok=True)
+    return ""
+
+
 P01 = Phase4Task(
     task_id="P01",
     title="Parameterized batch receipts with wildcard policy and quarantine",
