@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 import csv
+import hashlib
+import hmac
 import io
 import json
 import re
@@ -52,16 +54,21 @@ def read_parquet_rows(
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        table = pq.ParquetFile(parquet_path).read()
+        pq_file = pq.ParquetFile(parquet_path)
+        table = pq_file.read()
         if expected_types:
             if len(table.schema) != len(expected_types):
                 raise RuntimeError("parquet column count mismatch")
-            for field_meta, want_ty in zip(table.schema, expected_types):
+            for idx, (field_meta, want_ty) in enumerate(zip(table.schema, expected_types)):
                 actual_ty = field_meta.type
-                if want_ty == "text" and not (pa.types.is_string(actual_ty) or pa.types.is_large_string(actual_ty)):
-                    raise RuntimeError(f"parquet column {field_meta.name} expected text, got {actual_ty}")
-                if want_ty == "int" and not pa.types.is_integer(actual_ty):
-                    raise RuntimeError(f"parquet column {field_meta.name} expected int, got {actual_ty}")
+                phys_ty = pq_file.schema.column(idx).physical_type
+                if want_ty == "text" and not (
+                    (pa.types.is_string(actual_ty) or pa.types.is_large_string(actual_ty))
+                    and phys_ty == "BYTE_ARRAY"
+                ):
+                    raise RuntimeError(f"parquet column {field_meta.name} expected text/BYTE_ARRAY, got {actual_ty}/{phys_ty}")
+                if want_ty == "int" and not (actual_ty == pa.int64() and phys_ty == "INT64"):
+                    raise RuntimeError(f"parquet column {field_meta.name} expected int64/INT64, got {actual_ty}/{phys_ty}")
         pydict = table.to_pydict()
         return [tuple(table.column_names), *(tuple(str(v) for v in row) for row in zip(*pydict.values()))]
     except ImportError:
@@ -162,6 +169,11 @@ def verify_live_outputs(
                         else:
                             if not isinstance(g_val, str) or not re.fullmatch(r"1-[0-9a-f]{64}", g_val):
                                 return f"invalid pseudonym format: {g_val!r}"
+                            secret_key = task.secrets.get("intake_key", "")
+                            preimage = f'(pseudonym 1 "ssn" ((text false) "{e_val}"))\n'.encode("utf-8")
+                            want_hash = "1-" + hmac.new(secret_key.encode("utf-8"), preimage, hashlib.sha256).hexdigest()
+                            if g_val != want_hash:
+                                return f"pseudonym digest mismatch for row: got {g_val!r}, expected {want_hash!r}"
                             if e_val in seen and seen[e_val] != g_val:
                                 return "pseudonym not deterministic across identical input"
                             seen[e_val] = g_val
@@ -420,7 +432,8 @@ test "complementary suppression" {
             json.dumps({"person_id": pid, "program": prog, "credits": cr})
             for pid, prog, cr in [
                 (1, "Small", 2), (2, "Small", 2),
-                *[(10 + i, "Med", 3) for i in range(5)],
+                *[(10 + i, "Alpha", 3) for i in range(5)],
+                *[(40 + i, "Keep5", 2) for i in range(5)],
                 (20, "KeepC", 2), (20, "KeepC", 2),
                 *[(21 + i, "KeepC", 4) for i in range(5)],
                 *[(30 + i, "KeepD", 5) for i in range(7)],
@@ -428,11 +441,11 @@ test "complementary suppression" {
         ) + "\n"
     },
     required_explain_substrings=("suppress_small_groups(", "shuffle(", 'file("reports/program_credits.parquet", private=true'),
-    mutation_file="job.dana", mutation_before="min: 5", mutation_after="min: 7",
+    mutation_file="job.dana", mutation_before="min: 5", mutation_after="min: 6",
     expected_parquet_path="reports/program_credits.parquet",
     expected_parquet_schema="schema VerifyRow {\n  program: Text\n  headcount: Int\n  credits: Int\n}",
     expected_parquet_types=("text", "int", "int"),
-    expected_parquet_rows=((P05_VERIFY_LOCK,), ("program", "headcount", "credits"), ("KeepC", "6", "24"), ("KeepD", "7", "35")),
+    expected_parquet_rows=((P05_VERIFY_LOCK,), ("program", "headcount", "credits"), ("Keep5", "5", "10"), ("KeepC", "6", "24"), ("KeepD", "7", "35")),
 )
 
 P06 = Phase4Task(
@@ -454,7 +467,7 @@ P06 = Phase4Task(
     sqlite_setup=(
         "CREATE TABLE events (event_id BIGINT PRIMARY KEY NOT NULL, person_id BIGINT NOT NULL, points BIGINT NOT NULL);"
         "CREATE TABLE person_totals (person_id BIGINT PRIMARY KEY NOT NULL, event_count BIGINT NOT NULL, total_points BIGINT NOT NULL);"
-        "INSERT INTO events VALUES (1, 10, 5), (2, 10, 7), (3, 20, 4), (4, 20, -1);"
+        "INSERT INTO events VALUES (1, 10, 5), (2, 10, 7), (3, 20, 4), (4, 20, -1), (5, 10, 3);"
         "INSERT INTO person_totals VALUES (10, 1, 1), (30, 2, 9);"
     ),
     needs_export=True,
@@ -473,7 +486,7 @@ test "per person summary" {
     required_explain_substrings=('db(Campus, "events")', "summarize(", 'db_upsert(Campus, "person_totals"'),
     mutation_file="job.dana", mutation_before="sum(.points)", mutation_after="sum(.points + 1)",
     expected_sqlite_query="SELECT person_id, event_count, total_points FROM person_totals ORDER BY person_id",
-    expected_sqlite_rows=((10, 2, 12), (20, 2, 3), (30, 2, 9)),
+    expected_sqlite_rows=((10, 3, 15), (20, 2, 3), (30, 2, 9)),
 )
 
 P07 = Phase4Task(

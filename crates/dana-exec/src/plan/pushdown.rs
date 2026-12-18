@@ -101,7 +101,7 @@ pub fn analyze_program(program: &Program, lock: Option<&SchemaLock>) -> PlanAnal
                     return Err("limit exceeds i64 range".to_owned());
                 }
                 if *n_val == 0 && c.has_fallible {
-                    return Err("limit(0) over fallible SQL expression stays in VM".to_owned());
+                    return Err("limit over fallible SQL expression stays in VM".to_owned());
                 }
                 Ok(extend_cand(c, i, false, false))
             }),

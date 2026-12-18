@@ -504,6 +504,16 @@ pipeline clean = rows.ok |> derive(ok_code: validate_pattern(.code, "^[A-Z]{2}-[
 sink out = stdout from clean
 "#;
     fs::write(ws.join("job.dana"), src).map_err(|e| e.to_string())?;
+    fs::write(
+        ws.join("bad_imp.dana"),
+        "import \"missing.dana\" test \"t\" { fake_secret(\"k\", \"CANARY_MCP_IMP_999\") assert 1 == 1 }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        ws.join("bad_chk.dana"),
+        "schema Row { code: Text }\nsource rows = file(\"rows.csv\") as Row\nsink out = stdout from rows.ok\ntest \"t\" { fake_secret(\"k\", \"CANARY_MCP_CHK_999\") assert false == 1 }\n",
+    )
+    .map_err(|e| e.to_string())?;
     let policy = dana_core::host::policy::parse_policy(br#"allow read file "rows.csv" []"#)
         .map_err(|e| e.to_string())?;
     let lock = dana_core::host::lock::parse_lock(
@@ -528,9 +538,11 @@ sink out = stdout from clean
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"},"_meta":null}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"_meta":123}}"#,
             r#"{"jsonrpc":"2.0","id":8,"method":"ping","params":{"_meta":null}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"explain","arguments":{"file":"bad_imp.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"explain","arguments":{"file":"bad_chk.dana"}}}"#,
         ],
     )?;
-    assert_eq!(resps.len(), 8);
+    assert_eq!(resps.len(), 10);
     let (txt, is_err) = extract_tool_text(&resps[0])?;
     assert!(!is_err, "explain failed: {txt}");
     assert!(txt.contains("validate_pattern(.code, <Text>)"), "{txt}");
@@ -568,6 +580,12 @@ sink out = stdout from clean
             Some(&Json::Number("-32602".into()))
         );
     }
+    let (imp_txt, imp_err) = extract_tool_text(&resps[8])?;
+    assert!(imp_err, "missing import explain must fail: {imp_txt}");
+    assert!(!imp_txt.contains("CANARY_MCP_IMP_999"), "{imp_txt}");
+    let (chk_txt, chk_err) = extract_tool_text(&resps[9])?;
+    assert!(chk_err, "broken fixture explain must fail: {chk_txt}");
+    assert!(!chk_txt.contains("CANARY_MCP_CHK_999"), "{chk_txt}");
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

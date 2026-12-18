@@ -10,7 +10,7 @@ pub use worker::mcp_worker_cli;
 use crate::formats::fs_safe::{FileIdentity, HostFs, host_file_identity};
 use crate::mcp::firewall::FirewallContext;
 use crate::runtime::args::effective_metadata_paths;
-use crate::runtime::loader::{is_forbidden_host_id, load_mcp_workspace};
+use crate::runtime::loader::{is_forbidden_host_id, load_mcp_workspace_opts};
 use crate::runtime::read_host_policy_and_lock;
 use dana_core::firewall::FirewallRules;
 use dana_core::frontend::SourceBundle;
@@ -98,11 +98,20 @@ impl McpConfig {
     }
 
     pub fn load_workspace_bundle(&self, rel: &str) -> Result<(PathBuf, SourceBundle), String> {
-        load_mcp_workspace(
+        self.load_workspace_bundle_with_excerpts(rel, true)
+    }
+
+    pub fn load_workspace_bundle_with_excerpts(
+        &self,
+        rel: &str,
+        include_excerpts: bool,
+    ) -> Result<(PathBuf, SourceBundle), String> {
+        load_mcp_workspace_opts(
             &self.workspace_fs,
             rel,
             &self.forbidden_file_ids,
             &self.host_file_paths,
+            include_excerpts,
         )
     }
 }

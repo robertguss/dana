@@ -61,6 +61,10 @@ impl Diagnostic {
     pub fn render_in(&self, map: &SourceMap) -> String {
         sources::render_diagnostic(self, Some(map), None)
     }
+
+    pub fn render_in_without_excerpt(&self, map: &SourceMap) -> String {
+        sources::render_diagnostic_without_excerpt(self, Some(map), None)
+    }
 }
 
 #[derive(Clone, Debug)]

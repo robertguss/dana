@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,26 +45,36 @@ def param_flags(params: dict[str, str]) -> list[str]:
     return out
 
 
-def collect_dana_files(workspace_dir: Path) -> list[Path]:
-    root_real = workspace_dir.resolve()
-    out: list[Path] = []
-    for p in sorted(workspace_dir.rglob("*.dana")):
-        if ".agents" in p.parts or p.is_symlink() or not p.is_file():
-            continue
-        cur = p.parent
-        has_link_parent = False
-        while cur != workspace_dir and cur != cur.parent:
-            if cur.is_symlink():
-                has_link_parent = True
-                break
-            cur = cur.parent
-        if has_link_parent:
-            continue
-        try:
-            p.resolve().relative_to(root_real)
-        except ValueError:
-            continue
-        out.append(p)
+def read_confined_dana_files(workspace_dir: Path) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    try:
+        root_fd = os.open(workspace_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return out
+
+    def walk(dir_fd: int, prefix: str) -> None:
+        for name in sorted(os.listdir(dir_fd)):
+            if name == ".agents":
+                continue
+            rel = f"{prefix}{name}"
+            try:
+                cfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(cfd)
+                if stat.S_ISDIR(st.st_mode):
+                    walk(cfd, f"{rel}/")
+                elif stat.S_ISREG(st.st_mode) and name.endswith(".dana"):
+                    with os.fdopen(cfd, "rb", closefd=False) as fh:
+                        out[rel] = fh.read()
+            finally:
+                os.close(cfd)
+
+    try:
+        walk(root_fd, "")
+    finally:
+        os.close(root_fd)
     return out
 
 
@@ -73,42 +84,26 @@ def grade_workspace(
     workspace_dir: Path,
     timeout_s: int = GRADE_TIMEOUT_S,
     skip_test: bool = False,
+    preloaded_files: dict[str, bytes] | None = None,
 ) -> TrialGrade:
-    entry = workspace_dir / "job.dana"
-    if entry.is_symlink() or not entry.is_file():
-        return TrialGrade(
-            task.task_id, task.title, False, False, False, False, False, False,
-            "missing_entry", "workspace missing non-symlink job.dana", "",
-        )
-    dana_files = collect_dana_files(workspace_dir)
-    entry_text = entry.read_text(encoding="utf-8", errors="replace")
-    if task.requires_import:
-        rules_path = workspace_dir / "common" / "rules.dana"
-        if (
-            not re.search(r'(?m)^\s*import\s+"common/rules\.dana"\s*$', entry_text)
-            or rules_path.is_symlink()
-            or not rules_path.is_file()
-        ):
-            return TrialGrade(
-                task.task_id, task.title, False, False, False, False, False, False,
-                "missing_import", 'task requires import "common/rules.dana" and common/rules.dana file', "",
-            )
-        rules_text = rules_path.read_text(encoding="utf-8", errors="replace")
-        if (
-            "schema Invoice" not in rules_text
-            or "fn net_amount" not in rules_text
-            or "pipeline normalized" not in rules_text
-            or "schema Invoice" in entry_text
-            or "fn net_amount" in entry_text
-            or "pipeline normalized" in entry_text
-        ):
-            return TrialGrade(
-                task.task_id, task.title, False, False, False, False, False, False,
-                "missing_import", "shared Invoice/net_amount/normalized must live in common/rules.dana", "",
-            )
+    def fail(stage: str, note: str, err: str = "", c: bool = False, f: bool = False, t: bool = False, e: bool = False) -> TrialGrade:
+        return TrialGrade(task.task_id, task.title, c, f, t, e, False, False, stage, note, err)
+
+    dana_files = preloaded_files if preloaded_files is not None else read_confined_dana_files(workspace_dir)
+    if "job.dana" not in dana_files:
+        return fail("missing_entry", "workspace missing confined non-symlink job.dana")
+    if task.requires_import and "common/rules.dana" not in dana_files:
+        return fail("missing_import", 'task requires confined common/rules.dana file')
 
     with tempfile.TemporaryDirectory(prefix=f"dana_p4_grade_{task.task_id}_") as tmp:
         root = Path(tmp)
+        snap_ws = root / "ws"
+        snap_ws.mkdir(mode=0o700)
+        for rel, raw in dana_files.items():
+            dst = snap_ws / rel
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+        entry = snap_ws / "job.dana"
         host_dir = root / "host"
         host_dir.mkdir(mode=0o700)
         pol_p = host_dir / "dana.policy"
@@ -120,7 +115,7 @@ def grade_workspace(
         def run_dana(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
             return subprocess.run(
                 [str(dana_bin.resolve()), *args],
-                cwd=workspace_dir,
+                cwd=snap_ws,
                 capture_output=True,
                 timeout=timeout_s,
                 env=env if env is not None else {},
@@ -129,80 +124,79 @@ def grade_workspace(
         try:
             chk = run_dana(["check", str(entry), "--policy", str(pol_p), "--lock", str(lock_p), *p_args])
         except subprocess.TimeoutExpired:
-            return TrialGrade(task.task_id, task.title, False, False, False, False, False, False, "check", "check timed out", "")
+            return fail("check", "check timed out")
         if chk.returncode != 0:
             err = chk.stderr.decode("utf-8", errors="replace")
-            return TrialGrade(
-                task.task_id, task.title, False, False, False, False, False, False,
-                "check", f"check failed: {err.strip()[:200]}", err,
-            )
+            return fail("check", f"check failed: {err.strip()[:200]}", err)
 
         fmt_ok = True
-        for fpath in dana_files:
+        formatted_map: dict[str, str] = {}
+        for idx, rel in enumerate(sorted(dana_files)):
+            fpath = snap_ws / rel
             try:
                 f1 = run_dana(["format", str(fpath)])
             except subprocess.TimeoutExpired:
-                return TrialGrade(task.task_id, task.title, True, False, False, False, False, False, "format", "format timed out", "")
+                return fail("format", "format timed out", c=True)
             if f1.returncode != 0:
                 err = f1.stderr.decode("utf-8", errors="replace")
-                return TrialGrade(
-                    task.task_id, task.title, True, False, False, False, False, False,
-                    "format", f"format failed on {fpath.name}", err,
-                )
-            tmp_fmt = root / f"fmt_{fpath.name}"
+                return fail("format", f"format failed on {rel}", err, c=True)
+            tmp_fmt = root / f"fmt_{idx}.dana"
             tmp_fmt.write_bytes(f1.stdout)
             try:
                 f2 = run_dana(["format", str(tmp_fmt)])
             except subprocess.TimeoutExpired:
-                return TrialGrade(task.task_id, task.title, True, False, False, False, False, False, "format", "format check timed out", "")
+                return fail("format", "format check timed out", c=True)
             if f2.returncode != 0 or f1.stdout != f2.stdout:
                 fmt_ok = False
                 break
+            formatted_map[rel] = f1.stdout.decode("utf-8", errors="replace")
         if not fmt_ok:
-            return TrialGrade(
-                task.task_id, task.title, True, False, False, False, False, False,
-                "format", "format not idempotent", "",
+            return fail("format", "format not idempotent", c=True)
+
+        if task.requires_import:
+            job_fmt = formatted_map["job.dana"]
+            rules_fmt = formatted_map["common/rules.dana"]
+            req_decls = (
+                r'(?m)^tag billing$',
+                r'(?m)^schema Invoice \{',
+                r'(?m)^fn net_amount\(',
+                r'(?m)^pipeline normalized\(',
             )
+            if not re.search(r'(?m)^import "common/rules\.dana"$', job_fmt):
+                return fail("missing_import", 'job.dana missing import "common/rules.dana"', c=True, f=True)
+            if any(not re.search(pat, rules_fmt) for pat in req_decls) or any(re.search(pat, job_fmt) for pat in req_decls):
+                return fail("missing_import", "billing/Invoice/net_amount/normalized must be declared in common/rules.dana only", c=True, f=True)
 
         if not skip_test:
             try:
                 tst = run_dana(["test", str(entry), "--policy", str(pol_p), "--lock", str(lock_p), *p_args])
             except subprocess.TimeoutExpired:
-                return TrialGrade(task.task_id, task.title, True, True, False, False, False, False, "test", "test timed out", "")
+                return fail("test", "test timed out", c=True, f=True)
             tst_out = tst.stdout.decode("utf-8", errors="replace")
             tst_err = tst.stderr.decode("utf-8", errors="replace")
             m_pass = re.search(r"ok \((\d+) passed\)", tst_out)
             if tst.returncode != 0 or not m_pass or int(m_pass.group(1)) < 1:
-                return TrialGrade(
-                    task.task_id, task.title, True, True, False, False, False, False,
-                    "test", f"test failed: {(tst_err or tst_out).strip()[:200]}", tst_err,
-                )
+                return fail("test", f"test failed: {(tst_err or tst_out).strip()[:200]}", tst_err, c=True, f=True)
 
         try:
             exp = run_dana(["explain", "--show-constants", str(entry), "--policy", str(pol_p), "--lock", str(lock_p), *p_args])
         except subprocess.TimeoutExpired:
-            return TrialGrade(task.task_id, task.title, True, True, True, False, False, False, "explain", "explain timed out", "")
+            return fail("explain", "explain timed out", c=True, f=True, t=True)
         exp_out = exp.stdout.decode("utf-8", errors="replace")
         exp_err = exp.stderr.decode("utf-8", errors="replace")
         missing = [s for s in task.required_explain_substrings if s not in exp_out]
         if exp.returncode != 0 or missing:
-            return TrialGrade(
-                task.task_id, task.title, True, True, True, False, False, False,
-                "explain", f"missing required IR markers: {missing}", exp_err,
-            )
+            return fail("explain", f"missing required IR markers: {missing}", exp_err, c=True, f=True, t=True)
         if task.default_explain_substrings:
             try:
                 d_exp = run_dana(["explain", "--show-constants", str(entry), "--policy", str(pol_p), "--lock", str(lock_p)])
             except subprocess.TimeoutExpired:
-                return TrialGrade(task.task_id, task.title, True, True, True, False, False, False, "explain", "default explain timed out", "")
+                return fail("explain", "default explain timed out", c=True, f=True, t=True)
             d_out = d_exp.stdout.decode("utf-8", errors="replace")
             d_err = d_exp.stderr.decode("utf-8", errors="replace")
             d_missing = [s for s in task.default_explain_substrings if s not in d_out]
             if d_exp.returncode != 0 or d_missing:
-                return TrialGrade(
-                    task.task_id, task.title, True, True, True, False, False, False,
-                    "explain", f"missing default-param IR markers: {d_missing}", d_err,
-                )
+                return fail("explain", f"missing default-param IR markers: {d_missing}", d_err, c=True, f=True, t=True)
 
         data_root = root / "data"
         data_root.mkdir(mode=0o700)
@@ -213,10 +207,7 @@ def grade_workspace(
             dest.write_text(content, encoding="utf-8")
             dest.chmod(0o600)
 
-        run_args = [
-            "run", str(entry), "--policy", str(pol_p), "--lock", str(lock_p),
-            "--root", str(data_root), *p_args,
-        ]
+        run_args = ["run", str(entry), "--policy", str(pol_p), "--lock", str(lock_p), "--root", str(data_root), *p_args]
         run_env: dict[str, str] = {}
         db_path: Path | None = None
         if task.sqlite_db_name:
@@ -240,25 +231,15 @@ def grade_workspace(
         try:
             live = run_dana(run_args, env=run_env)
         except subprocess.TimeoutExpired:
-            return TrialGrade(task.task_id, task.title, True, True, True, True, False, False, "run", "live run timed out", "")
+            return fail("run", "live run timed out", c=True, f=True, t=True, e=True)
         live_err = live.stderr.decode("utf-8", errors="replace")
         if live.returncode != 0 or live.stderr:
-            return TrialGrade(
-                task.task_id, task.title, True, True, True, True, False, False,
-                "run", f"live run failed (rc={live.returncode}): {live_err.strip()[:200]}", live_err,
-            )
+            return fail("run", f"live run failed (rc={live.returncode}): {live_err.strip()[:200]}", live_err, c=True, f=True, t=True, e=True)
 
         mismatch = verify_live_outputs(task, dana_bin, live.stdout, data_root, db_path, ledger_path)
         if mismatch:
-            return TrialGrade(
-                task.task_id, task.title, True, True, True, True, False, False,
-                "outputs", mismatch, live_err,
-            )
-
-        return TrialGrade(
-            task.task_id, task.title, True, True, True, True, True, True,
-            "", "ok", "",
-        )
+            return fail("outputs", mismatch, live_err, c=True, f=True, t=True, e=True)
+        return TrialGrade(task.task_id, task.title, True, True, True, True, True, True, "", "ok", "")
 
 
 def build_agent_prompt(task: Phase4Task) -> str:
@@ -311,28 +292,18 @@ def build_runner_invocation(
 
     if runner == "codex":
         cmd = [
-            bin_path,
-            "exec",
-            "--ignore-user-config",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "workspace-write",
-            "-C",
-            str(ws_dir.resolve()),
-            "--json",
-            "-c",
-            'approval_policy="never"',
-            "-c",
-            f"mcp_servers.dana.command={json.dumps(str(dana_bin.resolve()))}",
-            "-c",
-            f"mcp_servers.dana.args=[{','.join(json.dumps(a) for a in mcp_args)}]",
+            bin_path, "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
+            "--sandbox", "workspace-write", "-C", str(ws_dir.resolve()), "--json",
+            "-c", 'approval_policy="never"',
+            "-c", f"mcp_servers.dana.command={json.dumps(str(dana_bin.resolve()))}",
+            "-c", f"mcp_servers.dana.args=[{','.join(json.dumps(a) for a in mcp_args)}]",
         ]
         if model:
             cmd.extend(["-m", model])
         cmd.append(prompt)
         return cmd, env, ws_dir
 
+    mcp_cfg = {"mcpServers": {"dana": {"command": str(dana_bin.resolve()), "args": mcp_args}}}
     if runner == "agy":
         plugin_dir = ws_dir / ".agents" / "plugins" / "dana"
         plugin_dir.mkdir(parents=True, exist_ok=True)
@@ -340,26 +311,8 @@ def build_runner_invocation(
             json.dumps({"name": "dana", "description": "Dana v2 offline compiler MCP"}, indent=2),
             encoding="utf-8",
         )
-        (plugin_dir / "mcp_config.json").write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "dana": {
-                            "command": str(dana_bin.resolve()),
-                            "args": mcp_args,
-                        }
-                    }
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        cmd = [
-            bin_path,
-            "--output-format=stream-json",
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-        ]
+        (plugin_dir / "mcp_config.json").write_text(json.dumps(mcp_cfg, indent=2), encoding="utf-8")
+        cmd = [bin_path, "--output-format=stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"]
         if model:
             cmd.append(f"--model={model}")
         cmd.append(f"-p={prompt}")
@@ -367,20 +320,7 @@ def build_runner_invocation(
 
     if runner == "claude":
         cfg_path = host_dir / "claude_mcp.json"
-        cfg_path.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "dana": {
-                            "command": str(dana_bin.resolve()),
-                            "args": mcp_args,
-                        }
-                    }
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        cfg_path.write_text(json.dumps(mcp_cfg, indent=2), encoding="utf-8")
         cmd = [
             bin_path,
             "--print",
@@ -400,6 +340,31 @@ def build_runner_invocation(
     raise ValueError(f"unsupported runner: {runner}")
 
 
+def _is_error_payload(val: object) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, dict):
+        if val.get("isError") or val.get("error") is not None:
+            return True
+        content = val.get("content")
+        if isinstance(content, list):
+            for entry in content:
+                if isinstance(entry, dict) and isinstance(entry.get("text"), str) and "error[E" in entry["text"]:
+                    return True
+        return False
+    if isinstance(val, str):
+        if not val.strip() or "error[E" in val or re.search(r'"isError"\s*:\s*true', val):
+            return True
+        try:
+            parsed = json.loads(val)
+        except json.JSONDecodeError:
+            return False
+        if isinstance(parsed, dict):
+            return bool(parsed.get("isError")) or parsed.get("error") is not None
+        return False
+    return True
+
+
 def count_mcp_tool_calls(transcript: str) -> int:
     hits = 0
     claude_pending: dict[str, str] = {}
@@ -413,16 +378,16 @@ def count_mcp_tool_calls(transcript: str) -> int:
         if not isinstance(ev, dict):
             continue
         item = ev.get("item")
-        if (
-            isinstance(item, dict)
-            and item.get("type") == "mcp_tool_call"
-            and item.get("status") == "completed"
-            and item.get("error") is None
-            and item.get("server") == "dana"
-            and item.get("tool") in EXPECTED_MCP_TOOLS
-        ):
-            res = item.get("result")
-            if not (isinstance(res, dict) and res.get("isError")):
+        if isinstance(item, dict) and item.get("type") == "mcp_tool_call":
+            tool = item.get("tool")
+            if (
+                item.get("status") == "completed"
+                and item.get("error") is None
+                and item.get("server") == "dana"
+                and isinstance(tool, str)
+                and tool in EXPECTED_MCP_TOOLS
+                and not _is_error_payload(item.get("result"))
+            ):
                 hits += 1
             continue
         su = ev.get("step_update")
@@ -434,15 +399,13 @@ def count_mcp_tool_calls(transcript: str) -> int:
             ti = su.get("tool_info")
             if isinstance(ti, dict) and not ti.get("error"):
                 params = ti.get("parameters")
-                out = ti.get("output")
-                out_str = out if isinstance(out, str) else ""
+                tname = params.get("ToolName") if isinstance(params, dict) else None
                 if (
                     isinstance(params, dict)
                     and params.get("ServerName") in ("dana", "dana_dana")
-                    and params.get("ToolName") in EXPECTED_MCP_TOOLS
-                    and '"isError":true' not in out_str
-                    and '"isError": true' not in out_str
-                    and "error[E" not in out_str
+                    and isinstance(tname, str)
+                    and tname in EXPECTED_MCP_TOOLS
+                    and not _is_error_payload(ti.get("output"))
                 ):
                     hits += 1
             continue
@@ -465,7 +428,7 @@ def count_mcp_tool_calls(transcript: str) -> int:
                     tuid = block.get("tool_use_id")
                     if isinstance(tuid, str) and tuid in claude_pending:
                         claude_pending.pop(tuid)
-                        if not block.get("is_error"):
+                        if not block.get("is_error") and not _is_error_payload(block.get("content")):
                             hits += 1
     return hits
 
@@ -476,15 +439,16 @@ def save_trial_artifacts(
     transcript: str,
     runner_stderr: str,
     grade: TrialGrade,
+    workspace_files: dict[str, bytes] | None = None,
 ) -> None:
     trial_dir.mkdir(parents=True, exist_ok=True)
     ws_out = trial_dir / "workspace"
     ws_out.mkdir(exist_ok=True)
-    for fpath in collect_dana_files(ws_dir):
-        rel = fpath.relative_to(ws_dir)
+    files = workspace_files if workspace_files is not None else read_confined_dana_files(ws_dir)
+    for rel, raw in files.items():
         dest = ws_out / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(fpath, dest)
+        dest.write_bytes(raw)
     (trial_dir / "transcript.jsonl").write_text(transcript, encoding="utf-8")
     (trial_dir / "runner_stderr.txt").write_text(runner_stderr, encoding="utf-8")
     (trial_dir / "grader_stderr.txt").write_text(grade.grader_stderr, encoding="utf-8")
@@ -522,21 +486,8 @@ def verify_mcp_stdio_roundtrip(dana_bin: Path) -> None:
         ]
         payload = "\n".join(json.dumps(r) for r in requests) + "\n"
         proc = subprocess.run(
-            [
-                str(dana_bin.resolve()),
-                "mcp",
-                "--workspace",
-                str(ws),
-                "--policy",
-                str(pol_p),
-                "--lock",
-                str(lock_p),
-            ],
-            input=payload,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env={},
+            [str(dana_bin.resolve()), "mcp", "--workspace", str(ws), "--policy", str(pol_p), "--lock", str(lock_p)],
+            input=payload, capture_output=True, text=True, timeout=30, env={},
         )
         if proc.returncode != 0:
             raise AssertionError(f"dana mcp smoke failed: {proc.stderr}")
@@ -634,17 +585,46 @@ def run_self_test(dana_bin: Path) -> int:
         events = [
             json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "dana", "tool": "check", "status": "failed", "error": {"message": "denied"}}}),
             json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "dana", "tool": "check", "status": "completed", "error": None, "result": {"isError": True}}}),
+            json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "dana", "tool": "check", "status": "completed", "error": None, "result": None}}),
+            json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "dana", "tool": ["check"], "status": "completed", "error": None, "result": {"isError": False}}}),
             json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": None}}),
             json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {"parameters": {"ServerName": "dana", "ToolName": "check"}, "error": {"message": "fail"}}}}),
+            json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {"parameters": {"ServerName": "dana", "ToolName": "check"}, "output": None}}}),
+            json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {"parameters": {"ServerName": "dana", "ToolName": "check"}, "output": {"isError": True}}}}),
+            json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {"parameters": {"ServerName": "dana", "ToolName": "check"}, "output": '{"isError" : true}'}}}),
+            json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {"parameters": {"ServerName": "dana", "ToolName": "check"}, "output": {"error": "failed"}}}}),
+            json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {"parameters": {"ServerName": "dana", "ToolName": ["check"]}, "output": "ok"}}}),
             json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "call mcp__dana__check"}]}}),
         ]
         assert count_mcp_tool_calls("\n".join(events) + "\n") == 0
         ok_events = [
             json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "dana", "tool": "check", "status": "completed", "error": None, "result": {"isError": False}}}),
+            json.dumps({"step_update": {"tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {"parameters": {"ServerName": "dana", "ToolName": "check"}, "output": "ok (digest: 1234)"}}}),
             json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_1", "name": "mcp__dana__check", "input": {}}]}}),
-            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_1", "is_error": False}]}}),
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_1", "is_error": False, "content": "ok"}]}}),
         ]
-        assert count_mcp_tool_calls("\n".join(ok_events) + "\n") == 2
+        assert count_mcp_tool_calls("\n".join(ok_events) + "\n") == 3
+        sym_ws = root / "sym_ws"
+        sym_ws.symlink_to(ws)
+        assert read_confined_dana_files(sym_ws) == {}
+        sym_grade = grade_workspace(dana_bin, PHASE4_TASKS[0], sym_ws)
+        assert not sym_grade.passed and sym_grade.stage_failed == "missing_entry"
+        p07_task = next(t for t in PHASE4_TASKS if t.task_id == "P07")
+        p07_bypass = root / "p07_bypass"
+        (p07_bypass / "common").mkdir(parents=True)
+        (p07_bypass / "common" / "rules.dana").write_text(
+            "schema InvoiceStub { x: Int }\nfn net_amount_stub(a: Int) -> Int { a }\npipeline normalized_stub(t: Table(InvoiceStub)) = t\n",
+            encoding="utf-8",
+        )
+        (p07_bypass / "job.dana").write_text(
+            'import "common/rules.dana"\n'
+            + p07_task.reference_files["common/rules.dana"].replace("schema Invoice", "schema  Invoice").replace("fn net_amount", "fn  net_amount").replace("pipeline normalized", "pipeline  normalized")
+            + "\n"
+            + p07_task.reference_files["job.dana"].replace('import "common/rules.dana"\n', ""),
+            encoding="utf-8",
+        )
+        p07_bgrade = grade_workspace(dana_bin, p07_task, p07_bypass)
+        assert not p07_bgrade.passed and p07_bgrade.stage_failed == "missing_import", p07_bgrade
 
     print(f"Phase 4 MCP eval self-test passed: {len(PHASE4_TASKS)}/{len(PHASE4_TASKS)} reference tasks, mutations, MCP stdio smoke, and runner unit checks")
     return 0
@@ -698,16 +678,19 @@ def run_live_suite(
                     runner_stderr += f"\nTIMEOUT after {timeout_s}s\n"
                     runner_rc = 124
                 elapsed = round(time.monotonic() - t0, 2)
+                ws_files = read_confined_dana_files(ws)
                 try:
-                    grade = grade_workspace(staged_bin, task, ws)
+                    grade = grade_workspace(staged_bin, task, ws, preloaded_files=ws_files)
+                    mcp_calls = count_mcp_tool_calls(transcript)
                 except Exception as exc:
                     grade = TrialGrade(
                         task.task_id, task.title, False, False, False, False, False, False,
                         "grader_error", f"grader exception: {exc}", str(exc),
                     )
+                    mcp_calls = 0
                 grade.elapsed_s = elapsed
                 grade.runner_rc = runner_rc
-                grade.mcp_tool_calls = count_mcp_tool_calls(transcript)
+                grade.mcp_tool_calls = mcp_calls
                 if grade.passed and runner_rc != 0:
                     grade.passed = False
                     grade.stage_failed = "runner"
@@ -716,7 +699,7 @@ def run_live_suite(
                     grade.passed = False
                     grade.stage_failed = "mcp_unused"
                     grade.note = "no successful dana MCP tool call observed"
-                save_trial_artifacts(suite_dir / task.task_id, ws, transcript, runner_stderr, grade)
+                save_trial_artifacts(suite_dir / task.task_id, ws, transcript, runner_stderr, grade, workspace_files=ws_files)
                 grades.append(grade)
                 status = "PASS" if grade.passed else f"FAIL({grade.stage_failed})"
                 print(

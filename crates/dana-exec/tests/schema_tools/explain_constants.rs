@@ -315,5 +315,166 @@ test "broken fixture" {
         );
     }
 
+    let declass_src = r#"schema Row {
+  email: Text [pii]
+}
+source rows = file("rows.csv") as Row
+pipeline rel = rows.ok |> declassify(.email, reason: "Authorization: Bearer TOK_DECLASS_APPROVE_888")
+sink out = stdout from rel
+"#;
+    let declass_lock = dana_core::host::lock::parse_lock(
+        br#"file "rows.csv" {
+  row [pii]
+  order [pii]
+  email: text [pii, trusted]
+}
+"#,
+    )?;
+    let base_pol = dana_core::host::policy::parse_policy(br#"allow read file "rows.csv" [pii]"#)?;
+    let err_msg = dana_core::frontend::check_bundle(
+        &dana_core::frontend::SourceBundle::unnamed(declass_src.as_bytes().to_vec()),
+        &std::collections::BTreeMap::new(),
+        &base_pol,
+        Some(&declass_lock),
+    )
+    .err()
+    .ok_or("expected unapproved declassify error")?
+    .render();
+    let dig = err_msg
+        .split("current plan digest ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or("missing plan digest in E0201")?;
+    let approve_pol_text = format!(
+        "allow read file \"rows.csv\" [pii]\nallow release \"{dig}\" sink out plan 1 \"Authorization: Bearer TOK_DECLASS_APPROVE_888\" [pii]\n"
+    );
+    let declass_job = dir.join("declass.dana");
+    let declass_pol_p = dir.join("declass.policy");
+    let declass_lock_p = dir.join("declass.lock");
+    fs::write(&declass_job, declass_src)?;
+    fs::write(&declass_pol_p, &approve_pol_text)?;
+    fs::write(
+        &declass_lock_p,
+        "file \"rows.csv\" {\n  row [pii]\n  order [pii]\n  email: text [pii, trusted]\n}\n",
+    )?;
+    for extra in [
+        vec![],
+        vec!["--json"],
+        vec!["--show-constants"],
+        vec!["--json", "--show-constants"],
+    ] {
+        let mut args = vec!["explain"];
+        args.extend(extra);
+        args.extend([
+            declass_job.to_str().ok_or("non-utf8")?,
+            "--policy",
+            declass_pol_p.to_str().ok_or("non-utf8")?,
+            "--lock",
+            declass_lock_p.to_str().ok_or("non-utf8")?,
+        ]);
+        let out = Command::new(dana_bin()).args(&args).output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout)?;
+        assert!(!text.contains("TOK_DECLASS_APPROVE_888"), "{text}");
+        assert!(text.contains("[REDACTED:secret]"), "{text}");
+    }
+
+    let bad_imp_job = dir.join("bad_imp.dana");
+    fs::write(
+        &bad_imp_job,
+        "import \"missing.dana\" test \"t\" { fake_secret(\"k\", \"CANARY_IMPORT_LINE_777\") assert 1 == 1 }\n",
+    )?;
+    for extra in [
+        vec![],
+        vec!["--json"],
+        vec!["--show-constants"],
+        vec!["--json", "--show-constants"],
+    ] {
+        let mut args = vec!["explain"];
+        args.extend(extra);
+        args.extend([bad_imp_job.to_str().ok_or("non-utf8")?]);
+        let out = Command::new(dana_bin()).args(&args).output()?;
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("CANARY_IMPORT_LINE_777"), "{err}");
+    }
+
+    let pg_lim_src = r#"schema Num {
+  y: Int
+}
+source ns = db(App, "nums") as Num
+pipeline p = ns |> derive(q: 100 / .y) |> limit(0)
+sink out = stdout from p
+"#;
+    let pg_pol = dana_core::host::policy::parse_policy(br#"allow read db App "nums" []"#)?;
+    let pg_lock = dana_core::host::lock::parse_lock(
+        br#"database App postgres
+table "nums" {
+  row []
+  order []
+  y: bigint []
+}
+"#,
+    )?;
+    let pg_masked_text = explain_source_with_constants(
+        pg_lim_src.as_bytes(),
+        &pg_pol,
+        Some(&pg_lock),
+        ExplainConstants::Masked,
+    )?;
+    let pg_masked_json = explain_source_json_with_constants(
+        pg_lim_src.as_bytes(),
+        &pg_pol,
+        Some(&pg_lock),
+        ExplainConstants::Masked,
+    )?;
+    assert!(!pg_masked_text.contains("limit(0)"), "{pg_masked_text}");
+    assert!(!pg_masked_json.contains("limit(0)"), "{pg_masked_json}");
+
+    let cr_src = "schema R { note: Text }\nsource s = file(\"records.csv\") as R\npipeline p = s.ok |> where(.note == \"a\\rb\")\nsink out = stdout from p\n";
+    let bs_src = "schema R { note: Text }\nsource s = file(\"records.csv\") as R\npipeline p = s.ok |> where(.note == \"a\\\\rb\")\nsink out = stdout from p\n";
+    let note_lock = dana_core::host::lock::parse_lock(
+        br#"file "records.csv" {
+  row []
+  order []
+  note: text [trusted]
+}
+"#,
+    )?;
+    let cr_txt = explain_source_with_constants(
+        cr_src.as_bytes(),
+        &policy,
+        Some(&note_lock),
+        ExplainConstants::Concrete,
+    )?;
+    let bs_txt = explain_source_with_constants(
+        bs_src.as_bytes(),
+        &policy,
+        Some(&note_lock),
+        ExplainConstants::Concrete,
+    )?;
+    assert_ne!(cr_txt, bs_txt);
+    assert!(cr_txt.contains(r#"logic: (.note == "a\rb")"#), "{cr_txt}");
+    assert!(bs_txt.contains(r#"logic: (.note == "a\\rb")"#), "{bs_txt}");
+    let cr_js = explain_source_json_with_constants(
+        cr_src.as_bytes(),
+        &policy,
+        Some(&note_lock),
+        ExplainConstants::Concrete,
+    )?;
+    let bs_js = explain_source_json_with_constants(
+        bs_src.as_bytes(),
+        &policy,
+        Some(&note_lock),
+        ExplainConstants::Concrete,
+    )?;
+    assert_ne!(cr_js, bs_js);
+    let _ = json::parse(&cr_js)?;
+    let _ = json::parse(&bs_js)?;
+
     Ok(())
 }

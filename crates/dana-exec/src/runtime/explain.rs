@@ -6,7 +6,7 @@ pub use logic::ExplainConstants;
 
 use crate::plan::{PlanAnalysis, StepDecision, analyze_program};
 use crate::runtime::args::parse_explain_args;
-use crate::runtime::loader::load_entry_workspace;
+use crate::runtime::loader::load_entry_workspace_no_excerpts;
 use dana_core::discover::{label_json, risk_name, scalar_ty_name, string_array};
 use dana_core::firewall::FirewallRules;
 use dana_core::frontend::json::Json;
@@ -22,9 +22,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+fn scrub_explain_meta(s: &str) -> String {
+    FirewallRules::<Vec<u8>>::default().scrub_text(s, false)
+}
+
 pub fn explain_cli(rest: &[String]) -> Result<(), String> {
     let args = parse_explain_args(rest)?;
-    let bundle = load_entry_workspace(&args.source.file)?;
+    let bundle = load_entry_workspace_no_excerpts(&args.source.file)?;
     let out = if args.json {
         let mut s = explain_bundle_json_with_constants(
             &bundle,
@@ -329,7 +333,7 @@ fn render_explain(
             )),
             Op::Shuffle(_) => Some(("shuffle", String::new())),
             Op::Declassify(_, col, reason) => {
-                let clean = FirewallRules::<Vec<u8>>::default().scrub_text(reason, false);
+                let clean = scrub_explain_meta(reason);
                 Some(("declassify", format!("{col} reason=\"{clean}\"")))
             }
             _ => None,
@@ -340,7 +344,7 @@ fn render_explain(
                 .approvals
                 .iter()
                 .filter(|a| a.0 == pi)
-                .map(|a| format!("{} [{}]", sanitize_display(&a.1), a.2.join(", ")))
+                .map(|a| format!("{} [{}]", scrub_explain_meta(&a.1), a.2.join(", ")))
                 .collect();
             let approval_str = if approved.is_empty() {
                 "none".to_owned()
@@ -597,7 +601,7 @@ fn build_explain_json(
             )),
             Op::Shuffle(_) => Some(("shuffle", String::new())),
             Op::Declassify(_, col, reason) => {
-                let clean = FirewallRules::<Vec<u8>>::default().scrub_text(reason, false);
+                let clean = scrub_explain_meta(reason);
                 Some(("declassify", format!("{col} reason=\"{clean}\"")))
             }
             _ => None,
@@ -609,7 +613,7 @@ fn build_explain_json(
                 .filter(|a| a.0 == pi)
                 .map(|a| {
                     Json::Object(vec![
-                        ("reason".into(), Json::String(sanitize_display(&a.1))),
+                        ("reason".into(), Json::String(scrub_explain_meta(&a.1))),
                         ("tags".into(), string_array(&a.2)),
                     ])
                 })
