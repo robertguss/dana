@@ -66,7 +66,8 @@ jobs:
       - run: cargo test --workspace --locked --doc
       - run: python3 -B tests/bench_streaming.py
       - run: python3 -B eval/phase5_guide_eval.py --dana-bin ./target/debug/dana --self-test
-      - run: python3 -B eval/review_study.py self-test
+      - run: python3 -B eval/mcp_eval.py --dana-bin ./target/debug/dana --self-test
+      - run: python3 -B eval/review_study.py --dana-bin ./target/debug/dana self-test
   macos:
     runs-on: macos-15
     env:
@@ -105,3 +106,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --locked --all-targets
+      - run: cargo build --locked -p dana-exec --bin dana
+      - run: python3 -B eval/mcp_eval.py --dana-bin ./target/debug/dana --self-test
+      - run: python3 -B eval/review_study.py --dana-bin ./target/debug/dana self-test
