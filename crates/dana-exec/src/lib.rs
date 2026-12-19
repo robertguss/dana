@@ -6,3 +6,4 @@ pub mod plan;
 pub mod runtime;
 pub mod secret;
 pub mod vm;
+pub mod vopr;

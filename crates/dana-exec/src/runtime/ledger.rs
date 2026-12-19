@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::formats::fs_safe::{FileIdentity, O_NOFOLLOW, file_identity, require_owner_only};
+use crate::runtime::fault::{FaultDecision, FaultKind, check_fault};
 use crate::runtime::ledger_codec::{parse_ledger_record, record_to_json};
 use crate::runtime::versions::InputVersion;
 use crate::secret::os_random_bytes;
@@ -361,9 +362,21 @@ impl LedgerSession {
         self.file
             .seek(SeekFrom::End(0))
             .map_err(|e| format!("failed to seek ledger: {e}"))?;
+        if let FaultDecision::Fail(msg) = check_fault(FaultKind::LedgerAppendWrite) {
+            return Err(msg);
+        }
+        if let FaultDecision::PartialWrite(n) = check_fault(FaultKind::LedgerPartialWrite) {
+            let cut = n.min(line.len().saturating_sub(1)).max(1);
+            let _ = self.file.write_all(&line.as_bytes()[..cut]);
+            let _ = self.file.flush();
+            return Err(format!("injected partial ledger write ({cut} bytes)"));
+        }
         self.file
             .write_all(line.as_bytes())
             .map_err(|e| format!("failed to write ledger record: {e}"))?;
+        if let FaultDecision::Fail(msg) = check_fault(FaultKind::LedgerAppendSync) {
+            return Err(msg);
+        }
         self.file
             .sync_all()
             .map_err(|e| format!("failed to sync ledger record: {e}"))?;

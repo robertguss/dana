@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::formats::{ExactKeySet, encode_batch_key_row, encode_col_key};
+use crate::runtime::fault::record_event;
 use crate::vm::batch::{BatchBuilder, ColumnBatch};
 use crate::vm::budget::{MemoryReservation, VmMemoryBudget, payload_bytes};
 use crate::vm::expr::{CompiledExpr, compile_expr, eval_expr_row};
@@ -706,7 +707,18 @@ pub fn eval_suppress(
         .ok_or(Code::Invalid)?;
     let flags: Vec<Vec<bool>> = counts
         .iter()
-        .map(|c| dana_core::oracle::suppress::complementary_mask(c, &summary.keys_rendered, k))
+        .map(|c| {
+            let mask =
+                dana_core::oracle::suppress::complementary_mask(c, &summary.keys_rendered, k);
+            for (cnt, &sup) in c.iter().zip(&mask) {
+                if sup && *cnt > 0 && *cnt < k {
+                    record_event("suppression_primary");
+                } else if sup && *cnt >= k {
+                    record_event("suppression_complementary");
+                }
+            }
+            mask
+        })
         .collect();
 
     let out_tys: Vec<ScalarTy> = out_ty.fields.iter().map(|f| f.ty).collect();

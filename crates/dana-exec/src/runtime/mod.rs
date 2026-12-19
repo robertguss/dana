@@ -4,6 +4,7 @@ pub(crate) mod args;
 mod db_session;
 pub mod dry_run;
 pub mod explain;
+pub mod fault;
 pub mod infer_schema;
 pub mod ledger;
 mod ledger_codec;
@@ -474,6 +475,7 @@ fn execute_checked(
             &input_versions,
         ) {
             Ok(IdempotencyOutcome::AlreadyCommitted) => {
+                fault::record_event("idempotency_replay_hit");
                 taken.rollback_and_cleanup();
                 return Ok("ok\n".to_owned());
             }
@@ -485,6 +487,7 @@ fn execute_checked(
         }
     }
     let run_id = if let Some(ref rid) = cfg.durability.resume_run_id {
+        fault::record_event("ledger_resume_used");
         if let Err(msg) = sess.state().verify_resume_match(
             rid,
             &ctx.program_digest,
@@ -599,6 +602,9 @@ impl LiveHost for PreflightEnv<'_> {
             Ok(PushFlow::Continue)
         };
         let mut forward_bad = |batch: ColumnBatch| -> Result<(), String> {
+            if batch.len > 0 {
+                fault::record_event("quarantine_row_emitted");
+            }
             if let Some(ref mut cb) = on_bad
                 && let Err(e) = cb(batch)
             {
@@ -758,6 +764,7 @@ impl LiveHost for PreflightEnv<'_> {
             }
         };
 
+        fault::record_event("sql_pushdown_executed");
         let res = self.db_sessions.execute_sql_group(
             binding,
             &locks,

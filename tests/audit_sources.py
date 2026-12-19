@@ -77,6 +77,18 @@ for language, paths in [("Rust", rust), ("Lean", lean)]:
                 raise SystemExit(f"Forbidden #[cfg_attr] lint/unsafe override in {path}")
             if not source.startswith("#![forbid(unsafe_code)]"):
                 raise SystemExit(f"Missing unsafe prohibition in {path}")
+            if str(path).startswith("crates/dana-core/src/"):
+                stripped = strip_rust_literals(source)
+                if re.search(r"\b(?:HashMap|HashSet)\b", stripped):
+                    raise SystemExit(
+                        f"Non-deterministic HashMap/HashSet forbidden in {path}; use BTreeMap/BTreeSet"
+                    )
+            if "/src/" in str(path):
+                stripped = strip_rust_literals(source)
+                if re.search(r"\b(?:debug_)?assert!\([^;\n]*&&", stripped):
+                    raise SystemExit(
+                        f"Compound assert!(a && b) forbidden in {path}; split into separate assertions"
+                    )
         elif re.search(r"--|/-", source):
             raise SystemExit(f"Review comment in {path}")
     print(language, total)

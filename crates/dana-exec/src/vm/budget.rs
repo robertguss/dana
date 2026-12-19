@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::runtime::fault::{FaultDecision, FaultKind, check_fault, record_event};
 use crate::vm::batch::{ColumnBatch, ColumnData};
 use crate::vm::stream::VmError;
 use dana_core::ir::{Base, Payload, ScalarTy, Value};
@@ -55,14 +56,20 @@ impl VmMemoryBudget {
         if bytes == 0 {
             return Ok(());
         }
+        if let FaultDecision::Fail(msg) = check_fault(FaultKind::MemoryReserve) {
+            record_event("memory_cap_hit");
+            return Err(VmError::Host(format!("memory limit exceeded ({msg})")));
+        }
         let cur = self.used.get();
         let Some(next) = cur.checked_add(bytes) else {
+            record_event("memory_cap_hit");
             return Err(VmError::Host(format!(
                 "memory limit exceeded (overflow requesting {bytes} bytes against {} byte cap)",
                 self.limit_bytes
             )));
         };
         if next > self.limit_bytes {
+            record_event("memory_cap_hit");
             return Err(VmError::Host(format!(
                 "memory limit exceeded ({next} bytes > {} byte cap)",
                 self.limit_bytes

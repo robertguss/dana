@@ -10,7 +10,7 @@ grammar:
 clean:
 	rm -rf build/grammar build/truth.ir build/fmt1.dana build/fmt2.dana
 
-.PHONY: lean-bin formal check-env oracle frontend check-phase1 check-phase2 check-phase3 check-phase4 check-phase5 check-all-strict
+.PHONY: lean-bin formal check-env oracle frontend vopr check-phase1 check-phase2 check-phase3 check-phase4 check-phase5 check-all-strict
 check-env:
 	@if [ "$${DANA_REQUIRE_BISON:-0}" != "1" ] && [ ! -x build/grammar/parse ]; then \
 		echo "WARNING: build/grammar/parse missing and DANA_REQUIRE_BISON!=1 (Bison parity test will skip)"; \
@@ -114,5 +114,10 @@ check-phase5: lean-bin check-env
 	python3 -B eval/mcp_eval.py --dana-bin ./target/debug/dana --self-test
 	python3 -B eval/review_study.py --dana-bin ./target/debug/dana self-test
 
+vopr: lean-bin
+	python3 -B tests/audit_sources.py
+	cargo build --locked -p dana-exec --bin dana-vopr
+	./target/debug/dana-vopr --seed 1 --seeds 40 --suite all --require-lean
+
 check-all-strict:
-	DANA_REQUIRE_BISON=1 DANA_REQUIRE_POSTGRES=1 DANA_REQUIRE_PARQUET_INTEROP=1 $(MAKE) grammar formal oracle frontend check-phase3 check-phase4 check-phase5
+	DANA_REQUIRE_BISON=1 DANA_REQUIRE_POSTGRES=1 DANA_REQUIRE_PARQUET_INTEROP=1 $(MAKE) grammar formal oracle frontend vopr check-phase3 check-phase4 check-phase5

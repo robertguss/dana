@@ -13,6 +13,7 @@ use crate::formats::{
     ExactKeySet, FileFormat, detect_file_format, format_date_iso, format_decimal_canonical,
     format_duration_iso, format_float_canonical, format_timestamp_iso,
 };
+use crate::runtime::fault::{FaultDecision, FaultKind, check_fault};
 use crate::runtime::versions::sha256_file_nofollow;
 use crate::vm::LiveSinkWriter;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
@@ -246,6 +247,9 @@ fn commit_file_atomic(tmp_path: &Path, final_path: &Path, private: bool) -> Resu
     }
     if private {
         require_owner_only(&meta, tmp_path, "private staged file")?;
+    }
+    if let FaultDecision::Fail(msg) = check_fault(FaultKind::CommitRename) {
+        return Err(msg);
     }
     fs::rename(tmp_path, final_path).map_err(|e| {
         format!(

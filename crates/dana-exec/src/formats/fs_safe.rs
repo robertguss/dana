@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::runtime::fault::{FaultDecision, FaultKind, check_fault};
 use dana_core::host::is_valid_rel_path;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
@@ -266,6 +267,9 @@ impl HostFs {
                 return Err(format!("invalid parent directory '{}'", parent.display()));
             }
             require_owner_only(&pmeta, parent, "private parent directory")?;
+        }
+        if let FaultDecision::Fail(msg) = check_fault(FaultKind::StageCreate) {
+            return Err(msg);
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".dana.tmp.{}.{seq}", std::process::id());
