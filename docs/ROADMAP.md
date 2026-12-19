@@ -1,6 +1,6 @@
 # Dana Roadmap
 
-Current baseline: **`0.12.0-beta`** *(Phase 4 complete pending adversarial review and human approval; `1.0` decision gate next)*. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
+Current baseline: **`0.12.2-beta`** *(Phases 0–4 complete, plus `dana-vopr` deterministic simulation, TigerStyle mechanical enforcement, and prebuilt Homebrew releases; `1.0` external validation gate next)*. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
 > **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
