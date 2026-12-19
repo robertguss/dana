@@ -190,6 +190,28 @@ pub(crate) fn has_multiple_hardlinks(_file: &fs::File) -> bool {
     false
 }
 
+struct ImportGraphState {
+    total_bytes: usize,
+    files: Vec<(String, Vec<u8>)>,
+    aliases: BTreeMap<String, String>,
+    inode_to_canon: BTreeMap<FileIdentity, String>,
+    states: BTreeMap<String, VisitState>,
+    stack: Vec<LoadStep>,
+}
+
+fn loader_err(
+    span: Span,
+    msg: impl Into<String>,
+    sources: &SourceMap,
+    ctx: &LoaderCtx<'_>,
+) -> String {
+    render_loader_diag(
+        Diagnostic::new("E0101", Some(span), msg.into()),
+        sources,
+        ctx.include_excerpts,
+    )
+}
+
 fn load_transitive_imports(
     ctx: &LoaderCtx<'_>,
     entry_name: String,
@@ -198,184 +220,171 @@ fn load_transitive_imports(
     entry_imports: Vec<(String, Span)>,
     sources: &mut SourceMap,
 ) -> Result<SourceBundle, String> {
-    let mut total_bytes = entry_bytes.len();
-    let mut files = vec![(entry_name.clone(), entry_bytes)];
-    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-    let mut inode_to_canon: BTreeMap<FileIdentity, String> = BTreeMap::new();
-    let mut states: BTreeMap<String, VisitState> = BTreeMap::new();
+    let mut state = ImportGraphState {
+        total_bytes: entry_bytes.len(),
+        files: vec![(entry_name.clone(), entry_bytes)],
+        aliases: BTreeMap::new(),
+        inode_to_canon: BTreeMap::new(),
+        states: BTreeMap::new(),
+        stack: Vec::with_capacity(entry_imports.len() + 1),
+    };
     if let Some(id) = entry_id {
-        inode_to_canon.insert(id, entry_name.clone());
+        state.inode_to_canon.insert(id, entry_name.clone());
     }
-    states.insert(entry_name.clone(), VisitState::Visiting);
-
-    let mut stack = Vec::with_capacity(entry_imports.len() + 1);
-    stack.push(LoadStep::Exit {
+    state
+        .states
+        .insert(entry_name.clone(), VisitState::Visiting);
+    state.stack.push(LoadStep::Exit {
         canon: entry_name.clone(),
     });
     for (raw_path, span) in entry_imports.into_iter().rev() {
-        stack.push(LoadStep::Enter { raw_path, span });
+        state.stack.push(LoadStep::Enter { raw_path, span });
     }
 
-    while let Some(step) = stack.pop() {
+    while let Some(step) = state.stack.pop() {
         match step {
             LoadStep::Exit { canon } => {
-                states.insert(canon, VisitState::Visited);
+                state.states.insert(canon, VisitState::Visited);
             }
             LoadStep::Enter { raw_path, span } => {
-                if !is_valid_import_path(&raw_path) {
-                    return Err(render_loader_diag(
-                        Diagnostic::new(
-                            "E0101",
-                            Some(span),
-                            format!(
-                                "invalid import path '{raw_path}'; expected safe relative '.dana' path"
-                            ),
-                        ),
-                        sources,
-                        ctx.include_excerpts,
-                    ));
-                }
-                if let Some(canon) = states
-                    .contains_key(&raw_path)
-                    .then_some(raw_path.as_str())
-                    .or_else(|| aliases.get(&raw_path).map(String::as_str))
-                {
-                    match states.get(canon) {
-                        Some(VisitState::Visited) => continue,
-                        Some(VisitState::Visiting) => {
-                            return Err(render_loader_diag(
-                                Diagnostic::new(
-                                    "E0101",
-                                    Some(span),
-                                    format!("import cycle involving '{raw_path}'"),
-                                ),
-                                sources,
-                                ctx.include_excerpts,
-                            ));
-                        }
-                        None => {}
-                    }
-                }
-                let (file, _, id) = ctx.workspace_fs.open_read(&raw_path).map_err(|_| {
-                    let msg = if ctx.redact_io_errors {
-                        "imported workspace file missing, outside workspace, or forbidden symlink"
-                            .to_owned()
-                    } else {
-                        format!(
-                            "cannot import '{raw_path}': file missing, symlink forbidden, or outside workspace"
-                        )
-                    };
-                    render_loader_diag(
-                        Diagnostic::new("E0101", Some(span), msg),
-                        sources,
-                        ctx.include_excerpts,
-                    )
-                })?;
-                if is_forbidden_host_id(id, ctx.forbidden_file_ids, ctx.host_file_paths) {
-                    return Err(render_loader_diag(
-                        Diagnostic::new(
-                            "E0101",
-                            Some(span),
-                            "imported workspace file aliases a host-protected file",
-                        ),
-                        sources,
-                        ctx.include_excerpts,
-                    ));
-                }
-                if ctx.reject_hardlinks && has_multiple_hardlinks(&file) {
-                    return Err(render_loader_diag(
-                        Diagnostic::new(
-                            "E0101",
-                            Some(span),
-                            "imported workspace file hardlinks are forbidden",
-                        ),
-                        sources,
-                        ctx.include_excerpts,
-                    ));
-                }
-                if let Some(canon) = inode_to_canon.get(&id).cloned() {
-                    if canon != raw_path {
-                        aliases.insert(raw_path.clone(), canon.clone());
-                    }
-                    match states.get(&canon) {
-                        Some(VisitState::Visited) => continue,
-                        Some(VisitState::Visiting) => {
-                            return Err(render_loader_diag(
-                                Diagnostic::new(
-                                    "E0101",
-                                    Some(span),
-                                    format!("import cycle involving '{raw_path}'"),
-                                ),
-                                sources,
-                                ctx.include_excerpts,
-                            ));
-                        }
-                        None => {}
-                    }
-                }
-                if files.len() >= MAX_IMPORT_FILES {
-                    return Err(render_loader_diag(
-                        Diagnostic::new(
-                            "E0101",
-                            Some(span),
-                            format!(
-                                "program exceeds maximum imported file limit ({MAX_IMPORT_FILES})"
-                            ),
-                        ),
-                        sources,
-                        ctx.include_excerpts,
-                    ));
-                }
-                let bytes = read_bounded(file, MAX_WORKSPACE_FILE_BYTES, "imported .dana file")
-                    .map_err(|msg| {
-                        render_loader_diag(
-                            Diagnostic::new("E0101", Some(span), msg),
-                            sources,
-                            ctx.include_excerpts,
-                        )
-                    })?;
-                total_bytes = total_bytes
-                    .checked_add(bytes.len())
-                    .filter(|&n| n <= MAX_WORKSPACE_BUNDLE_BYTES)
-                    .ok_or_else(|| {
-                        render_loader_diag(
-                            Diagnostic::new(
-                                "E0101",
-                                Some(span),
-                                "imported workspace files exceed combined size limit",
-                            ),
-                            sources,
-                            ctx.include_excerpts,
-                        )
-                    })?;
-                if states.contains_key(&raw_path) {
-                    return Err(render_loader_diag(
-                        Diagnostic::new(
-                            "E0101",
-                            Some(span),
-                            format!("import file '{raw_path}' changed inode during load"),
-                        ),
-                        sources,
-                        ctx.include_excerpts,
-                    ));
-                }
-                inode_to_canon.insert(id, raw_path.clone());
-                states.insert(raw_path.clone(), VisitState::Visiting);
-                let child_imports =
-                    register_and_extract_imports(sources, Some(raw_path.clone()), &bytes);
-                files.push((raw_path.clone(), bytes));
-                stack.push(LoadStep::Exit { canon: raw_path });
-                for (child_path, child_span) in child_imports.into_iter().rev() {
-                    stack.push(LoadStep::Enter {
-                        raw_path: child_path,
-                        span: child_span,
-                    });
-                }
+                enter_import_node(ctx, &mut state, raw_path, span, sources)?;
             }
         }
     }
 
-    Ok(SourceBundle::multi(entry_name, files, aliases))
+    Ok(SourceBundle::multi(entry_name, state.files, state.aliases))
+}
+
+fn check_visit_state(
+    states: &BTreeMap<String, VisitState>,
+    canon: &str,
+    raw_path: &str,
+    span: Span,
+    sources: &SourceMap,
+    ctx: &LoaderCtx<'_>,
+) -> Result<bool, String> {
+    match states.get(canon) {
+        Some(VisitState::Visited) => Ok(true),
+        Some(VisitState::Visiting) => Err(loader_err(
+            span,
+            format!("import cycle involving '{raw_path}'"),
+            sources,
+            ctx,
+        )),
+        None => Ok(false),
+    }
+}
+
+fn open_validated_import(
+    ctx: &LoaderCtx<'_>,
+    raw_path: &str,
+    span: Span,
+    sources: &SourceMap,
+) -> Result<(fs::File, FileIdentity), String> {
+    let (file, _, id) = ctx.workspace_fs.open_read(raw_path).map_err(|_| {
+        let msg = if ctx.redact_io_errors {
+            "imported workspace file missing, outside workspace, or forbidden symlink".to_owned()
+        } else {
+            format!(
+                "cannot import '{raw_path}': file missing, symlink forbidden, or outside workspace"
+            )
+        };
+        loader_err(span, msg, sources, ctx)
+    })?;
+    if is_forbidden_host_id(id, ctx.forbidden_file_ids, ctx.host_file_paths) {
+        return Err(loader_err(
+            span,
+            "imported workspace file aliases a host-protected file",
+            sources,
+            ctx,
+        ));
+    }
+    if ctx.reject_hardlinks && has_multiple_hardlinks(&file) {
+        return Err(loader_err(
+            span,
+            "imported workspace file hardlinks are forbidden",
+            sources,
+            ctx,
+        ));
+    }
+    Ok((file, id))
+}
+
+fn enter_import_node(
+    ctx: &LoaderCtx<'_>,
+    state: &mut ImportGraphState,
+    raw_path: String,
+    span: Span,
+    sources: &mut SourceMap,
+) -> Result<(), String> {
+    if !is_valid_import_path(&raw_path) {
+        return Err(loader_err(
+            span,
+            format!("invalid import path '{raw_path}'; expected safe relative '.dana' path"),
+            sources,
+            ctx,
+        ));
+    }
+    if let Some(canon) = state
+        .states
+        .contains_key(&raw_path)
+        .then_some(raw_path.as_str())
+        .or_else(|| state.aliases.get(&raw_path).map(String::as_str))
+        && check_visit_state(&state.states, canon, &raw_path, span, sources, ctx)?
+    {
+        return Ok(());
+    }
+    let (file, id) = open_validated_import(ctx, &raw_path, span, sources)?;
+    if let Some(canon) = state.inode_to_canon.get(&id).cloned() {
+        if canon != raw_path {
+            state.aliases.insert(raw_path.clone(), canon.clone());
+        }
+        if check_visit_state(&state.states, &canon, &raw_path, span, sources, ctx)? {
+            return Ok(());
+        }
+    }
+    if state.files.len() >= MAX_IMPORT_FILES {
+        return Err(loader_err(
+            span,
+            format!("program exceeds maximum imported file limit ({MAX_IMPORT_FILES})"),
+            sources,
+            ctx,
+        ));
+    }
+    let bytes = read_bounded(file, MAX_WORKSPACE_FILE_BYTES, "imported .dana file")
+        .map_err(|msg| loader_err(span, msg, sources, ctx))?;
+    state.total_bytes = state
+        .total_bytes
+        .checked_add(bytes.len())
+        .filter(|&n| n <= MAX_WORKSPACE_BUNDLE_BYTES)
+        .ok_or_else(|| {
+            loader_err(
+                span,
+                "imported workspace files exceed combined size limit",
+                sources,
+                ctx,
+            )
+        })?;
+    if state.states.contains_key(&raw_path) {
+        return Err(loader_err(
+            span,
+            format!("import file '{raw_path}' changed inode during load"),
+            sources,
+            ctx,
+        ));
+    }
+    state.inode_to_canon.insert(id, raw_path.clone());
+    state.states.insert(raw_path.clone(), VisitState::Visiting);
+    let child_imports = register_and_extract_imports(sources, Some(raw_path.clone()), &bytes);
+    state.files.push((raw_path.clone(), bytes));
+    state.stack.push(LoadStep::Exit { canon: raw_path });
+    for (child_path, child_span) in child_imports.into_iter().rev() {
+        state.stack.push(LoadStep::Enter {
+            raw_path: child_path,
+            span: child_span,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

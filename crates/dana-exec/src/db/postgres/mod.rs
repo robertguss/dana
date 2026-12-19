@@ -483,6 +483,142 @@ pub(crate) fn admit_postgres_source_fast_in_tx(
     }
 }
 
+fn build_pg_select_sql(
+    table: &str,
+    lock: Option<&EntryLock>,
+    source: &Source,
+    emit: bool,
+) -> Result<String, String> {
+    let quoted_table = quote_pg_table_ref(table)?;
+    let select_cols: Vec<String> = source
+        .columns
+        .iter()
+        .map(|c| quote_sql_ident(&c.raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !emit {
+        return Ok(format!(
+            "SELECT {} FROM {quoted_table}",
+            select_cols.join(", ")
+        ));
+    }
+    let key_logical = source
+        .keys
+        .first()
+        .cloned()
+        .unwrap_or_else(|| source.columns.iter().map(|c| c.name.clone()).collect());
+    let key_col_indices: Vec<usize> = key_logical
+        .iter()
+        .map(|name| {
+            source
+                .columns
+                .iter()
+                .position(|c| c.name == *name)
+                .ok_or_else(|| format!("missing key column '{name}'"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let order_parts: Vec<String> = key_col_indices
+        .iter()
+        .map(|&ci| {
+            let col = &source.columns[ci];
+            let q = quote_sql_ident(&col.raw)?;
+            let is_uuid = lock
+                .and_then(|lk| lk.col(&col.raw))
+                .is_some_and(|c| c.native_type == NativeType::Uuid);
+            if col.ty.base == Base::Text && !is_uuid {
+                Ok(format!("{q} COLLATE \"C\" ASC NULLS LAST"))
+            } else {
+                Ok(format!("{q} ASC NULLS LAST"))
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if order_parts.is_empty() {
+        Ok(format!(
+            "SELECT {} FROM {quoted_table}",
+            select_cols.join(", ")
+        ))
+    } else {
+        Ok(format!(
+            "SELECT {} FROM {quoted_table} ORDER BY {}",
+            select_cols.join(", "),
+            order_parts.join(", ")
+        ))
+    }
+}
+
+struct PgSourceScanBuf {
+    row_vals: Vec<Value>,
+    row_payloads: Vec<Payload>,
+    all_key_indices: Vec<Vec<usize>>,
+    seen_keys: Vec<ExactKeySet>,
+}
+
+impl PgSourceScanBuf {
+    fn new(source: &Source) -> Self {
+        let all_key_indices = source
+            .keys
+            .iter()
+            .map(|k| {
+                k.iter()
+                    .filter_map(|name| source.columns.iter().position(|c| c.name == *name))
+                    .collect()
+            })
+            .collect();
+        Self {
+            row_vals: source
+                .columns
+                .iter()
+                .map(|c| Value(c.ty, Payload::None))
+                .collect(),
+            row_payloads: vec![Payload::None; source.columns.len()],
+            all_key_indices,
+            seen_keys: (0..source.keys.len()).map(|_| ExactKeySet::new()).collect(),
+        }
+    }
+
+    fn decode_and_check_row(
+        &mut self,
+        table: &str,
+        source: &Source,
+        fields: &[PgFieldDesc],
+        row: &postgres::Row,
+    ) -> Result<(), String> {
+        for (ci, (field, col)) in fields.iter().zip(&source.columns).enumerate() {
+            let raw: Option<PgRawBytes<'_>> = row.try_get(ci).map_err(sanitize_pg_error)?;
+            let payload = decode_pg_cell(field.type_oid, 1, raw.map(|b| b.0), &col.raw, col.ty)?;
+            self.row_vals[ci].1 = payload.clone();
+            if !self.row_vals[ci].valid() {
+                return Err(format!(
+                    "PostgreSQL column '{table}.{}' value out of Dana domain",
+                    col.raw
+                ));
+            }
+            self.row_payloads[ci] = payload;
+        }
+        for col in &source.columns {
+            if let Some(cond) = &col.predicate {
+                let res = eval_expr(cond, &source.ty.1.fields, &self.row_vals).map_err(|code| {
+                    format!(
+                        "PostgreSQL constraint evaluation failed on '{table}': {}",
+                        dana_core::ir::Wire::render(&code)
+                    )
+                })?;
+                if res.1 != Payload::Bool(true) {
+                    return Err(format!(
+                        "PostgreSQL source '{table}' violated schema constraint on '{}'",
+                        col.name
+                    ));
+                }
+            }
+        }
+        for (ki, idxs) in self.all_key_indices.iter().enumerate() {
+            if !self.seen_keys[ki].insert_payloads(idxs.iter().map(|&ci| &self.row_payloads[ci])) {
+                return Err(format!("duplicate key in PostgreSQL source '{table}'"));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn scan_postgres_source_in_tx(
     client: &mut PostgresClient,
     table: &str,
@@ -491,77 +627,9 @@ fn scan_postgres_source_in_tx(
     mut on_batch: Option<&mut dyn FnMut(ColumnBatch) -> Result<PushFlow, String>>,
 ) -> Result<(), String> {
     let emit = on_batch.is_some();
-    let quoted_table = quote_pg_table_ref(table)?;
-    let select_cols: Vec<String> = source
-        .columns
-        .iter()
-        .map(|c| quote_sql_ident(&c.raw))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let sql = if emit {
-        let key_logical = source
-            .keys
-            .first()
-            .cloned()
-            .unwrap_or_else(|| source.columns.iter().map(|c| c.name.clone()).collect());
-        let key_col_indices: Vec<usize> = key_logical
-            .iter()
-            .map(|name| {
-                source
-                    .columns
-                    .iter()
-                    .position(|c| c.name == *name)
-                    .ok_or_else(|| format!("missing key column '{name}'"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let order_parts: Vec<String> = key_col_indices
-            .iter()
-            .map(|&ci| {
-                let col = &source.columns[ci];
-                let q = quote_sql_ident(&col.raw)?;
-                let is_uuid = lock
-                    .and_then(|lk| lk.col(&col.raw))
-                    .is_some_and(|c| c.native_type == NativeType::Uuid);
-                if col.ty.base == Base::Text && !is_uuid {
-                    Ok(format!("{q} COLLATE \"C\" ASC NULLS LAST"))
-                } else {
-                    Ok(format!("{q} ASC NULLS LAST"))
-                }
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-
-        if order_parts.is_empty() {
-            format!("SELECT {} FROM {quoted_table}", select_cols.join(", "))
-        } else {
-            format!(
-                "SELECT {} FROM {quoted_table} ORDER BY {}",
-                select_cols.join(", "),
-                order_parts.join(", ")
-            )
-        }
-    } else {
-        format!("SELECT {} FROM {quoted_table}", select_cols.join(", "))
-    };
-
+    let sql = build_pg_select_sql(table, lock, source, emit)?;
     let tys: Vec<ScalarTy> = source.columns.iter().map(|c| c.ty).collect();
-    let all_key_indices: Vec<Vec<usize>> = source
-        .keys
-        .iter()
-        .map(|k| {
-            k.iter()
-                .filter_map(|name| source.columns.iter().position(|c| c.name == *name))
-                .collect()
-        })
-        .collect();
-    let mut seen_keys: Vec<ExactKeySet> =
-        (0..source.keys.len()).map(|_| ExactKeySet::new()).collect();
-    let mut row_vals: Vec<Value> = source
-        .columns
-        .iter()
-        .map(|c| Value(c.ty, Payload::None))
-        .collect();
-    let mut row_payloads = vec![Payload::None; source.columns.len()];
+    let mut scan_buf = PgSourceScanBuf::new(source);
     let mut bb = emit.then(|| BatchBuilder::new(tys.clone(), DEFAULT_BATCH_SIZE));
     let mut checked = false;
     let mut stopped = false;
@@ -588,41 +656,9 @@ fn scan_postgres_source_in_tx(
             validate_pg_result_schema(&fields, &tys)?;
             checked = true;
         }
-        for (ci, (field, col)) in fields.iter().zip(&source.columns).enumerate() {
-            let raw: Option<PgRawBytes<'_>> = row.try_get(ci).map_err(sanitize_pg_error)?;
-            let payload = decode_pg_cell(field.type_oid, 1, raw.map(|b| b.0), &col.raw, col.ty)?;
-            row_vals[ci].1 = payload.clone();
-            if !row_vals[ci].valid() {
-                return Err(format!(
-                    "PostgreSQL column '{table}.{}' value out of Dana domain",
-                    col.raw
-                ));
-            }
-            row_payloads[ci] = payload;
-        }
-        for col in &source.columns {
-            if let Some(cond) = &col.predicate {
-                let res = eval_expr(cond, &source.ty.1.fields, &row_vals).map_err(|code| {
-                    format!(
-                        "PostgreSQL constraint evaluation failed on '{table}': {}",
-                        dana_core::ir::Wire::render(&code)
-                    )
-                })?;
-                if res.1 != Payload::Bool(true) {
-                    return Err(format!(
-                        "PostgreSQL source '{table}' violated schema constraint on '{}'",
-                        col.name
-                    ));
-                }
-            }
-        }
-        for (ki, idxs) in all_key_indices.iter().enumerate() {
-            if !seen_keys[ki].insert_payloads(idxs.iter().map(|&ci| &row_payloads[ci])) {
-                return Err(format!("duplicate key in PostgreSQL source '{table}'"));
-            }
-        }
+        scan_buf.decode_and_check_row(table, source, &fields, &row)?;
         if let (Some(builder), Some(emit_fn)) = (bb.as_mut(), on_batch.as_deref_mut()) {
-            builder.push_payloads(&row_payloads);
+            builder.push_payloads(&scan_buf.row_payloads);
             if builder.is_full()
                 && let Some(batch) = builder.flush()
                 && emit_fn(batch)? == PushFlow::Done

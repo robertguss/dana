@@ -18,6 +18,11 @@ use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Write as _;
 
 pub(super) const MAX_PREVIEW_ROWS: usize = 50;
+
+const _: () = {
+    assert!(MAX_PREVIEW_ROWS > 0);
+    assert!(MAX_PREVIEW_ROWS <= 1000);
+};
 pub(super) const MAX_DIFF_SAMPLES: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,48 +70,14 @@ pub(super) fn compute_readonly_upsert_diff(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut mem = target.budget.reservation();
-    let mut seen_incoming = ExactKeySet::new();
-    let mut kbuf = Vec::new();
-    for r in incoming {
-        kbuf.clear();
-        for &ki in &key_indices {
-            encode_payload_key(&r[ki].1, &mut kbuf);
-        }
-        if !seen_incoming.insert_payloads(key_indices.iter().map(|&ci| &r[ci].1)) {
-            return Err("duplicate key in db_upsert input".into());
-        }
-        mem.reserve(kbuf.len() + 64)
-            .map_err(VmError::into_message)?;
-    }
-
-    let mut existing_by_key: HashMap<Vec<u8>, Vec<Payload>> = HashMap::new();
-    target.db_sessions.stream_table_rows_readonly(
-        target.conn,
-        target.binding,
-        target.table,
-        target.lock,
-        fields,
-        &mut |er| {
-            let mut key = Vec::new();
-            for &ki in &key_indices {
-                encode_payload_key(&er[ki], &mut key);
-            }
-            let bytes = key.len() + er.iter().map(payload_bytes).sum::<usize>() + 64;
-            mem.reserve(bytes).map_err(VmError::into_message)?;
-            if existing_by_key.insert(key, er).is_some() {
-                return Err(format!(
-                    "duplicate key in target database table '{}.{}'",
-                    target.conn, target.table
-                ));
-            }
-            Ok(())
-        },
-    )?;
+    validate_unique_incoming_keys(incoming, &key_indices, &mut mem)?;
+    let existing_by_key = load_existing_rows_by_key(target, fields, &key_indices, &mut mem)?;
 
     let mut inserts = 0usize;
     let mut updates = 0usize;
     let mut unchanged = 0usize;
     let mut samples = Vec::new();
+    let mut kbuf = Vec::new();
     for r in incoming {
         kbuf.clear();
         for &ki in &key_indices {
@@ -161,6 +132,59 @@ pub(super) fn compute_readonly_upsert_diff(
         samples,
         before_trust,
     })
+}
+
+fn validate_unique_incoming_keys(
+    incoming: &[Vec<Value>],
+    key_indices: &[usize],
+    mem: &mut MemoryReservation,
+) -> Result<(), String> {
+    let mut seen_incoming = ExactKeySet::new();
+    let mut kbuf = Vec::new();
+    for r in incoming {
+        kbuf.clear();
+        for &ki in key_indices {
+            encode_payload_key(&r[ki].1, &mut kbuf);
+        }
+        if !seen_incoming.insert_payloads(key_indices.iter().map(|&ci| &r[ci].1)) {
+            return Err("duplicate key in db_upsert input".into());
+        }
+        mem.reserve(kbuf.len() + 64)
+            .map_err(VmError::into_message)?;
+    }
+    Ok(())
+}
+
+fn load_existing_rows_by_key(
+    target: &UpsertDiffTarget<'_>,
+    fields: &[Field],
+    key_indices: &[usize],
+    mem: &mut MemoryReservation,
+) -> Result<HashMap<Vec<u8>, Vec<Payload>>, String> {
+    let mut existing_by_key: HashMap<Vec<u8>, Vec<Payload>> = HashMap::new();
+    target.db_sessions.stream_table_rows_readonly(
+        target.conn,
+        target.binding,
+        target.table,
+        target.lock,
+        fields,
+        &mut |er| {
+            let mut key = Vec::new();
+            for &ki in key_indices {
+                encode_payload_key(&er[ki], &mut key);
+            }
+            let bytes = key.len() + er.iter().map(payload_bytes).sum::<usize>() + 64;
+            mem.reserve(bytes).map_err(VmError::into_message)?;
+            if existing_by_key.insert(key, er).is_some() {
+                return Err(format!(
+                    "duplicate key in target database table '{}.{}'",
+                    target.conn, target.table
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    Ok(existing_by_key)
 }
 
 fn select_canonical_preview_lines(
@@ -288,56 +312,7 @@ pub(super) fn render_human_sink_preview(
     let fields = &sink.ty.1.fields;
 
     if let Some(d) = diff {
-        let _ = writeln!(
-            out,
-            "diff: inserts={} updates={} unchanged={}",
-            d.summary.inserts, d.summary.updates, d.summary.unchanged
-        );
-        for sample in &d.samples {
-            match sample {
-                UpsertSample::Insert(vals) => {
-                    let cells: Vec<String> = fields
-                        .iter()
-                        .zip(vals.iter())
-                        .map(|(f, v)| format_human_cell(f, &v.1))
-                        .collect();
-                    let _ = writeln!(out, "  + insert: | {} |", cells.join(" | "));
-                }
-                UpsertSample::Update { before, after } => {
-                    let cells: Vec<String> = fields
-                        .iter()
-                        .enumerate()
-                        .map(|(ci, f)| {
-                            let new_cell = format_human_cell(f, &after[ci].1);
-                            let old_trust = d
-                                .before_trust
-                                .get(ci)
-                                .copied()
-                                .unwrap_or(Trust::Untrusted)
-                                .max(f.label.trust);
-                            let old_cell = before.get(ci).map_or_else(
-                                || "none".to_owned(),
-                                |p| format_human_cell_with_trust(f, old_trust, p),
-                            );
-                            if old_cell == new_cell {
-                                new_cell
-                            } else {
-                                format!("{old_cell} -> {new_cell}")
-                            }
-                        })
-                        .collect();
-                    let _ = writeln!(out, "  ~ update: | {} |", cells.join(" | "));
-                }
-            }
-        }
-        let changed = d.summary.inserts.saturating_add(d.summary.updates);
-        if changed > d.samples.len() {
-            let _ = writeln!(
-                out,
-                "  ... ({} more change(s) omitted)",
-                changed - d.samples.len()
-            );
-        }
+        write_human_upsert_diff(&mut out, fields, d);
     } else if matches!(sink.ty.0, Destination::DbUpsert(..)) {
         out.push_str("diff: [WITHHELD]\n");
     }
@@ -345,47 +320,112 @@ pub(super) fn render_human_sink_preview(
     let display_total = total_rows.max(rows.len());
     let _ = writeln!(out, "rows: {display_total}");
     if !fields.is_empty() {
-        let headers: Vec<String> = fields.iter().map(|f| sanitize_display(&f.name)).collect();
-        let dashes: Vec<&str> = fields.iter().map(|_| "---").collect();
-        let _ = writeln!(out, "| {} |", headers.join(" | "));
-        let _ = writeln!(out, "| {} |", dashes.join(" | "));
-        let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
-        if order_secret {
-            let (lines, _render_mem) = select_canonical_preview_lines(rows, budget, |row| {
-                let cells: Vec<String> = fields
-                    .iter()
-                    .zip(row.iter())
-                    .map(|(f, v)| format_human_cell(f, &v.1))
-                    .collect();
-                format!("| {} |", cells.join(" | "))
-            })?;
-            for line in lines {
-                let _ = writeln!(out, "{line}");
-            }
-        } else {
-            let mut render_mem = budget.reservation();
-            for row in rows.iter().take(MAX_PREVIEW_ROWS) {
-                let cells: Vec<String> = fields
-                    .iter()
-                    .zip(row.iter())
-                    .map(|(f, v)| format_human_cell(f, &v.1))
-                    .collect();
-                let line = format!("| {} |", cells.join(" | "));
-                render_mem
-                    .reserve(line.len().saturating_add(std::mem::size_of::<String>()))
-                    .map_err(VmError::into_message)?;
-                let _ = writeln!(out, "{line}");
-            }
-        }
-        if display_total > MAX_PREVIEW_ROWS {
-            let _ = writeln!(
-                out,
-                "... ({} more rows omitted)",
-                display_total - MAX_PREVIEW_ROWS
-            );
-        }
+        write_human_table_rows(&mut out, sink, rows, display_total, budget)?;
     }
     Ok(out)
+}
+
+fn write_human_upsert_diff(out: &mut String, fields: &[Field], d: &HumanUpsertDiff) {
+    let _ = writeln!(
+        out,
+        "diff: inserts={} updates={} unchanged={}",
+        d.summary.inserts, d.summary.updates, d.summary.unchanged
+    );
+    for sample in &d.samples {
+        match sample {
+            UpsertSample::Insert(vals) => {
+                let cells: Vec<String> = fields
+                    .iter()
+                    .zip(vals.iter())
+                    .map(|(f, v)| format_human_cell(f, &v.1))
+                    .collect();
+                let _ = writeln!(out, "  + insert: | {} |", cells.join(" | "));
+            }
+            UpsertSample::Update { before, after } => {
+                let cells: Vec<String> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, f)| {
+                        let new_cell = format_human_cell(f, &after[ci].1);
+                        let old_trust = d
+                            .before_trust
+                            .get(ci)
+                            .copied()
+                            .unwrap_or(Trust::Untrusted)
+                            .max(f.label.trust);
+                        let old_cell = before.get(ci).map_or_else(
+                            || "none".to_owned(),
+                            |p| format_human_cell_with_trust(f, old_trust, p),
+                        );
+                        if old_cell == new_cell {
+                            new_cell
+                        } else {
+                            format!("{old_cell} -> {new_cell}")
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(out, "  ~ update: | {} |", cells.join(" | "));
+            }
+        }
+    }
+    let changed = d.summary.inserts.saturating_add(d.summary.updates);
+    if changed > d.samples.len() {
+        let _ = writeln!(
+            out,
+            "  ... ({} more change(s) omitted)",
+            changed - d.samples.len()
+        );
+    }
+}
+
+fn write_human_table_rows(
+    out: &mut String,
+    sink: &Sink,
+    rows: &[Vec<Value>],
+    display_total: usize,
+    budget: &VmMemoryBudget,
+) -> Result<(), String> {
+    let fields = &sink.ty.1.fields;
+    let headers: Vec<String> = fields.iter().map(|f| sanitize_display(&f.name)).collect();
+    let dashes: Vec<&str> = fields.iter().map(|_| "---").collect();
+    let _ = writeln!(out, "| {} |", headers.join(" | "));
+    let _ = writeln!(out, "| {} |", dashes.join(" | "));
+    let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
+    if order_secret {
+        let (lines, _render_mem) = select_canonical_preview_lines(rows, budget, |row| {
+            let cells: Vec<String> = fields
+                .iter()
+                .zip(row.iter())
+                .map(|(f, v)| format_human_cell(f, &v.1))
+                .collect();
+            format!("| {} |", cells.join(" | "))
+        })?;
+        for line in lines {
+            let _ = writeln!(out, "{line}");
+        }
+    } else {
+        let mut render_mem = budget.reservation();
+        for row in rows.iter().take(MAX_PREVIEW_ROWS) {
+            let cells: Vec<String> = fields
+                .iter()
+                .zip(row.iter())
+                .map(|(f, v)| format_human_cell(f, &v.1))
+                .collect();
+            let line = format!("| {} |", cells.join(" | "));
+            render_mem
+                .reserve(line.len().saturating_add(std::mem::size_of::<String>()))
+                .map_err(VmError::into_message)?;
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    if display_total > MAX_PREVIEW_ROWS {
+        let _ = writeln!(
+            out,
+            "... ({} more rows omitted)",
+            display_total - MAX_PREVIEW_ROWS
+        );
+    }
+    Ok(())
 }
 
 fn format_human_cell(field: &Field, payload: &Payload) -> String {

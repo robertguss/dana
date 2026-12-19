@@ -51,6 +51,237 @@ impl Parser {
         Ok(out)
     }
 
+    fn parse_rename_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut pairs = Vec::new();
+        loop {
+            let new = self.expect_name()?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let old = self.parse_col()?;
+            pairs.push((new, old));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((VerbKind::Rename(pairs), end))
+    }
+
+    fn parse_derive_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut binds = Vec::new();
+        loop {
+            let name = self.expect_name()?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let e = self.parse_expr()?;
+            binds.push((name, e));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((VerbKind::Derive(binds), end))
+    }
+
+    fn parse_join_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        let kind = match self.advance().kind {
+            TokenKind::JoinOne => Kind::One,
+            TokenKind::JoinManyToOne => Kind::ManyToOne,
+            TokenKind::JoinMany => Kind::Many,
+            TokenKind::LeftJoinOne => Kind::LeftOne,
+            TokenKind::LeftJoinManyToOne => Kind::LeftManyToOne,
+            TokenKind::LeftJoinMany => Kind::LeftMany,
+            TokenKind::SemiJoin => Kind::Semi,
+            _ => Kind::Anti,
+        };
+        self.expect(&TokenKind::LParen, "'('")?;
+        let r = self.parse_ref()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::On, "'on'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let on = self.parse_cols()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((VerbKind::Join(kind, r, on), end))
+    }
+
+    fn parse_window_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        let part = if self.eat(&TokenKind::PartitionBy) {
+            self.expect(&TokenKind::Colon, "':'")?;
+            self.expect(&TokenKind::LBracket, "'['")?;
+            let cols = self.parse_cols()?;
+            self.expect(&TokenKind::RBracket, "']'")?;
+            self.expect(&TokenKind::Comma, "','")?;
+            cols
+        } else {
+            Vec::new()
+        };
+        self.expect(&TokenKind::OrderBy, "'order_by'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        self.expect(&TokenKind::LBracket, "'['")?;
+        let orders = self.parse_orders()?;
+        self.expect(&TokenKind::RBracket, "']'")?;
+        self.expect(&TokenKind::Comma, "','")?;
+        let wins = self.parse_windows()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((VerbKind::Window(part, orders, wins), end))
+    }
+
+    fn parse_pivot_wider_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect(&TokenKind::Names, "'names'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let names = self.parse_col()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Values, "'values'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let values = self.parse_col()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Columns, "'columns'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        self.expect(&TokenKind::LBracket, "'['")?;
+        let mut columns = vec![self.expect_name()?];
+        while self.eat(&TokenKind::Comma) {
+            columns.push(self.expect_name()?);
+        }
+        self.expect(&TokenKind::RBracket, "']'")?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((
+            VerbKind::PivotWider {
+                names,
+                values,
+                columns,
+            },
+            end,
+        ))
+    }
+
+    fn parse_pivot_longer_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect(&TokenKind::LBracket, "'['")?;
+        let cols = self.parse_cols()?;
+        self.expect(&TokenKind::RBracket, "']'")?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Names, "'names'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let names = self.expect_name()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Values, "'values'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let values = self.expect_name()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((
+            VerbKind::PivotLonger {
+                cols,
+                names,
+                values,
+            },
+            end,
+        ))
+    }
+
+    fn parse_pseudonymize_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        let col = self.parse_col()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Key, "'key'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let key = self.parse_secret()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Version, "'version'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let version = self.expect_pos()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((VerbKind::Pseudonymize { col, key, version }, end))
+    }
+
+    fn parse_suppress_groups_verb(
+        &mut self,
+    ) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect(&TokenKind::Min, "'min'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let min = self.expect_pos()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::DistinctBy, "'distinct_by'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let distinct_by = self.parse_col()?;
+        let mode = if self.eat(&TokenKind::Comma) {
+            self.expect(&TokenKind::Mode, "'mode'")?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            match self.cur().kind {
+                TokenKind::Drop => {
+                    self.advance();
+                    Some(Mode::Drop)
+                }
+                TokenKind::Mask => {
+                    self.advance();
+                    Some(Mode::Mask)
+                }
+                _ => return Err(self.err("expected drop or mask mode")),
+            }
+        } else {
+            None
+        };
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((
+            VerbKind::SuppressSmallGroups {
+                min,
+                distinct_by,
+                mode,
+            },
+            end,
+        ))
+    }
+
+    fn parse_suppress_cells_verb(
+        &mut self,
+    ) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        self.expect(&TokenKind::Min, "'min'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let min = self.expect_pos()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::DistinctBy, "'distinct_by'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let distinct_by = self.parse_col()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Columns, "'columns'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        self.expect(&TokenKind::LBracket, "'['")?;
+        let columns = self.parse_cols()?;
+        self.expect(&TokenKind::RBracket, "']'")?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((
+            VerbKind::SuppressSmallCells {
+                min,
+                distinct_by,
+                columns,
+            },
+            end,
+        ))
+    }
+
+    fn parse_declassify_verb(&mut self) -> Result<(VerbKind, crate::frontend::Span), Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        let col = self.parse_col()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect(&TokenKind::Reason, "'reason'")?;
+        self.expect(&TokenKind::Colon, "':'")?;
+        let (reason, _) = self.expect_str()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok((VerbKind::Declassify { col, reason }, end))
+    }
+
     pub(crate) fn parse_verb(&mut self) -> Result<Verb, Diagnostic> {
         self.charge_node()?;
         let start = self.cur().span;
@@ -62,52 +293,21 @@ impl Parser {
                 let end = self.expect(&TokenKind::RParen, "')'")?.span;
                 (VerbKind::Where(e), end)
             }
-            TokenKind::Select => {
-                self.advance();
+            TokenKind::Select | TokenKind::Drop | TokenKind::DedupeBy | TokenKind::Redact => {
+                let tok_kind = self.advance().kind;
                 self.expect(&TokenKind::LParen, "'('")?;
                 let cols = self.parse_cols()?;
                 let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Select(cols), end)
+                let verb_kind = match tok_kind {
+                    TokenKind::Select => VerbKind::Select(cols),
+                    TokenKind::Drop => VerbKind::Drop(cols),
+                    TokenKind::DedupeBy => VerbKind::DedupeBy(cols),
+                    _ => VerbKind::Redact(cols),
+                };
+                (verb_kind, end)
             }
-            TokenKind::Drop => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let cols = self.parse_cols()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Drop(cols), end)
-            }
-            TokenKind::Rename => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let mut pairs = Vec::new();
-                loop {
-                    let new = self.expect_name()?;
-                    self.expect(&TokenKind::Colon, "':'")?;
-                    let old = self.parse_col()?;
-                    pairs.push((new, old));
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Rename(pairs), end)
-            }
-            TokenKind::Derive => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let mut binds = Vec::new();
-                loop {
-                    let name = self.expect_name()?;
-                    self.expect(&TokenKind::Colon, "':'")?;
-                    let e = self.parse_expr()?;
-                    binds.push((name, e));
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Derive(binds), end)
-            }
+            TokenKind::Rename => self.parse_rename_verb()?,
+            TokenKind::Derive => self.parse_derive_verb()?,
             TokenKind::Sort => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "'('")?;
@@ -126,13 +326,6 @@ impl Parser {
                 self.advance();
                 (VerbKind::Distinct, start)
             }
-            TokenKind::DedupeBy => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let cols = self.parse_cols()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::DedupeBy(cols), end)
-            }
             TokenKind::JoinOne
             | TokenKind::JoinManyToOne
             | TokenKind::JoinMany
@@ -140,26 +333,7 @@ impl Parser {
             | TokenKind::LeftJoinManyToOne
             | TokenKind::LeftJoinMany
             | TokenKind::SemiJoin
-            | TokenKind::AntiJoin => {
-                let kind = match self.advance().kind {
-                    TokenKind::JoinOne => Kind::One,
-                    TokenKind::JoinManyToOne => Kind::ManyToOne,
-                    TokenKind::JoinMany => Kind::Many,
-                    TokenKind::LeftJoinOne => Kind::LeftOne,
-                    TokenKind::LeftJoinManyToOne => Kind::LeftManyToOne,
-                    TokenKind::LeftJoinMany => Kind::LeftMany,
-                    TokenKind::SemiJoin => Kind::Semi,
-                    _ => Kind::Anti,
-                };
-                self.expect(&TokenKind::LParen, "'('")?;
-                let r = self.parse_ref()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::On, "'on'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let on = self.parse_cols()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Join(kind, r, on), end)
-            }
+            | TokenKind::AntiJoin => self.parse_join_verb()?,
             TokenKind::Union => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "'('")?;
@@ -186,182 +360,17 @@ impl Parser {
                 let end = self.expect(&TokenKind::RParen, "')'")?.span;
                 (VerbKind::Summarize(Vec::new(), aggs), end)
             }
-            TokenKind::Window => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let part = if self.eat(&TokenKind::PartitionBy) {
-                    self.expect(&TokenKind::Colon, "':'")?;
-                    self.expect(&TokenKind::LBracket, "'['")?;
-                    let cols = self.parse_cols()?;
-                    self.expect(&TokenKind::RBracket, "']'")?;
-                    self.expect(&TokenKind::Comma, "','")?;
-                    cols
-                } else {
-                    Vec::new()
-                };
-                self.expect(&TokenKind::OrderBy, "'order_by'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                self.expect(&TokenKind::LBracket, "'['")?;
-                let orders = self.parse_orders()?;
-                self.expect(&TokenKind::RBracket, "']'")?;
-                self.expect(&TokenKind::Comma, "','")?;
-                let wins = self.parse_windows()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Window(part, orders, wins), end)
-            }
-            TokenKind::PivotWider => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Names, "'names'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let names = self.parse_col()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Values, "'values'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let values = self.parse_col()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Columns, "'columns'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                self.expect(&TokenKind::LBracket, "'['")?;
-                let mut columns = vec![self.expect_name()?];
-                while self.eat(&TokenKind::Comma) {
-                    columns.push(self.expect_name()?);
-                }
-                self.expect(&TokenKind::RBracket, "']'")?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (
-                    VerbKind::PivotWider {
-                        names,
-                        values,
-                        columns,
-                    },
-                    end,
-                )
-            }
-            TokenKind::PivotLonger => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::LBracket, "'['")?;
-                let cols = self.parse_cols()?;
-                self.expect(&TokenKind::RBracket, "']'")?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Names, "'names'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let names = self.expect_name()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Values, "'values'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let values = self.expect_name()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (
-                    VerbKind::PivotLonger {
-                        cols,
-                        names,
-                        values,
-                    },
-                    end,
-                )
-            }
-            TokenKind::Redact => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let cols = self.parse_cols()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Redact(cols), end)
-            }
-            TokenKind::Pseudonymize => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let col = self.parse_col()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Key, "'key'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let key = self.parse_secret()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Version, "'version'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let version = self.expect_pos()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Pseudonymize { col, key, version }, end)
-            }
-            TokenKind::SuppressSmallGroups => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Min, "'min'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let min = self.expect_pos()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::DistinctBy, "'distinct_by'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let distinct_by = self.parse_col()?;
-                let mode = if self.eat(&TokenKind::Comma) {
-                    self.expect(&TokenKind::Mode, "'mode'")?;
-                    self.expect(&TokenKind::Colon, "':'")?;
-                    match self.cur().kind {
-                        TokenKind::Drop => {
-                            self.advance();
-                            Some(Mode::Drop)
-                        }
-                        TokenKind::Mask => {
-                            self.advance();
-                            Some(Mode::Mask)
-                        }
-                        _ => return Err(self.err("expected drop or mask mode")),
-                    }
-                } else {
-                    None
-                };
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (
-                    VerbKind::SuppressSmallGroups {
-                        min,
-                        distinct_by,
-                        mode,
-                    },
-                    end,
-                )
-            }
-            TokenKind::SuppressSmallCells => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                self.expect(&TokenKind::Min, "'min'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let min = self.expect_pos()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::DistinctBy, "'distinct_by'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let distinct_by = self.parse_col()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Columns, "'columns'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                self.expect(&TokenKind::LBracket, "'['")?;
-                let columns = self.parse_cols()?;
-                self.expect(&TokenKind::RBracket, "']'")?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (
-                    VerbKind::SuppressSmallCells {
-                        min,
-                        distinct_by,
-                        columns,
-                    },
-                    end,
-                )
-            }
+            TokenKind::Window => self.parse_window_verb()?,
+            TokenKind::PivotWider => self.parse_pivot_wider_verb()?,
+            TokenKind::PivotLonger => self.parse_pivot_longer_verb()?,
+            TokenKind::Pseudonymize => self.parse_pseudonymize_verb()?,
+            TokenKind::SuppressSmallGroups => self.parse_suppress_groups_verb()?,
+            TokenKind::SuppressSmallCells => self.parse_suppress_cells_verb()?,
             TokenKind::Shuffle => {
                 self.advance();
                 (VerbKind::Shuffle, start)
             }
-            TokenKind::Declassify => {
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let col = self.parse_col()?;
-                self.expect(&TokenKind::Comma, "','")?;
-                self.expect(&TokenKind::Reason, "'reason'")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let (reason, _) = self.expect_str()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                (VerbKind::Declassify { col, reason }, end)
-            }
+            TokenKind::Declassify => self.parse_declassify_verb()?,
             _ => return Err(self.err("expected pipeline verb")),
         };
         Ok(Verb {

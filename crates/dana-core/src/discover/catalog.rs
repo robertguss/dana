@@ -31,101 +31,116 @@ pub fn entry_tags_within_grant(entry: &EntryLock, allowed: &BTreeSet<String>) ->
             .all(|c| c.tags.iter().all(|t| allowed.contains(t)))
 }
 
+fn collect_db_entries(
+    policy: &Policy,
+    schema_lock: &SchemaLock,
+    filter: &CatalogFilter,
+    entries: &mut Vec<Json>,
+) {
+    for (db_name, section) in &schema_lock.databases {
+        if let Some(req_db) = &filter.database
+            && req_db != db_name
+        {
+            continue;
+        }
+        let engine_str = match section.engine {
+            DbEngine::Postgres => "postgres",
+            DbEngine::Sqlite => "sqlite",
+        };
+        for (tbl_name, entry) in &section.tables {
+            if let Some(req_name) = &filter.name
+                && req_name != tbl_name
+            {
+                continue;
+            }
+            let target = Target::Db(db_name.clone(), tbl_name.clone());
+            let access = authorized_access(policy, &target, entry);
+            if access.is_empty() {
+                continue;
+            }
+            entries.push(Json::Object(vec![
+                ("kind".into(), Json::String("db".into())),
+                ("database".into(), Json::String(db_name.clone())),
+                ("engine".into(), Json::String(engine_str.into())),
+                ("name".into(), Json::String(tbl_name.clone())),
+                ("access".into(), access_array(&access)),
+                ("row_tags".into(), string_array(&entry.row)),
+                (
+                    "row_trust".into(),
+                    Json::String(trust_name(entry.row_trust).into()),
+                ),
+                ("order_tags".into(), string_array(&entry.order)),
+                (
+                    "order_trust".into(),
+                    Json::String(trust_name(entry.order_trust).into()),
+                ),
+                ("keys".into(), keys_json(&entry.keys)),
+                (
+                    "columns".into(),
+                    Json::Array(
+                        entry
+                            .columns
+                            .iter()
+                            .map(|c| col_json(c, Some(section.engine)))
+                            .collect(),
+                    ),
+                ),
+            ]));
+        }
+    }
+}
+
+fn collect_file_entries(
+    policy: &Policy,
+    schema_lock: &SchemaLock,
+    filter: &CatalogFilter,
+    entries: &mut Vec<Json>,
+) {
+    for (path, entry) in &schema_lock.files {
+        if let Some(req_name) = &filter.name
+            && req_name != path
+        {
+            continue;
+        }
+        let target = Target::File(path.clone());
+        let access = authorized_access(policy, &target, entry);
+        if access.is_empty() {
+            continue;
+        }
+        entries.push(Json::Object(vec![
+            ("kind".into(), Json::String("file".into())),
+            ("name".into(), Json::String(path.clone())),
+            ("access".into(), access_array(&access)),
+            ("row_tags".into(), string_array(&entry.row)),
+            (
+                "row_trust".into(),
+                Json::String(trust_name(entry.row_trust).into()),
+            ),
+            ("order_tags".into(), string_array(&entry.order)),
+            (
+                "order_trust".into(),
+                Json::String(trust_name(entry.order_trust).into()),
+            ),
+            ("keys".into(), keys_json(&entry.keys)),
+            (
+                "columns".into(),
+                Json::Array(entry.columns.iter().map(|c| col_json(c, None)).collect()),
+            ),
+        ]));
+    }
+}
+
 #[must_use]
 pub fn lock_catalog(policy: &Policy, lock: Option<&SchemaLock>, filter: &CatalogFilter) -> Json {
     let mut entries = Vec::new();
-
     if let Some(schema_lock) = lock {
         if filter.kind != Some(CatalogKind::File) {
-            for (db_name, section) in &schema_lock.databases {
-                if let Some(req_db) = &filter.database
-                    && req_db != db_name
-                {
-                    continue;
-                }
-                for (tbl_name, entry) in &section.tables {
-                    if let Some(req_name) = &filter.name
-                        && req_name != tbl_name
-                    {
-                        continue;
-                    }
-                    let target = Target::Db(db_name.clone(), tbl_name.clone());
-                    let access = authorized_access(policy, &target, entry);
-                    if access.is_empty() {
-                        continue;
-                    }
-                    let engine_str = match section.engine {
-                        DbEngine::Postgres => "postgres",
-                        DbEngine::Sqlite => "sqlite",
-                    };
-                    entries.push(Json::Object(vec![
-                        ("kind".into(), Json::String("db".into())),
-                        ("database".into(), Json::String(db_name.clone())),
-                        ("engine".into(), Json::String(engine_str.into())),
-                        ("name".into(), Json::String(tbl_name.clone())),
-                        ("access".into(), access_array(&access)),
-                        ("row_tags".into(), string_array(&entry.row)),
-                        (
-                            "row_trust".into(),
-                            Json::String(trust_name(entry.row_trust).into()),
-                        ),
-                        ("order_tags".into(), string_array(&entry.order)),
-                        (
-                            "order_trust".into(),
-                            Json::String(trust_name(entry.order_trust).into()),
-                        ),
-                        ("keys".into(), keys_json(&entry.keys)),
-                        (
-                            "columns".into(),
-                            Json::Array(
-                                entry
-                                    .columns
-                                    .iter()
-                                    .map(|c| col_json(c, Some(section.engine)))
-                                    .collect(),
-                            ),
-                        ),
-                    ]));
-                }
-            }
+            collect_db_entries(policy, schema_lock, filter, &mut entries);
         }
-
         if filter.kind != Some(CatalogKind::Db) && filter.database.is_none() {
-            for (path, entry) in &schema_lock.files {
-                if let Some(req_name) = &filter.name
-                    && req_name != path
-                {
-                    continue;
-                }
-                let target = Target::File(path.clone());
-                let access = authorized_access(policy, &target, entry);
-                if access.is_empty() {
-                    continue;
-                }
-                entries.push(Json::Object(vec![
-                    ("kind".into(), Json::String("file".into())),
-                    ("name".into(), Json::String(path.clone())),
-                    ("access".into(), access_array(&access)),
-                    ("row_tags".into(), string_array(&entry.row)),
-                    (
-                        "row_trust".into(),
-                        Json::String(trust_name(entry.row_trust).into()),
-                    ),
-                    ("order_tags".into(), string_array(&entry.order)),
-                    (
-                        "order_trust".into(),
-                        Json::String(trust_name(entry.order_trust).into()),
-                    ),
-                    ("keys".into(), keys_json(&entry.keys)),
-                    (
-                        "columns".into(),
-                        Json::Array(entry.columns.iter().map(|c| col_json(c, None)).collect()),
-                    ),
-                ]));
-            }
+            collect_file_entries(policy, schema_lock, filter, &mut entries);
         }
     }
-
     let secret_names: Vec<String> = policy.secrets.iter().cloned().collect();
     Json::Object(vec![
         ("lock_loaded".into(), Json::Bool(lock.is_some())),

@@ -128,6 +128,34 @@ impl SchedNode {
     }
 }
 
+fn build_schedule_graph(
+    p: &Program,
+    active: &BTreeSet<usize>,
+    sql_plan: Option<&PlanAnalysis>,
+    canonical: &[usize],
+) -> BTreeMap<SchedNode, BTreeSet<SchedNode>> {
+    let mut adj: BTreeMap<SchedNode, BTreeSet<SchedNode>> = BTreeMap::new();
+    for &s in active {
+        if sql_plan.is_some_and(|a| a.is_absorbed(s)) {
+            continue;
+        }
+        let cs = canonical[s];
+        adj.entry(SchedNode::step_node(cs)).or_default();
+        if sql_plan.is_some_and(|a| a.group_for_root(s).is_some()) {
+            continue;
+        }
+        for dep in p.plans[s].1.parents() {
+            let cd = canonical[dep];
+            if cd != cs {
+                adj.entry(SchedNode::step_node(cd))
+                    .or_default()
+                    .insert(SchedNode::step_node(cs));
+            }
+        }
+    }
+    adj
+}
+
 pub(crate) fn plan_streaming_joins(
     p: &Program,
     active: &BTreeSet<usize>,
@@ -138,7 +166,6 @@ pub(crate) fn plan_streaming_joins(
 ) -> JoinPlan {
     let n = p.plans.len();
     let mut must_mat = base_must_mat(p, active, sql_plan, step_consumers);
-
     let active_non_sql_consumers: Vec<Vec<usize>> = (0..n)
         .map(|i| {
             step_consumers[i]
@@ -163,26 +190,7 @@ pub(crate) fn plan_streaming_joins(
     }
 
     let canonical = build_canonical_steps(p, active, sql_plan);
-    let mut adj: BTreeMap<SchedNode, BTreeSet<SchedNode>> = BTreeMap::new();
-    for &s in active {
-        if sql_plan.is_some_and(|a| a.is_absorbed(s)) {
-            continue;
-        }
-        let cs = canonical[s];
-        adj.entry(SchedNode::step_node(cs)).or_default();
-        if sql_plan.is_some_and(|a| a.group_for_root(s).is_some()) {
-            continue;
-        }
-        for dep in p.plans[s].1.parents() {
-            let cd = canonical[dep];
-            if cd != cs {
-                adj.entry(SchedNode::step_node(cd))
-                    .or_default()
-                    .insert(SchedNode::step_node(cs));
-            }
-        }
-    }
-
+    let mut adj = build_schedule_graph(p, active, sql_plan, &canonical);
     let mut stream_left_joins = BTreeSet::new();
     for &join_pi in active {
         if sql_plan.is_some_and(|a| a.is_absorbed(join_pi) || a.group_for_root(join_pi).is_some()) {
@@ -195,8 +203,8 @@ pub(crate) fn plan_streaming_joins(
             && !must_mat[a]
             && step_sinks[a].is_empty()
             && active_non_sql_consumers[a].as_slice() == [join_pi];
-        let entry_opt = if eligible {
-            let ctx = JoinPlanCtx {
+        let entry_opt = eligible.then(|| {
+            JoinPlanCtx {
                 p,
                 sql_plan,
                 must_mat: &must_mat,
@@ -204,12 +212,10 @@ pub(crate) fn plan_streaming_joins(
                 suppressed_summaries,
                 active_consumers: &active_non_sql_consumers,
                 step_sinks,
-            };
-            ctx.find_stream_entry(a)
-        } else {
-            None
-        };
-        if let Some(entry_a) = entry_opt {
+            }
+            .find_stream_entry(a)
+        });
+        if let Some(Some(entry_a)) = entry_opt {
             let entry_node = SchedNode::step_node(canonical[entry_a]);
             let b_node = SchedNode::step_node(canonical[b]);
             if !can_reach(&adj, entry_node, b_node) {
@@ -343,7 +349,7 @@ struct JoinPlanCtx<'a> {
 impl JoinPlanCtx<'_> {
     fn is_dispatch_mat_step(&self, step: usize) -> bool {
         let mut cur = step;
-        loop {
+        for _ in 0..=self.p.plans.len() {
             if self
                 .sql_plan
                 .is_some_and(|a| a.group_for_root(cur).is_some())
@@ -363,12 +369,13 @@ impl JoinPlanCtx<'_> {
                 _ => return true,
             }
         }
+        true
     }
 
     fn find_stream_entry(&self, start: usize) -> Option<usize> {
         let mut cur = start;
         let mut depth_hops = 0usize;
-        loop {
+        for _ in 0..=self.p.plans.len() {
             if depth_hops >= MAX_CONSUMER_DEPTH {
                 return None;
             }
@@ -409,6 +416,7 @@ impl JoinPlanCtx<'_> {
                 _ => return None,
             }
         }
+        None
     }
 }
 
@@ -628,10 +636,7 @@ mod tests {
         Ok((read_order, streamed))
     }
 
-    #[test]
-    fn streaming_left_probe_runs_right_first_streams_incrementally_and_matches_oracle()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let lock = br#"file "left.csv" {
+    const STREAM_JOIN_LOCK: &[u8] = br#"file "left.csv" {
   row []
   order []
   id: bigint []
@@ -653,10 +658,15 @@ file "right2.csv" {
   key(.k)
 }
 "#;
-        let policy = br#"allow read file "left.csv" []
+
+    const STREAM_JOIN_POLICY: &[u8] = br#"allow read file "left.csv" []
 allow read file "right.csv" []
 allow read file "right2.csv" []
 "#;
+
+    #[test]
+    fn streaming_left_probe_runs_right_first_streams_incrementally_and_matches_oracle()
+    -> Result<(), Box<dyn std::error::Error>> {
         let left_rows: Vec<Vec<Payload>> = (1..=8)
             .map(|i| vec![Payload::Int(i), Payload::Int(i % 3)])
             .collect();
@@ -686,8 +696,8 @@ sink out = stdout from p
             );
             let (order, streamed) = run_join_parity(
                 &src,
-                lock,
-                policy,
+                STREAM_JOIN_LOCK,
+                STREAM_JOIN_POLICY,
                 vec![left_rows.clone(), right_rows.clone()],
                 1,
             )?;
@@ -715,8 +725,8 @@ sink out = stdout from p
 "#;
         let (order_c, streamed_c) = run_join_parity(
             chained,
-            lock,
-            policy,
+            STREAM_JOIN_LOCK,
+            STREAM_JOIN_POLICY,
             vec![left_rows.clone(), right_rows, right2_rows],
             2,
         )?;
@@ -730,7 +740,13 @@ pipeline b = l.ok |> where(.id <= 4) |> select(.id)
 pipeline j = a |> join_one(b, on: .id)
 sink out = stdout from j
 "#;
-        let (order_s, _) = run_join_parity(shared, lock, policy, vec![left_rows], 0)?;
+        let (order_s, _) = run_join_parity(
+            shared,
+            STREAM_JOIN_LOCK,
+            STREAM_JOIN_POLICY,
+            vec![left_rows],
+            0,
+        )?;
         assert_eq!(order_s, vec![0]);
         Ok(())
     }

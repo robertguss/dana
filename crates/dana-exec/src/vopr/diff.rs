@@ -40,16 +40,7 @@ pub fn run_diff_scenario(
         .map_err(|e| format!("policy parse error: {e}"))?;
     let lock =
         parse_lock(rendered.lock_src.as_bytes()).map_err(|e| format!("lock parse error: {e}"))?;
-
-    let fmt1 = format_source(rendered.dana_src.as_bytes())
-        .map_err(|d| format!("format_source pass 1 failed: {}", d.message))?;
-    let fmt2 = format_source(fmt1.as_bytes())
-        .map_err(|d| format!("format_source pass 2 failed: {}", d.message))?;
-    if fmt1 != fmt2 {
-        return Err(format!(
-            "formatter not idempotent:\n--- pass 1 ---\n{fmt1}\n--- pass 2 ---\n{fmt2}"
-        ));
-    }
+    let fmt1 = verify_formatter_idempotent(&rendered.dana_src)?;
 
     if sc.family == PipelineFamily::RejectionBoundary {
         match check_source_with_export(rendered.dana_src.as_bytes(), &policy, Some(&lock), true) {
@@ -81,7 +72,6 @@ pub fn run_diff_scenario(
 
     let env = build_fixture_env(&unit.program, sc)?;
     let req = unit.to_request(env, true);
-
     let oracle_res = oracle::eval(req.clone());
     let oracle_wire = Wire::render(&oracle_res);
     let oracle_ok = matches!(oracle_res, IrResult::Ok(..));
@@ -90,9 +80,42 @@ pub fn run_diff_scenario(
         verify_lean_parity(lean, &req, &oracle_wire, sc.seed)?;
         record_event("lean_differential_checked");
     }
+    verify_vm_oracle_parity(&req, &oracle_wire)?;
 
+    let Some(file_out) = run_file_runtime_diff(sc, &rendered, &policy, lock, oracle_ok)? else {
+        return Ok(());
+    };
+    if sc.family == PipelineFamily::SetOpsAndDecimal {
+        record_event("set_ops_decimal_verified");
+    }
+    if matches!(
+        sc.family,
+        PipelineFamily::JoinAggSuppressWindow
+            | PipelineFamily::PartitionWindow
+            | PipelineFamily::SetOpsAndDecimal
+    ) {
+        verify_db_parity(sc, &rendered, &policy, &file_out, pg_uri)?;
+    }
+
+    Ok(())
+}
+
+fn verify_formatter_idempotent(dana_src: &str) -> Result<String, String> {
+    let fmt1 = format_source(dana_src.as_bytes())
+        .map_err(|d| format!("format_source pass 1 failed: {}", d.message))?;
+    let fmt2 = format_source(fmt1.as_bytes())
+        .map_err(|d| format!("format_source pass 2 failed: {}", d.message))?;
+    if fmt1 != fmt2 {
+        return Err(format!(
+            "formatter not idempotent:\n--- pass 1 ---\n{fmt1}\n--- pass 2 ---\n{fmt2}"
+        ));
+    }
+    Ok(fmt1)
+}
+
+fn verify_vm_oracle_parity(req: &Request, oracle_wire: &str) -> Result<(), String> {
     for batch_size in [1usize, 7usize] {
-        let vm_wire = eval_vm_fixture_wire(&req, batch_size)?;
+        let vm_wire = eval_vm_fixture_wire(req, batch_size)?;
         if vm_wire != oracle_wire {
             return Err(format!(
                 "Oracle vs VM(batch={batch_size}) mismatch:\n--- oracle ---\n{oracle_wire}\n--- vm ---\n{vm_wire}"
@@ -100,7 +123,16 @@ pub fn run_diff_scenario(
         }
     }
     record_event("vm_oracle_parity_checked");
+    Ok(())
+}
 
+fn run_file_runtime_diff(
+    sc: &Scenario,
+    rendered: &RenderedProgram,
+    policy: &dana_core::host::policy::Policy,
+    lock: dana_core::host::lock::SchemaLock,
+    oracle_ok: bool,
+) -> Result<Option<Vec<u8>>, String> {
     let sandbox = TempSandbox::new("diff", sc.seed)?;
     let root = sandbox.mkdir_private("root")?;
     let ledger = sandbox.join("dana.ledger");
@@ -139,26 +171,12 @@ pub fn run_diff_scenario(
     } else if file_res.is_ok() {
         return Err("file runtime succeeded when oracle returned error".into());
     } else {
-        return Ok(());
+        return Ok(None);
     }
 
     let file_out = fs::read(root.join("out/report.csv"))
         .map_err(|e| format!("read file report.csv failed: {e}"))?;
-
-    if sc.family == PipelineFamily::SetOpsAndDecimal {
-        record_event("set_ops_decimal_verified");
-    }
-
-    if matches!(
-        sc.family,
-        PipelineFamily::JoinAggSuppressWindow
-            | PipelineFamily::PartitionWindow
-            | PipelineFamily::SetOpsAndDecimal
-    ) {
-        verify_db_parity(sc, &rendered, &policy, &file_out, pg_uri)?;
-    }
-
-    Ok(())
+    Ok(Some(file_out))
 }
 
 fn verify_db_parity(
@@ -178,7 +196,6 @@ fn verify_db_parity(
 
     let sqlite_lock = parse_lock(rendered.sqlite_lock_src.as_bytes())
         .map_err(|e| format!("sqlite lock parse error: {e}"))?;
-
     let pg_lock_src =
         rendered
             .sqlite_lock_src
@@ -194,16 +211,61 @@ fn verify_db_parity(
 
     let mut db_bindings = BTreeMap::new();
     db_bindings.insert("App".to_owned(), db_path.display().to_string());
+    let sqlite_ctx = DbParityRunCtx {
+        sandbox: &sandbox,
+        dana_path: &dana_path,
+        policy,
+        lock: &sqlite_lock,
+        db_bindings: &db_bindings,
+        expected_csv,
+        backend: "sqlite",
+    };
+    verify_db_backend_runs(&sqlite_ctx, [("sqlite_on", true), ("sqlite_off", false)])?;
+    record_event("sqlite_runtime_parity_checked");
 
-    for (label, pushdown) in [("sqlite_on", true), ("sqlite_off", false)] {
-        let root = sandbox.mkdir_private(label)?;
-        let ledger = sandbox.join(&format!("{label}.ledger"));
+    if let Some(uri) = pg_uri {
+        populate_postgres(uri, &sc.dims, &sc.facts)?;
+        let mut pg_bindings = BTreeMap::new();
+        pg_bindings.insert("App".to_owned(), uri.to_owned());
+        let pg_ctx = DbParityRunCtx {
+            sandbox: &sandbox,
+            dana_path: &dana_path,
+            policy,
+            lock: &pg_lock,
+            db_bindings: &pg_bindings,
+            expected_csv,
+            backend: "postgres",
+        };
+        verify_db_backend_runs(
+            &pg_ctx,
+            [("pg_pushdown_on", true), ("pg_pushdown_off", false)],
+        )?;
+        record_event("postgres_live_pushdown_verified");
+    }
+
+    Ok(())
+}
+
+struct DbParityRunCtx<'a> {
+    sandbox: &'a TempSandbox,
+    dana_path: &'a Path,
+    policy: &'a dana_core::host::policy::Policy,
+    lock: &'a dana_core::host::lock::SchemaLock,
+    db_bindings: &'a BTreeMap<String, String>,
+    expected_csv: &'a [u8],
+    backend: &'a str,
+}
+
+fn verify_db_backend_runs(ctx: &DbParityRunCtx<'_>, runs: [(&str, bool); 2]) -> Result<(), String> {
+    for (label, pushdown) in runs {
+        let root = ctx.sandbox.mkdir_private(label)?;
+        let ledger = ctx.sandbox.join(&format!("{label}.ledger"));
         let cfg = RunConfig {
-            file: dana_path.clone(),
-            policy: policy.clone(),
-            lock: Some(sqlite_lock.clone()),
+            file: ctx.dana_path.to_path_buf(),
+            policy: ctx.policy.clone(),
+            lock: Some(ctx.lock.clone()),
             root: Some(root.clone()),
-            db_bindings: db_bindings.clone(),
+            db_bindings: ctx.db_bindings.clone(),
             secret_files: BTreeMap::new(),
             params: BTreeMap::new(),
             allow_export: true,
@@ -215,57 +277,19 @@ fn verify_db_parity(
             },
         };
         run_with_config_opts(&cfg, pushdown)
-            .map_err(|e| format!("sqlite runtime ({label}) failed: {e}"))?;
+            .map_err(|e| format!("{} runtime ({label}) failed: {e}", ctx.backend))?;
         let got = fs::read(root.join("out/report.csv"))
-            .map_err(|e| format!("read sqlite {label} report.csv failed: {e}"))?;
-        if got != expected_csv {
+            .map_err(|e| format!("read {} {label} report.csv failed: {e}", ctx.backend))?;
+        if got != ctx.expected_csv {
             return Err(format!(
-                "file vs sqlite({label}) output mismatch:\n--- file ---\n{}\n--- sqlite({label}) ---\n{}",
-                String::from_utf8_lossy(expected_csv),
+                "file vs {}({label}) output mismatch:\n--- file ---\n{}\n--- {}({label}) ---\n{}",
+                ctx.backend,
+                String::from_utf8_lossy(ctx.expected_csv),
+                ctx.backend,
                 String::from_utf8_lossy(&got)
             ));
         }
     }
-    record_event("sqlite_runtime_parity_checked");
-
-    if let Some(uri) = pg_uri {
-        populate_postgres(uri, &sc.dims, &sc.facts)?;
-        let mut pg_bindings = BTreeMap::new();
-        pg_bindings.insert("App".to_owned(), uri.to_owned());
-        for (label, pushdown) in [("pg_pushdown_on", true), ("pg_pushdown_off", false)] {
-            let root = sandbox.mkdir_private(label)?;
-            let ledger = sandbox.join(&format!("{label}.ledger"));
-            let cfg = RunConfig {
-                file: dana_path.clone(),
-                policy: policy.clone(),
-                lock: Some(pg_lock.clone()),
-                root: Some(root.clone()),
-                db_bindings: pg_bindings.clone(),
-                secret_files: BTreeMap::new(),
-                params: BTreeMap::new(),
-                allow_export: true,
-                parquet_compression: ParquetCompression::Zstd,
-                max_memory_bytes: None,
-                durability: DurabilityConfig {
-                    ledger: Some(ledger),
-                    ..DurabilityConfig::default()
-                },
-            };
-            run_with_config_opts(&cfg, pushdown)
-                .map_err(|e| format!("postgres runtime ({label}) failed: {e}"))?;
-            let got = fs::read(root.join("out/report.csv"))
-                .map_err(|e| format!("read postgres {label} report.csv failed: {e}"))?;
-            if got != expected_csv {
-                return Err(format!(
-                    "file vs postgres({label}) output mismatch:\n--- file ---\n{}\n--- postgres({label}) ---\n{}",
-                    String::from_utf8_lossy(expected_csv),
-                    String::from_utf8_lossy(&got)
-                ));
-            }
-        }
-        record_event("postgres_live_pushdown_verified");
-    }
-
     Ok(())
 }
 

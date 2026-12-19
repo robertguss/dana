@@ -235,7 +235,9 @@ fn render_schema_from_entry(
     if !custom_tags.is_empty() {
         out.push('\n');
     }
-    let _ = writeln!(out, "schema {schema_name} {{");
+    out.push_str("schema ");
+    out.push_str(schema_name);
+    out.push_str(" \x7b\n");
 
     let mut used_logical: BTreeSet<String> = BTreeSet::new();
     let mut raw_to_logical: BTreeMap<String, String> = BTreeMap::new();
@@ -277,7 +279,7 @@ fn render_schema_from_entry(
         }
     }
 
-    out.push_str("}\n");
+    out.push_str("\x7d\n");
     out
 }
 

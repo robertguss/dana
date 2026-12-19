@@ -4,8 +4,8 @@ use super::{MAX_WORKSPACE_FILE_BYTES, rpc::MAX_RPC_LINE_BYTES, tools::compile_bu
 use crate::runtime::HostConfigKind;
 use dana_core::frontend::{SourceBundle, imports::MAX_IMPORT_FILES};
 use dana_core::host::{
-    lock::parse_lock,
-    policy::{intersect_policies, parse_policy},
+    lock::{SchemaLock, parse_lock},
+    policy::{Policy, intersect_policies, parse_policy},
 };
 use std::{
     collections::BTreeMap,
@@ -368,15 +368,52 @@ fn decode_pair(data: &[u8]) -> Result<(String, Vec<u8>), String> {
     Ok((first, rest[first_len..].to_vec()))
 }
 
-pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
-    let tool = match args {
-        [arg] if arg == "check" => CompileTool::Check,
-        [arg] if arg == "explain" => CompileTool::Explain,
-        [arg] if arg == "test" => CompileTool::Test,
-        [arg] if arg == "column_lineage" => CompileTool::ColumnLineage,
-        _ => return Err("invalid compiler worker command".into()),
-    };
-    let mut stdin = io::stdin().lock();
+struct WorkerInput {
+    bundle: SourceBundle,
+    policies: Vec<Policy>,
+    lock: Option<SchemaLock>,
+    params: BTreeMap<String, String>,
+    options: BTreeMap<String, String>,
+}
+
+fn read_worker_frame(
+    stdin: &mut impl Read,
+    remaining: &mut usize,
+) -> Result<(u8, Vec<u8>), String> {
+    let mut header = [0; 5];
+    stdin
+        .read_exact(&mut header)
+        .map_err(|_| "incomplete compiler worker input")?;
+    let [tag, a, b, c, d] = header;
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    if *remaining < 5 || len > *remaining - 5 {
+        return Err("invalid compiler worker input".into());
+    }
+    *remaining -= len + 5;
+    let mut data = vec![0; len];
+    stdin
+        .read_exact(&mut data)
+        .map_err(|_| "incomplete compiler worker input")?;
+    Ok((tag, data))
+}
+
+fn insert_utf8_pair(
+    map: &mut BTreeMap<String, String>,
+    limit: usize,
+    data: &[u8],
+    limit_err: &str,
+    utf8_err: &str,
+) -> Result<(), String> {
+    if map.len() >= limit {
+        return Err(limit_err.into());
+    }
+    let (key, val_bytes) = decode_pair(data)?;
+    let val = String::from_utf8(val_bytes).map_err(|_| utf8_err.to_owned())?;
+    map.insert(key, val);
+    Ok(())
+}
+
+fn read_worker_input(stdin: &mut impl Read) -> Result<WorkerInput, String> {
     let mut policies = Vec::new();
     let mut lock = None;
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -385,20 +422,7 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
     let mut options: BTreeMap<String, String> = BTreeMap::new();
     let mut remaining = MAX_CONFIG_BYTES;
     let entry = loop {
-        let mut header = [0; 5];
-        stdin
-            .read_exact(&mut header)
-            .map_err(|_| "incomplete compiler worker input")?;
-        let [tag, a, b, c, d] = header;
-        let len = u32::from_be_bytes([a, b, c, d]) as usize;
-        if remaining < 5 || len > remaining - 5 {
-            return Err("invalid compiler worker input".into());
-        }
-        remaining -= len + 5;
-        let mut data = vec![0; len];
-        stdin
-            .read_exact(&mut data)
-            .map_err(|_| "incomplete compiler worker input")?;
+        let (tag, data) = read_worker_frame(stdin, &mut remaining)?;
         match tag {
             POLICY => policies.push(parse_policy(&data).map_err(|_| "invalid worker policy")?),
             LOCK if lock.is_none() => {
@@ -414,33 +438,27 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
                 }
                 files.push((path, content));
             }
-            ALIAS => {
-                if aliases.len() >= MAX_WORKER_ALIASES {
-                    return Err("too many aliases in compiler worker input".into());
-                }
-                let (alias, target_bytes) = decode_pair(&data)?;
-                let target = String::from_utf8(target_bytes)
-                    .map_err(|_| "invalid UTF-8 alias target in worker input")?;
-                aliases.insert(alias, target);
-            }
-            PARAM => {
-                if params.len() >= MAX_WORKER_PARAMS {
-                    return Err("too many params in compiler worker input".into());
-                }
-                let (name, val_bytes) = decode_pair(&data)?;
-                let val = String::from_utf8(val_bytes)
-                    .map_err(|_| "invalid UTF-8 param value in worker input")?;
-                params.insert(name, val);
-            }
-            OPTION => {
-                if options.len() >= MAX_WORKER_OPTIONS {
-                    return Err("too many options in compiler worker input".into());
-                }
-                let (name, val_bytes) = decode_pair(&data)?;
-                let val = String::from_utf8(val_bytes)
-                    .map_err(|_| "invalid UTF-8 option value in worker input")?;
-                options.insert(name, val);
-            }
+            ALIAS => insert_utf8_pair(
+                &mut aliases,
+                MAX_WORKER_ALIASES,
+                &data,
+                "too many aliases in compiler worker input",
+                "invalid UTF-8 alias target in worker input",
+            )?,
+            PARAM => insert_utf8_pair(
+                &mut params,
+                MAX_WORKER_PARAMS,
+                &data,
+                "too many params in compiler worker input",
+                "invalid UTF-8 param value in worker input",
+            )?,
+            OPTION => insert_utf8_pair(
+                &mut options,
+                MAX_WORKER_OPTIONS,
+                &data,
+                "too many options in compiler worker input",
+                "invalid UTF-8 option value in worker input",
+            )?,
             DONE => {
                 let entry = String::from_utf8(data)
                     .map_err(|_| "invalid UTF-8 entry path in worker input")?;
@@ -452,13 +470,37 @@ pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
             _ => return Err("invalid compiler worker input".into()),
         }
     };
-    let bundle = SourceBundle::multi(entry, files, aliases);
-    let policy = intersect_policies(&policies);
-    let (mut status, mut text) =
-        match compile_bundle(tool, &bundle, &params, &options, &policy, lock.as_ref()) {
-            Ok(text) => (0, text),
-            Err(text) => (1, text),
-        };
+    Ok(WorkerInput {
+        bundle: SourceBundle::multi(entry, files, aliases),
+        policies,
+        lock,
+        params,
+        options,
+    })
+}
+
+pub fn mcp_worker_cli(args: &[String]) -> Result<(), String> {
+    let tool = match args {
+        [arg] if arg == "check" => CompileTool::Check,
+        [arg] if arg == "explain" => CompileTool::Explain,
+        [arg] if arg == "test" => CompileTool::Test,
+        [arg] if arg == "column_lineage" => CompileTool::ColumnLineage,
+        _ => return Err("invalid compiler worker command".into()),
+    };
+    let mut stdin = io::stdin().lock();
+    let input = read_worker_input(&mut stdin)?;
+    let policy = intersect_policies(&input.policies);
+    let (mut status, mut text) = match compile_bundle(
+        tool,
+        &input.bundle,
+        &input.params,
+        &input.options,
+        &policy,
+        input.lock.as_ref(),
+    ) {
+        Ok(text) => (0, text),
+        Err(text) => (1, text),
+    };
     if text.len() >= MAX_RPC_LINE_BYTES {
         status = 2;
         text.clear();

@@ -5,13 +5,17 @@ use super::{
     literal::{parse_decimal_lit, parse_float_lit, parse_int_lit, parse_typed_lit},
 };
 use crate::ir::{
-    Base, Binary, ColGrain, Expr as IrExpr, Field, Label, Payload, Risk, ScalarTy, Term, Trust,
-    Unary, Value, expr::annotate,
+    Base, ColGrain, Expr as IrExpr, Field, Label, Payload, Risk, ScalarTy, Term, Trust, Unary,
+    Value, expr::annotate,
 };
 use std::collections::BTreeMap;
 
+mod bin;
 mod budget;
 mod methods;
+#[cfg(test)]
+use crate::ir::Binary;
+use bin::{lower_bin, lower_pair};
 pub use budget::{IrBudget, LoweredArg};
 use budget::{LowerBudget, MAX_EXPR_DEPTH, expanded_metrics, term_literal_bytes};
 #[cfg(test)]
@@ -282,6 +286,96 @@ fn lower_res(
     res
 }
 
+fn lower_if(
+    c: &Expr,
+    a: &Expr,
+    b: &Expr,
+    span: Span,
+    ctx_base: Option<Base>,
+    env: LowerEnv<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let cond = lower_res(c, Some(Base::Bool), env, budget)?;
+    if cond.ty != ScalarTy::required(Base::Bool) {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(c.span),
+            "if condition must be required Bool",
+        )));
+    }
+    let (then_e, else_e) = lower_pair(a, b, ctx_base, env, budget)?;
+    if then_e.ty.base != else_e.ty.base {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(span),
+            format!(
+                "incompatible if branch types {:?} and {:?}",
+                then_e.ty.base, else_e.ty.base
+            ),
+        )));
+    }
+    let ty = ScalarTy {
+        base: then_e.ty.base,
+        nullable: then_e.ty.nullable || else_e.ty.nullable,
+    };
+    Ok(make_expr(
+        ty,
+        Term::If(Box::new(cond), Box::new(then_e), Box::new(else_e)),
+    ))
+}
+
+fn lower_interpolate(
+    prefix: &str,
+    parts: &[(Expr, String)],
+    span: Span,
+    env: LowerEnv<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let text_bytes = parts.iter().fold(prefix.len(), |acc, (_, suffix)| {
+        acc.saturating_add(suffix.len())
+    });
+    budget.charge_bytes(env.ctx.ir_budget, text_bytes, span)?;
+    let mut ir_parts = Vec::with_capacity(parts.len());
+    for (e, suffix) in parts {
+        let lowered = lower_res(e, None, env, budget)?;
+        ir_parts.push((lowered, suffix.clone()));
+    }
+    Ok(make_expr(
+        ScalarTy::required(Base::Text),
+        Term::Interpolate(prefix.to_owned(), ir_parts),
+    ))
+}
+
+fn lower_neg(
+    inner: &Expr,
+    span: Span,
+    ctx_base: Option<Base>,
+    env: LowerEnv<'_>,
+    budget: &mut LowerBudget,
+) -> Result<IrExpr, LowerErr> {
+    let hint = ctx_base.filter(|base| {
+        matches!(
+            base,
+            Base::Int | Base::Decimal | Base::Float | Base::Duration
+        )
+    });
+    if let ExprKind::Lit(lit @ (Lit::Int(_) | Lit::Decimal(_) | Lit::Float(_))) = &inner.kind {
+        return lower_lit(lit, true, span, hint);
+    }
+    let x = lower_res(inner, hint, env, budget)?;
+    if !matches!(
+        x.ty.base,
+        Base::Int | Base::Decimal | Base::Float | Base::Duration
+    ) {
+        return Err(LowerErr::Diag(Diagnostic::new(
+            "E0102",
+            Some(inner.span),
+            "unary '-' requires Int, Decimal, Float, or Duration",
+        )));
+    }
+    Ok(make_expr(x.ty, Term::Un(Unary::Neg, Box::new(x))))
+}
+
 fn lower_res_step(
     expr: &Expr,
     ctx_base: Option<Base>,
@@ -332,49 +426,9 @@ fn lower_res_step(
             })
         }
         ExprKind::Call(name, args) => lower_call(name, args, expr.span, env, budget),
-        ExprKind::If(c, a, b) => {
-            let cond = lower_res(c, Some(Base::Bool), env, budget)?;
-            if cond.ty != (ScalarTy::required(Base::Bool)) {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(c.span),
-                    "if condition must be required Bool",
-                )));
-            }
-            let (then_e, else_e) = lower_pair(a, b, ctx_base, env, budget)?;
-            if then_e.ty.base != else_e.ty.base {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(expr.span),
-                    format!(
-                        "incompatible if branch types {:?} and {:?}",
-                        then_e.ty.base, else_e.ty.base
-                    ),
-                )));
-            }
-            let ty = ScalarTy {
-                base: then_e.ty.base,
-                nullable: then_e.ty.nullable || else_e.ty.nullable,
-            };
-            Ok(make_expr(
-                ty,
-                Term::If(Box::new(cond), Box::new(then_e), Box::new(else_e)),
-            ))
-        }
+        ExprKind::If(c, a, b) => lower_if(c, a, b, expr.span, ctx_base, env, budget),
         ExprKind::Interpolate(prefix, parts) => {
-            let text_bytes = parts.iter().fold(prefix.len(), |acc, (_, suffix)| {
-                acc.saturating_add(suffix.len())
-            });
-            budget.charge_bytes(ctx.ir_budget, text_bytes, expr.span)?;
-            let mut ir_parts = Vec::with_capacity(parts.len());
-            for (e, suffix) in parts {
-                let lowered = lower_res(e, None, env, budget)?;
-                ir_parts.push((lowered, suffix.clone()));
-            }
-            Ok(make_expr(
-                ScalarTy::required(Base::Text),
-                Term::Interpolate(prefix.clone(), ir_parts),
-            ))
+            lower_interpolate(prefix, parts, expr.span, env, budget)
         }
         ExprKind::Bucket(inner, w) => lower_bucket(inner, w, env, budget),
         ExprKind::Coarsen(inner) => lower_coarsen(inner, env, budget),
@@ -387,31 +441,7 @@ fn lower_res_step(
         ExprKind::ToFloat(inner) => lower_to_float(inner, env, budget),
         ExprKind::TryParse(base, inner) => lower_try_parse(*base, inner, env, budget),
         ExprKind::Method(recv, method) => lower_method(recv, method, env, budget),
-        ExprKind::Un(UnOp::Neg, inner) => {
-            let hint = ctx_base.filter(|base| {
-                matches!(
-                    base,
-                    Base::Int | Base::Decimal | Base::Float | Base::Duration
-                )
-            });
-            if let ExprKind::Lit(lit @ (Lit::Int(_) | Lit::Decimal(_) | Lit::Float(_))) =
-                &inner.kind
-            {
-                return lower_lit(lit, true, expr.span, hint);
-            }
-            let x = lower_res(inner, hint, env, budget)?;
-            if !matches!(
-                x.ty.base,
-                Base::Int | Base::Decimal | Base::Float | Base::Duration
-            ) {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(inner.span),
-                    "unary '-' requires Int, Decimal, Float, or Duration",
-                )));
-            }
-            Ok(make_expr(x.ty, Term::Un(Unary::Neg, Box::new(x))))
-        }
+        ExprKind::Un(UnOp::Neg, inner) => lower_neg(inner, expr.span, ctx_base, env, budget),
         ExprKind::Un(UnOp::Not, inner) => {
             let x = lower_res(inner, Some(Base::Bool), env, budget)?;
             if x.ty.base != Base::Bool {
@@ -458,306 +488,6 @@ fn lower_lit(lit: &Lit, neg: bool, span: Span, ctx_base: Option<Base>) -> Result
         Lit::Typed(base, s) => parse_typed_lit(*base, s, Some(span))?,
     };
     Ok(make_expr(val.0, Term::Lit(val)))
-}
-
-fn lower_pair(
-    a: &Expr,
-    b: &Expr,
-    ctx_base: Option<Base>,
-    env: LowerEnv<'_>,
-    budget: &mut LowerBudget,
-) -> Result<(IrExpr, IrExpr), LowerErr> {
-    if let Some(base) = ctx_base {
-        let la = lower_res(a, Some(base), env, budget)?;
-        let lb = lower_res(b, Some(base), env, budget)?;
-        return Ok((la, lb));
-    }
-    match lower_res(a, None, env, budget) {
-        Ok(la) => {
-            let lb = lower_res(b, Some(la.ty.base), env, budget)?;
-            Ok((la, lb))
-        }
-        Err(LowerErr::AmbiguousNone(_)) => {
-            let lb = lower_res(b, None, env, budget)?;
-            let la = lower_res(a, Some(lb.ty.base), env, budget)?;
-            Ok((la, lb))
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn lower_bin(
-    op: BinOp,
-    a: &Expr,
-    b: &Expr,
-    span: Span,
-    ctx_base: Option<Base>,
-    env: LowerEnv<'_>,
-    budget: &mut LowerBudget,
-) -> Result<IrExpr, LowerErr> {
-    match op {
-        BinOp::And | BinOp::Or => {
-            let la = lower_res(a, Some(Base::Bool), env, budget)?;
-            let lb = lower_res(b, Some(Base::Bool), env, budget)?;
-            if la.ty != (ScalarTy::required(Base::Bool))
-                || lb.ty != (ScalarTy::required(Base::Bool))
-            {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(span),
-                    "boolean connectives require required Bool operands",
-                )));
-            }
-            let ir_op = if op == BinOp::And {
-                Binary::And
-            } else {
-                Binary::Or
-            };
-            Ok(make_expr(
-                ScalarTy::required(Base::Bool),
-                Term::Bin(ir_op, Box::new(la), Box::new(lb)),
-            ))
-        }
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let (la, lb) = lower_pair(a, b, None, env, budget)?;
-            if la.ty.base != lb.ty.base {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(span),
-                    format!("cannot compare {:?} and {:?}", la.ty.base, lb.ty.base),
-                )));
-            }
-            let ir_op = match op {
-                BinOp::Eq => Binary::Eq,
-                BinOp::Ne => Binary::Ne,
-                BinOp::Lt => Binary::Lt,
-                BinOp::Le => Binary::Le,
-                BinOp::Gt => Binary::Gt,
-                _ => Binary::Ge,
-            };
-            let nullable = match op {
-                BinOp::Eq | BinOp::Ne => false,
-                _ => la.ty.nullable || lb.ty.nullable,
-            };
-            Ok(make_expr(
-                ScalarTy {
-                    base: Base::Bool,
-                    nullable,
-                },
-                Term::Bin(ir_op, Box::new(la), Box::new(lb)),
-            ))
-        }
-        BinOp::Add => lower_add(a, b, span, ctx_base, env, budget),
-        BinOp::Sub => lower_sub(a, b, span, ctx_base, env, budget),
-        BinOp::Mul | BinOp::Div => {
-            let hint =
-                ctx_base.filter(|base| matches!(base, Base::Int | Base::Decimal | Base::Float));
-            let (la, lb) = lower_pair(a, b, hint, env, budget)?;
-            if !matches!(la.ty.base, Base::Int | Base::Decimal | Base::Float)
-                || la.ty.base != lb.ty.base
-            {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(span),
-                    format!(
-                        "arithmetic requires matching numeric types, found {:?} and {:?}",
-                        la.ty.base, lb.ty.base
-                    ),
-                )));
-            }
-            let ir_op = if op == BinOp::Mul {
-                Binary::Mul
-            } else {
-                Binary::Div
-            };
-            Ok(make_expr(
-                ScalarTy {
-                    base: la.ty.base,
-                    nullable: la.ty.nullable || lb.ty.nullable,
-                },
-                Term::Bin(ir_op, Box::new(la), Box::new(lb)),
-            ))
-        }
-        BinOp::Mod => {
-            let hint = ctx_base.filter(|base| matches!(base, Base::Int | Base::Decimal));
-            let (la, lb) = lower_pair(a, b, hint, env, budget)?;
-            if !matches!(la.ty.base, Base::Int | Base::Decimal) || la.ty.base != lb.ty.base {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(span),
-                    format!(
-                        "'%' requires matching Int or Decimal operands, found {:?} and {:?}",
-                        la.ty.base, lb.ty.base
-                    ),
-                )));
-            }
-            Ok(make_expr(
-                ScalarTy {
-                    base: la.ty.base,
-                    nullable: la.ty.nullable || lb.ty.nullable,
-                },
-                Term::Bin(Binary::Mod, Box::new(la), Box::new(lb)),
-            ))
-        }
-        BinOp::Coalesce => {
-            let (la, lb) = lower_pair(a, b, ctx_base, env, budget)?;
-            if !la.ty.nullable {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(a.span),
-                    "left operand of '??' must be optional",
-                )));
-            }
-            if la.ty.base != lb.ty.base {
-                return Err(LowerErr::Diag(Diagnostic::new(
-                    "E0102",
-                    Some(span),
-                    format!(
-                        "'??' operands must have matching base types, found {:?} and {:?}",
-                        la.ty.base, lb.ty.base
-                    ),
-                )));
-            }
-            Ok(make_expr(
-                lb.ty,
-                Term::Bin(Binary::Default, Box::new(la), Box::new(lb)),
-            ))
-        }
-    }
-}
-
-fn lower_add(
-    a: &Expr,
-    b: &Expr,
-    span: Span,
-    ctx_base: Option<Base>,
-    env: LowerEnv<'_>,
-    budget: &mut LowerBudget,
-) -> Result<IrExpr, LowerErr> {
-    let (la, lb) = match ctx_base {
-        Some(
-            out @ (Base::Int
-            | Base::Decimal
-            | Base::Float
-            | Base::Date
-            | Base::Timestamp
-            | Base::Duration),
-        ) => {
-            let b_hint = match out {
-                Base::Date => Base::Int,
-                Base::Timestamp => Base::Duration,
-                x => x,
-            };
-            (
-                lower_res(a, Some(out), env, budget)?,
-                lower_res(b, Some(b_hint), env, budget)?,
-            )
-        }
-        _ => match lower_res(a, None, env, budget) {
-            Ok(la) => {
-                let b_hint = match la.ty.base {
-                    Base::Date => Some(Base::Int),
-                    Base::Timestamp => Some(Base::Duration),
-                    x => Some(x),
-                };
-                let lb = lower_res(b, b_hint, env, budget)?;
-                (la, lb)
-            }
-            Err(LowerErr::AmbiguousNone(_)) => {
-                let lb = lower_res(b, None, env, budget)?;
-                let la = lower_res(a, Some(lb.ty.base), env, budget)?;
-                (la, lb)
-            }
-            Err(err) => return Err(err),
-        },
-    };
-    let out_base = match (la.ty.base, lb.ty.base) {
-        (Base::Int, Base::Int) => Base::Int,
-        (Base::Decimal, Base::Decimal) => Base::Decimal,
-        (Base::Float, Base::Float) => Base::Float,
-        (Base::Date, Base::Int) => Base::Date,
-        (Base::Timestamp, Base::Duration) => Base::Timestamp,
-        (Base::Duration, Base::Duration) => Base::Duration,
-        (x, y) => {
-            return Err(LowerErr::Diag(Diagnostic::new(
-                "E0102",
-                Some(span),
-                format!("unsupported '+' operands {x:?} and {y:?}"),
-            )));
-        }
-    };
-    Ok(make_expr(
-        ScalarTy {
-            base: out_base,
-            nullable: la.ty.nullable || lb.ty.nullable,
-        },
-        Term::Bin(Binary::Add, Box::new(la), Box::new(lb)),
-    ))
-}
-
-fn lower_sub(
-    a: &Expr,
-    b: &Expr,
-    span: Span,
-    ctx_base: Option<Base>,
-    env: LowerEnv<'_>,
-    budget: &mut LowerBudget,
-) -> Result<IrExpr, LowerErr> {
-    let (la, lb) = match ctx_base {
-        Some(out @ (Base::Decimal | Base::Float)) => (
-            lower_res(a, Some(out), env, budget)?,
-            lower_res(b, Some(out), env, budget)?,
-        ),
-        Some(Base::Date) => (
-            lower_res(a, Some(Base::Date), env, budget)?,
-            lower_res(b, Some(Base::Int), env, budget)?,
-        ),
-        Some(Base::Timestamp) => (
-            lower_res(a, Some(Base::Timestamp), env, budget)?,
-            lower_res(b, Some(Base::Duration), env, budget)?,
-        ),
-        _ => match lower_res(a, None, env, budget) {
-            Ok(la) => {
-                let b_hint = match (la.ty.base, ctx_base) {
-                    (Base::Date, Some(Base::Int)) => Some(Base::Date),
-                    (Base::Date, _) => None,
-                    (Base::Timestamp, Some(Base::Duration)) => Some(Base::Timestamp),
-                    (Base::Timestamp, _) => None,
-                    (x, _) => Some(x),
-                };
-                let lb = lower_res(b, b_hint, env, budget)?;
-                (la, lb)
-            }
-            Err(LowerErr::AmbiguousNone(_)) => {
-                let lb = lower_res(b, None, env, budget)?;
-                let la = lower_res(a, Some(lb.ty.base), env, budget)?;
-                (la, lb)
-            }
-            Err(err) => return Err(err),
-        },
-    };
-    let out_base = match (la.ty.base, lb.ty.base) {
-        (Base::Int, Base::Int) | (Base::Date, Base::Date) => Base::Int,
-        (Base::Decimal, Base::Decimal) => Base::Decimal,
-        (Base::Float, Base::Float) => Base::Float,
-        (Base::Date, Base::Int) => Base::Date,
-        (Base::Timestamp, Base::Duration) => Base::Timestamp,
-        (Base::Timestamp, Base::Timestamp) | (Base::Duration, Base::Duration) => Base::Duration,
-        (x, y) => {
-            return Err(LowerErr::Diag(Diagnostic::new(
-                "E0102",
-                Some(span),
-                format!("unsupported '-' operands {x:?} and {y:?}"),
-            )));
-        }
-    };
-    Ok(make_expr(
-        ScalarTy {
-            base: out_base,
-            nullable: la.ty.nullable || lb.ty.nullable,
-        },
-        Term::Bin(Binary::Sub, Box::new(la), Box::new(lb)),
-    ))
 }
 
 #[cfg(test)]

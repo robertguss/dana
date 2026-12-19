@@ -226,77 +226,30 @@ pub fn decode_pg_cell(
     }
 }
 
-pub fn decode_pg_binary(
-    type_oid: u32,
-    bytes: &[u8],
-    col_name: &str,
-    base: Base,
-) -> Result<Payload, String> {
-    let invalid = || format!("PostgreSQL column '{col_name}' invalid binary value for {base:?}");
-    match (type_oid, base) {
-        (oid::BOOL, Base::Bool) => match bytes {
-            [0] => Ok(Payload::Bool(false)),
-            [1] => Ok(Payload::Bool(true)),
-            _ => Err(invalid()),
-        },
-        (oid::INT2, Base::Int) => {
-            let arr: [u8; 2] = bytes.try_into().map_err(|_| invalid())?;
-            Ok(Payload::Int(i64::from(i16::from_be_bytes(arr))))
-        }
-        (oid::INT4, Base::Int) => {
+fn invalid_pg_binary(col_name: &str, base: Base) -> String {
+    format!("PostgreSQL column '{col_name}' invalid binary value for {base:?}")
+}
+
+fn decode_pg_binary_float(type_oid: u32, bytes: &[u8], col_name: &str) -> Result<Payload, String> {
+    let invalid = || invalid_pg_binary(col_name, Base::Float);
+    match type_oid {
+        oid::FLOAT4 => {
             let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
-            Ok(Payload::Int(i64::from(i32::from_be_bytes(arr))))
+            normalize_float(f64::from(f32::from_be_bytes(arr)), col_name)
         }
-        (oid::INT8, Base::Int) => {
+        oid::FLOAT8 => {
             let arr: [u8; 8] = bytes.try_into().map_err(|_| invalid())?;
-            Ok(Payload::Int(i64::from_be_bytes(arr)))
+            normalize_float(f64::from_be_bytes(arr), col_name)
         }
-        (oid::NUMERIC, Base::Int) => {
-            let n = decode_binary_numeric_i64(bytes).ok_or_else(|| {
-                format!("PostgreSQL column '{col_name}' numeric integer overflow or non-integer")
-            })?;
-            Ok(Payload::Int(n))
-        }
-        (oid::NUMERIC, Base::Decimal) => {
-            let coeff = decode_binary_numeric(bytes).ok_or_else(invalid)?;
-            Ok(Payload::Decimal(coeff))
-        }
-        (oid::INT2, Base::Decimal) => {
-            let arr: [u8; 2] = bytes.try_into().map_err(|_| invalid())?;
-            let v = i128::from(i16::from_be_bytes(arr)) * dana_core::oracle::scalar::SCALE;
-            Ok(Payload::Decimal(v))
-        }
-        (oid::INT4, Base::Decimal) => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
-            let v = i128::from(i32::from_be_bytes(arr)) * dana_core::oracle::scalar::SCALE;
-            Ok(Payload::Decimal(v))
-        }
-        (oid::INT8, Base::Decimal) => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| invalid())?;
-            let v = i128::from(i64::from_be_bytes(arr))
-                .checked_mul(dana_core::oracle::scalar::SCALE)
-                .ok_or_else(invalid)?;
-            Ok(Payload::Decimal(v))
-        }
-        (oid::FLOAT4, Base::Float) => {
-            let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
-            let f = f64::from(f32::from_be_bytes(arr));
-            normalize_float(f, col_name)
-        }
-        (oid::FLOAT8, Base::Float) => {
-            let arr: [u8; 8] = bytes.try_into().map_err(|_| invalid())?;
-            let f = f64::from_be_bytes(arr);
-            normalize_float(f, col_name)
-        }
-        (oid::INT2, Base::Float) => {
+        oid::INT2 => {
             let arr: [u8; 2] = bytes.try_into().map_err(|_| invalid())?;
             normalize_float(f64::from(i16::from_be_bytes(arr)), col_name)
         }
-        (oid::INT4, Base::Float) => {
+        oid::INT4 => {
             let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
             normalize_float(f64::from(i32::from_be_bytes(arr)), col_name)
         }
-        (oid::INT8, Base::Float) => {
+        oid::INT8 => {
             let arr: [u8; 8] = bytes.try_into().map_err(|_| invalid())?;
             let i = i64::from_be_bytes(arr);
             let f = i as f64;
@@ -307,15 +260,18 @@ pub fn decode_pg_binary(
             }
             normalize_float(f, col_name)
         }
-        (oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::CHAR | oid::NAME, Base::Text) => {
-            let s = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-            Ok(Payload::Text(s.to_owned()))
-        }
-        (oid::UUID, Base::Text) => {
-            let arr: [u8; 16] = bytes.try_into().map_err(|_| invalid())?;
-            Ok(Payload::Text(format_pg_uuid_binary(&arr)))
-        }
-        (oid::BYTEA, Base::Bytes) => Ok(Payload::Bytes(bytes.to_vec())),
+        _ => Err(invalid()),
+    }
+}
+
+fn decode_pg_binary_temporal(
+    type_oid: u32,
+    bytes: &[u8],
+    col_name: &str,
+    base: Base,
+) -> Result<Payload, String> {
+    let invalid = || invalid_pg_binary(col_name, base);
+    match (type_oid, base) {
         (oid::DATE, Base::Date) => {
             let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
             let pg_days = i32::from_be_bytes(arr);
@@ -366,6 +322,75 @@ pub fn decode_pg_binary(
                 .and_then(|d| us.checked_add(d))
                 .ok_or_else(invalid)?;
             Ok(Payload::Duration(total))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+pub fn decode_pg_binary(
+    type_oid: u32,
+    bytes: &[u8],
+    col_name: &str,
+    base: Base,
+) -> Result<Payload, String> {
+    let invalid = || invalid_pg_binary(col_name, base);
+    match (type_oid, base) {
+        (oid::BOOL, Base::Bool) => match bytes {
+            [0] => Ok(Payload::Bool(false)),
+            [1] => Ok(Payload::Bool(true)),
+            _ => Err(invalid()),
+        },
+        (oid::INT2, Base::Int) => {
+            let arr: [u8; 2] = bytes.try_into().map_err(|_| invalid())?;
+            Ok(Payload::Int(i64::from(i16::from_be_bytes(arr))))
+        }
+        (oid::INT4, Base::Int) => {
+            let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
+            Ok(Payload::Int(i64::from(i32::from_be_bytes(arr))))
+        }
+        (oid::INT8, Base::Int) => {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_| invalid())?;
+            Ok(Payload::Int(i64::from_be_bytes(arr)))
+        }
+        (oid::NUMERIC, Base::Int) => {
+            let n = decode_binary_numeric_i64(bytes).ok_or_else(|| {
+                format!("PostgreSQL column '{col_name}' numeric integer overflow or non-integer")
+            })?;
+            Ok(Payload::Int(n))
+        }
+        (oid::NUMERIC, Base::Decimal) => {
+            let coeff = decode_binary_numeric(bytes).ok_or_else(invalid)?;
+            Ok(Payload::Decimal(coeff))
+        }
+        (oid::INT2, Base::Decimal) => {
+            let arr: [u8; 2] = bytes.try_into().map_err(|_| invalid())?;
+            let v = i128::from(i16::from_be_bytes(arr)) * dana_core::oracle::scalar::SCALE;
+            Ok(Payload::Decimal(v))
+        }
+        (oid::INT4, Base::Decimal) => {
+            let arr: [u8; 4] = bytes.try_into().map_err(|_| invalid())?;
+            let v = i128::from(i32::from_be_bytes(arr)) * dana_core::oracle::scalar::SCALE;
+            Ok(Payload::Decimal(v))
+        }
+        (oid::INT8, Base::Decimal) => {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_| invalid())?;
+            let v = i128::from(i64::from_be_bytes(arr))
+                .checked_mul(dana_core::oracle::scalar::SCALE)
+                .ok_or_else(invalid)?;
+            Ok(Payload::Decimal(v))
+        }
+        (_, Base::Float) => decode_pg_binary_float(type_oid, bytes, col_name),
+        (oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::CHAR | oid::NAME, Base::Text) => {
+            let s = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+            Ok(Payload::Text(s.to_owned()))
+        }
+        (oid::UUID, Base::Text) => {
+            let arr: [u8; 16] = bytes.try_into().map_err(|_| invalid())?;
+            Ok(Payload::Text(format_pg_uuid_binary(&arr)))
+        }
+        (oid::BYTEA, Base::Bytes) => Ok(Payload::Bytes(bytes.to_vec())),
+        (_, Base::Date | Base::Timestamp | Base::Duration) => {
+            decode_pg_binary_temporal(type_oid, bytes, col_name, base)
         }
         _ => Err(invalid()),
     }

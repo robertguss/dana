@@ -273,24 +273,13 @@ impl Parser {
             let minus_span = self.advance().span;
             let tok = self.cur().clone();
             let lit = match tok.kind {
-                TokenKind::Zero => {
-                    self.advance();
-                    Lit::Int("0".into())
-                }
-                TokenKind::Pos(raw) => {
-                    self.advance();
-                    Lit::Int(raw)
-                }
-                TokenKind::Dec(raw) => {
-                    self.advance();
-                    Lit::Decimal(raw)
-                }
-                TokenKind::Real(raw) => {
-                    self.advance();
-                    Lit::Float(raw)
-                }
+                TokenKind::Zero => Lit::Int("0".into()),
+                TokenKind::Pos(raw) => Lit::Int(raw),
+                TokenKind::Dec(raw) => Lit::Decimal(raw),
+                TokenKind::Real(raw) => Lit::Float(raw),
                 _ => return Err(self.err("expected numeric literal after '-'")),
             };
+            self.advance();
             return Ok(ParamLit {
                 neg: true,
                 lit,
@@ -298,71 +287,15 @@ impl Parser {
             });
         }
         let tok = self.cur().clone();
-        match tok.kind {
-            TokenKind::Zero => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::Int("0".into()),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Pos(raw) => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::Int(raw),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Dec(raw) => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::Decimal(raw),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Real(raw) => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::Float(raw),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Str(s) => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::Str(s),
-                    span: tok.span,
-                })
-            }
-            TokenKind::True => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::Bool(true),
-                    span: tok.span,
-                })
-            }
-            TokenKind::False => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::Bool(false),
-                    span: tok.span,
-                })
-            }
-            TokenKind::NoneKw => {
-                self.advance();
-                Ok(ParamLit {
-                    neg: false,
-                    lit: Lit::None,
-                    span: tok.span,
-                })
-            }
+        let (lit, span) = match tok.kind {
+            TokenKind::Zero => (Lit::Int("0".into()), tok.span),
+            TokenKind::Pos(raw) => (Lit::Int(raw), tok.span),
+            TokenKind::Dec(raw) => (Lit::Decimal(raw), tok.span),
+            TokenKind::Real(raw) => (Lit::Float(raw), tok.span),
+            TokenKind::Str(s) => (Lit::Str(s), tok.span),
+            TokenKind::True => (Lit::Bool(true), tok.span),
+            TokenKind::False => (Lit::Bool(false), tok.span),
+            TokenKind::NoneKw => (Lit::None, tok.span),
             TokenKind::TyDate
             | TokenKind::TyTimestamp
             | TokenKind::TyDuration
@@ -377,14 +310,20 @@ impl Parser {
                 self.expect(&TokenKind::LParen, "'('")?;
                 let (s, _) = self.expect_str()?;
                 let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                Ok(ParamLit {
+                return Ok(ParamLit {
                     neg: false,
                     lit: Lit::Typed(base, s),
                     span: tok.span.join(end),
-                })
+                });
             }
-            _ => Err(self.err("expected scalar literal for param default")),
-        }
+            _ => return Err(self.err("expected scalar literal for param default")),
+        };
+        self.advance();
+        Ok(ParamLit {
+            neg: false,
+            lit,
+            span,
+        })
     }
 
     pub(crate) fn parse_import(&mut self) -> Result<ImportDecl, Diagnostic> {

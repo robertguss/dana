@@ -244,6 +244,137 @@ pub(crate) fn release_point(op: &Op) -> Option<(usize, &str)> {
 fn clear(l: &mut Label, tags: &[String]) {
     l.tags.retain(|n| !tags.contains(n))
 }
+fn transfer_declassify(
+    reason: &str,
+    ctx: Option<&Context>,
+    tags: &[String],
+    t: &mut TableTy,
+    n: &str,
+) -> std::result::Result<Label, CheckErr> {
+    if reason.trim().is_empty() {
+        return Err(Code::Denied.into());
+    }
+    if let Some(c) = ctx {
+        if c.forbid_manual {
+            return Err(CheckErr::ManualDeclassifyForbidden);
+        }
+        if tags.is_empty() {
+            return Err(Code::Denied.into());
+        }
+    }
+    let f = t
+        .fields
+        .iter_mut()
+        .find(|f| f.name == n)
+        .ok_or(Code::Invalid)?;
+    let eligible = f.label.clone();
+    clear(&mut f.label, tags);
+    Ok(eligible)
+}
+
+fn transfer_pseudonymize(
+    ctx: Option<&Context>,
+    tags: &[String],
+    t: &mut TableTy,
+    n: &str,
+    key: &str,
+    version: usize,
+) -> std::result::Result<Label, CheckErr> {
+    require(version > 0)?;
+    if ctx.is_some_and(|c| !c.grants.contains(&Grant::AllowSecret(key.to_owned()))) {
+        return Err(CheckErr::MissingSecret);
+    }
+    if tags.iter().any(|x| x != "pii") {
+        return Err(Code::Denied.into());
+    }
+    let f = t
+        .fields
+        .iter_mut()
+        .find(|f| f.name == n)
+        .ok_or(Code::Invalid)?;
+    require(!f.ty.nullable && matches!(f.ty.base, Base::Text | Base::Bytes | Base::Int))?;
+    let eligible = f.label.clone();
+    clear(&mut f.label, tags);
+    f.ty = ScalarTy::required(Base::Text);
+    f.generation = Gen::Raw;
+    let names = t.names().into_iter().filter(|x| x != n).collect::<Vec<_>>();
+    grain::retain(t, &names);
+    Ok(eligible)
+}
+
+fn transfer_suppression(
+    p: &Program,
+    j: usize,
+    op: &Op,
+    ctx: Option<&Context>,
+    tags: &[String],
+    coarser: &[String],
+    t: &mut TableTy,
+) -> std::result::Result<Label, CheckErr> {
+    let (Op::Groups(_, k, id, _) | Op::Cells(_, k, id, _)) = op else {
+        return Err(Code::Invalid.into());
+    };
+    let Op::Summarize(base, ns, aggs) = &p.plans[j].1 else {
+        return Err(Code::Invalid.into());
+    };
+    let input = &p.plans.get(*base).ok_or(Code::Invalid)?.0;
+    if *k < ctx.map_or(5, |c| c.minimum) {
+        return Err(CheckErr::SuppressionMinimum(*k));
+    }
+    require(!input.field(id)?.ty.nullable && is_certified_person_id(p, *base, id))?;
+    let d = t.all().join(&input.all());
+    let drop = matches!(op, Op::Groups(_, _, _, Mode::Drop));
+    let cols = if let Op::Cells(_, _, _, cols) = op {
+        require(!cols.is_empty() && cols.iter().all(|n| aggs.iter().any(|a| a.0 == *n)))?;
+        t.labels(cols)?;
+        Some(cols)
+    } else {
+        None
+    };
+    let mut eligible = bottom();
+    for n in coarser {
+        if cols.is_some()
+            || !ns.contains(n)
+            || t.field(n)?.generation == Gen::Raw
+            || !generalized(p, *base, n)
+        {
+            return Err(Code::Denied.into());
+        }
+        let f = t
+            .fields
+            .iter_mut()
+            .find(|f| f.name == *n)
+            .ok_or(Code::Invalid)?;
+        eligible = eligible.join(&f.label);
+        clear(&mut f.label, tags);
+    }
+    for (f, (n, a)) in t.fields[ns.len()..].iter_mut().zip(aggs) {
+        if cols.is_some_and(|cs| !cs.contains(n)) {
+            continue;
+        }
+        if !drop {
+            f.ty.nullable = true;
+            f.label = f.label.join(&d);
+        }
+        if a.blending() {
+            eligible = eligible.join(&f.label);
+            clear(&mut f.label, tags);
+        }
+    }
+    if drop {
+        t.membership = t.membership.join(&d);
+        t.order = t.order.join(&d);
+        if ns.iter().all(|n| {
+            t.field(n)
+                .is_ok_and(|f| !f.label.tags.iter().any(|x| tags.contains(x)))
+        }) {
+            eligible = eligible.join(&t.membership);
+            clear(&mut t.membership, tags);
+        }
+    }
+    Ok(eligible)
+}
+
 pub fn transfer(
     p: &Program,
     i: usize,
@@ -270,114 +401,21 @@ pub fn transfer(
     if !coarser.is_empty() && (!matches!(op, Op::Groups(..) | Op::Cells(..)) || tags.is_empty()) {
         return Err(Code::Denied.into());
     }
-    let mut eligible = bottom();
-    match op {
+    let eligible = match op {
         Op::Shuffle(_) => {
-            eligible = t.order.clone();
-            clear(&mut t.order, tags)
+            let eligible = t.order.clone();
+            clear(&mut t.order, tags);
+            eligible
         }
-        Op::Declassify(_, n, _) => {
-            if reason.trim().is_empty() {
-                return Err(Code::Denied.into());
-            }
-            if let Some(c) = ctx {
-                if c.forbid_manual {
-                    return Err(CheckErr::ManualDeclassifyForbidden);
-                }
-                if tags.is_empty() {
-                    return Err(Code::Denied.into());
-                }
-            }
-            let f = t
-                .fields
-                .iter_mut()
-                .find(|f| f.name == *n)
-                .ok_or(Code::Invalid)?;
-            eligible = f.label.clone();
-            clear(&mut f.label, tags)
-        }
+        Op::Declassify(_, n, _) => transfer_declassify(reason, ctx, tags, &mut t, n)?,
         Op::Pseudonymize(_, n, key, version) => {
-            require(*version > 0)?;
-            if ctx.is_some_and(|c| !c.grants.contains(&Grant::AllowSecret(key.clone()))) {
-                return Err(CheckErr::MissingSecret);
-            }
-            if tags.iter().any(|x| x != "pii") {
-                return Err(Code::Denied.into());
-            }
-            let f = t
-                .fields
-                .iter_mut()
-                .find(|f| f.name == *n)
-                .ok_or(Code::Invalid)?;
-            require(!f.ty.nullable && matches!(f.ty.base, Base::Text | Base::Bytes | Base::Int))?;
-            eligible = f.label.clone();
-            clear(&mut f.label, tags);
-            f.ty = ScalarTy::required(Base::Text);
-            f.generation = Gen::Raw;
-            let names = t.names().into_iter().filter(|x| x != n).collect::<Vec<_>>();
-            grain::retain(&mut t, &names)
+            transfer_pseudonymize(ctx, tags, &mut t, n, key, *version)?
         }
-        Op::Groups(_, k, id, _) | Op::Cells(_, k, id, _) => {
-            let Op::Summarize(base, ns, aggs) = &p.plans[j].1 else {
-                return Err(Code::Invalid.into());
-            };
-            let input = &p.plans.get(*base).ok_or(Code::Invalid)?.0;
-            if *k < ctx.map_or(5, |c| c.minimum) {
-                return Err(CheckErr::SuppressionMinimum(*k));
-            }
-            require(!input.field(id)?.ty.nullable && is_certified_person_id(p, *base, id))?;
-            let d = t.all().join(&input.all());
-            let drop = matches!(op, Op::Groups(_, _, _, Mode::Drop));
-            let cols = if let Op::Cells(_, _, _, cols) = op {
-                require(!cols.is_empty() && cols.iter().all(|n| aggs.iter().any(|a| a.0 == *n)))?;
-                t.labels(cols)?;
-                Some(cols)
-            } else {
-                None
-            };
-            for n in coarser {
-                if cols.is_some()
-                    || !ns.contains(n)
-                    || t.field(n)?.generation == Gen::Raw
-                    || !generalized(p, *base, n)
-                {
-                    return Err(Code::Denied.into());
-                }
-                let f = t
-                    .fields
-                    .iter_mut()
-                    .find(|f| f.name == *n)
-                    .ok_or(Code::Invalid)?;
-                eligible = eligible.join(&f.label);
-                clear(&mut f.label, tags)
-            }
-            for (f, (n, a)) in t.fields[ns.len()..].iter_mut().zip(aggs) {
-                if cols.is_some_and(|cs| !cs.contains(n)) {
-                    continue;
-                }
-                if !drop {
-                    f.ty.nullable = true;
-                    f.label = f.label.join(&d)
-                }
-                if a.blending() {
-                    eligible = eligible.join(&f.label);
-                    clear(&mut f.label, tags)
-                }
-            }
-            if drop {
-                t.membership = t.membership.join(&d);
-                t.order = t.order.join(&d);
-                if ns.iter().all(|n| {
-                    t.field(n)
-                        .is_ok_and(|f| !f.label.tags.iter().any(|x| tags.contains(x)))
-                }) {
-                    eligible = eligible.join(&t.membership);
-                    clear(&mut t.membership, tags)
-                }
-            }
+        Op::Groups(..) | Op::Cells(..) => {
+            transfer_suppression(p, j, op, ctx, tags, coarser, &mut t)?
         }
         _ => return Err(Code::Invalid.into()),
-    }
+    };
     if tags.iter().any(|n| !eligible.tags.contains(n)) {
         return Err(Code::Denied.into());
     }

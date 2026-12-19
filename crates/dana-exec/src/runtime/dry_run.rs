@@ -381,6 +381,93 @@ fn prepare_dry_run_host<'a>(
     })
 }
 
+fn mask_diff_err(has_secret_data: bool, err: String) -> String {
+    if has_secret_data {
+        "dry-run failed [stage=diff code=host]".to_owned()
+    } else {
+        err
+    }
+}
+
+struct ExpandedDryRunRows {
+    rows: Option<Vec<Vec<Value>>>,
+    _mem: MemoryReservation,
+}
+
+fn expand_dry_run_batches(
+    slot: &CollectedSink,
+    budget: &VmMemoryBudget,
+    has_secret_data: bool,
+) -> Result<ExpandedDryRunRows, String> {
+    let mut rows_mem = budget.reservation();
+    if slot.diff_batches.is_empty() {
+        return Ok(ExpandedDryRunRows {
+            rows: None,
+            _mem: rows_mem,
+        });
+    }
+    let expanded = expanded_batches_rows_bytes(&slot.diff_batches).ok_or_else(|| {
+        mask_diff_err(
+            has_secret_data,
+            "memory limit exceeded (expanded dry-run rows overflow)".to_owned(),
+        )
+    })?;
+    rows_mem
+        .reserve(expanded)
+        .map_err(|e| mask_diff_err(has_secret_data, e.into_message()))?;
+    Ok(ExpandedDryRunRows {
+        rows: Some(batches_to_rows(&slot.diff_batches)),
+        _mem: rows_mem,
+    })
+}
+
+impl DryRunHost<'_> {
+    fn compute_sink_upsert_diff(
+        &self,
+        ctx: &Context,
+        preview: PreviewMode,
+        si: usize,
+        sink: &Sink,
+        full_rows: Option<&[Vec<Value>]>,
+        has_secret_data: bool,
+    ) -> Result<Option<render::HumanUpsertDiff>, String> {
+        let Destination::DbUpsert(conn, table, keys) = &sink.ty.0 else {
+            return Ok(None);
+        };
+        let (binding, _) = self
+            .db_resolved
+            .get(conn)
+            .ok_or_else(|| format!("missing DB binding for '{conn}'"))?;
+        let entry_lock = self
+            .lock
+            .and_then(|l| l.lookup_db(conn, table))
+            .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
+        let write_cols: Vec<String> = sink.ty.1.fields.iter().map(|f| f.name.clone()).collect();
+        self.db_sessions
+            .verify_upsert_target(conn, binding, table, entry_lock, &write_cols)
+            .map_err(|e| mask_diff_err(has_secret_data, e))?;
+        if !self.sink_diff_allowed[si]
+            || !is_upsert_diff_allowed(ctx, self.lock, sink, conn, table, preview)
+        {
+            return Ok(None);
+        }
+        let incoming = full_rows.unwrap_or(&[]);
+        let target = UpsertDiffTarget {
+            db_sessions: &self.db_sessions,
+            binding,
+            lock: entry_lock,
+            conn,
+            table,
+            sink,
+            keys,
+            budget: &self.budget,
+        };
+        compute_readonly_upsert_diff(&target, incoming, preview == PreviewMode::AllowPreview)
+            .map(Some)
+            .map_err(|e| mask_diff_err(has_secret_data, e))
+    }
+}
+
 fn execute_dry_run_live(
     host: &mut DryRunHost<'_>,
     program: &Program,
@@ -401,80 +488,16 @@ fn execute_dry_run_live(
     let mut out = String::new();
     for (si, sink) in program.sinks.iter().enumerate() {
         let slot = &collected_ref[si];
-        let mut rows_mem = host.budget.reservation();
-        let full_rows = if !slot.diff_batches.is_empty() {
-            let expanded = expanded_batches_rows_bytes(&slot.diff_batches).ok_or_else(|| {
-                if has_secret_data {
-                    "dry-run failed [stage=diff code=host]".to_owned()
-                } else {
-                    "memory limit exceeded (expanded dry-run rows overflow)".to_owned()
-                }
-            })?;
-            rows_mem.reserve(expanded).map_err(|e| {
-                if has_secret_data {
-                    "dry-run failed [stage=diff code=host]".to_owned()
-                } else {
-                    e.into_message()
-                }
-            })?;
-            Some(batches_to_rows(&slot.diff_batches))
-        } else {
-            None
-        };
-        let diff = if let Destination::DbUpsert(conn, table, keys) = &sink.ty.0 {
-            let (binding, _) = host
-                .db_resolved
-                .get(conn)
-                .ok_or_else(|| format!("missing DB binding for '{conn}'"))?;
-            let entry_lock = host
-                .lock
-                .and_then(|l| l.lookup_db(conn, table))
-                .ok_or_else(|| format!("missing schema.lock entry for '{conn}.{table}'"))?;
-            let write_cols: Vec<String> = sink.ty.1.fields.iter().map(|f| f.name.clone()).collect();
-            host.db_sessions
-                .verify_upsert_target(conn, binding, table, entry_lock, &write_cols)
-                .map_err(|e| {
-                    if has_secret_data {
-                        "dry-run failed [stage=diff code=host]".to_owned()
-                    } else {
-                        e
-                    }
-                })?;
-            if host.sink_diff_allowed[si]
-                && is_upsert_diff_allowed(ctx, host.lock, sink, conn, table, preview)
-            {
-                let incoming = full_rows.as_deref().unwrap_or(&[]);
-                let target = UpsertDiffTarget {
-                    db_sessions: &host.db_sessions,
-                    binding,
-                    lock: entry_lock,
-                    conn,
-                    table,
-                    sink,
-                    keys,
-                    budget: &host.budget,
-                };
-                Some(
-                    compute_readonly_upsert_diff(
-                        &target,
-                        incoming,
-                        preview == PreviewMode::AllowPreview,
-                    )
-                    .map_err(|e| {
-                        if has_secret_data {
-                            "dry-run failed [stage=diff code=host]".to_owned()
-                        } else {
-                            e
-                        }
-                    })?,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        let expanded = expand_dry_run_batches(slot, &host.budget, has_secret_data)?;
+        let full_rows = expanded.rows;
+        let diff = host.compute_sink_upsert_diff(
+            ctx,
+            preview,
+            si,
+            sink,
+            full_rows.as_deref(),
+            has_secret_data,
+        )?;
         let rendered = match preview {
             PreviewMode::Strict => {
                 let summary_ref = diff.as_ref().map(|d| &d.summary);
@@ -502,13 +525,7 @@ fn execute_dry_run_live(
                 )
             }
         }
-        .map_err(|e| {
-            if has_secret_data {
-                "dry-run failed [stage=diff code=host]".to_owned()
-            } else {
-                e
-            }
-        })?;
+        .map_err(|e| mask_diff_err(has_secret_data, e))?;
         out.push_str(&rendered);
     }
     Ok(out)

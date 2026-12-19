@@ -191,7 +191,7 @@ fn escape_dana_text(s: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
+            '$' if chars.peek() == Some(&'\x7b') => out.push_str("\\$"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),

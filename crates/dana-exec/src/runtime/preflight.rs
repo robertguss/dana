@@ -95,11 +95,15 @@ pub(super) fn validate_supported_adapters(
     Ok(())
 }
 
-pub(super) fn prepare_resources(
-    program: &Program,
-    cfg: &RunConfig,
-    preview: bool,
-) -> Result<PreparedResources, String> {
+struct ResourceUsage {
+    sources: BTreeSet<usize>,
+    db_names: BTreeSet<String>,
+    need_pseudonym_secrets: BTreeSet<String>,
+    has_file_source: bool,
+    has_file_sink: bool,
+}
+
+fn collect_resource_usage(program: &Program) -> ResourceUsage {
     let active = sink_steps(program);
     let sources = live_sources(program, &active);
     let mut db_names = BTreeSet::new();
@@ -129,16 +133,34 @@ pub(super) fn prepare_resources(
             _ => None,
         })
         .collect();
+    ResourceUsage {
+        sources,
+        db_names,
+        need_pseudonym_secrets,
+        has_file_source,
+        has_file_sink,
+    }
+}
 
+pub(super) fn prepare_resources(
+    program: &Program,
+    cfg: &RunConfig,
+    preview: bool,
+) -> Result<PreparedResources, String> {
+    let usage = collect_resource_usage(program);
     let mut read_ids: BTreeSet<FileIdentity> = BTreeSet::new();
     let mut read_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut db_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
 
-    let secrets =
-        load_runtime_secrets(cfg, &need_pseudonym_secrets, &mut read_ids, &mut read_paths)?;
+    let secrets = load_runtime_secrets(
+        cfg,
+        &usage.need_pseudonym_secrets,
+        &mut read_ids,
+        &mut read_paths,
+    )?;
     let db_resolved = resolve_db_bindings(
         cfg,
-        &db_names,
+        &usage.db_names,
         &mut read_ids,
         &mut read_paths,
         &mut db_file_ids,
@@ -146,7 +168,7 @@ pub(super) fn prepare_resources(
 
     let fs_host = match &cfg.root {
         Some(root_dir) => Some(HostFs::new(root_dir)?),
-        None if has_file_source || (!preview && has_file_sink) => {
+        None if usage.has_file_source || (!preview && usage.has_file_sink) => {
             let required = if preview {
                 "file sources"
             } else {
@@ -159,15 +181,56 @@ pub(super) fn prepare_resources(
         None => None,
     };
 
+    let source_file_ids = register_source_file_ids(
+        program,
+        &usage.sources,
+        fs_host.as_ref(),
+        &db_resolved,
+        &db_file_ids,
+        &mut read_ids,
+        &mut read_paths,
+    )?;
+
+    let mut file_ids: BTreeSet<FileIdentity> = read_ids.clone();
+    if preview {
+        if let Some(ref host) = fs_host {
+            check_preview_sink_aliases(program, host, &read_paths, &read_ids, &mut file_ids)?;
+        }
+    } else {
+        check_write_sink_aliases(
+            program,
+            fs_host.as_ref(),
+            &read_paths,
+            &read_ids,
+            &mut file_ids,
+        )?;
+    }
+    check_db_upsert_target_aliases(program, &db_resolved, &source_file_ids)?;
+    Ok(PreparedResources {
+        fs_host,
+        db_resolved,
+        secrets,
+        file_ids,
+    })
+}
+
+fn register_source_file_ids(
+    program: &Program,
+    sources: &BTreeSet<usize>,
+    fs_host: Option<&HostFs>,
+    db_resolved: &BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
+    db_file_ids: &BTreeSet<FileIdentity>,
+    read_ids: &mut BTreeSet<FileIdentity>,
+    read_paths: &mut BTreeSet<PathBuf>,
+) -> Result<BTreeSet<FileIdentity>, String> {
     let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
     let mut source_sqlite_targets: BTreeSet<(FileIdentity, String)> = BTreeSet::new();
-    for index in sources {
+    for &index in sources {
         let src = &program.sources[index];
         match &src.ty.0 {
             Adapter::File(rel, _) => {
-                let host = fs_host
-                    .as_ref()
-                    .ok_or_else(|| "missing --root directory for file source".to_owned())?;
+                let host =
+                    fs_host.ok_or_else(|| "missing --root directory for file source".to_owned())?;
                 let (path, id) = host.resolve_existing_no_symlinks(rel)?;
                 if db_file_ids.contains(&id) {
                     return Err(format!(
@@ -191,63 +254,68 @@ pub(super) fn prepare_resources(
             }
         }
     }
+    Ok(source_file_ids)
+}
 
-    let mut file_ids: BTreeSet<FileIdentity> = read_ids.clone();
-    if preview {
-        if let Some(ref host) = fs_host {
-            let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
-            let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-            for sink in &program.sinks {
-                if let Destination::File(rel, ..) = &sink.ty.0
-                    && let Ok((existing_path, existing_id)) = host.resolve_existing_no_symlinks(rel)
-                {
-                    if read_paths.contains(&existing_path) || read_ids.contains(&existing_id) {
-                        return Err(format!(
-                            "file sink '{rel}' overlaps a source, SQLite database, or secret file"
-                        ));
-                    }
-                    if !write_paths.insert(existing_path) || !write_ids.insert(existing_id) {
-                        return Err(format!("multiple file sinks alias the same file '{rel}'"));
-                    }
-                    file_ids.insert(existing_id);
-                }
+fn check_preview_sink_aliases(
+    program: &Program,
+    host: &HostFs,
+    read_paths: &BTreeSet<PathBuf>,
+    read_ids: &BTreeSet<FileIdentity>,
+    file_ids: &mut BTreeSet<FileIdentity>,
+) -> Result<(), String> {
+    let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    for sink in &program.sinks {
+        if let Destination::File(rel, ..) = &sink.ty.0
+            && let Ok((existing_path, existing_id)) = host.resolve_existing_no_symlinks(rel)
+        {
+            if read_paths.contains(&existing_path) || read_ids.contains(&existing_id) {
+                return Err(format!(
+                    "file sink '{rel}' overlaps a source, SQLite database, or secret file"
+                ));
             }
+            if !write_paths.insert(existing_path) || !write_ids.insert(existing_id) {
+                return Err(format!("multiple file sinks alias the same file '{rel}'"));
+            }
+            file_ids.insert(existing_id);
         }
-    } else {
-        let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
-        for sink in &program.sinks {
-            if let Destination::File(rel, private, _) = &sink.ty.0 {
-                let host = fs_host
-                    .as_ref()
-                    .ok_or_else(|| "missing --root directory for file sink".to_owned())?;
-                let (dest_path, maybe_id) = host.resolve_write_target(rel, *private)?;
-                if read_paths.contains(&dest_path)
-                    || maybe_id.is_some_and(|id| read_ids.contains(&id))
-                {
-                    return Err(format!(
-                        "file sink '{rel}' overlaps a source, SQLite database, or secret file"
-                    ));
+    }
+    Ok(())
+}
+
+fn check_write_sink_aliases(
+    program: &Program,
+    fs_host: Option<&HostFs>,
+    read_paths: &BTreeSet<PathBuf>,
+    read_ids: &BTreeSet<FileIdentity>,
+    file_ids: &mut BTreeSet<FileIdentity>,
+) -> Result<(), String> {
+    let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut write_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    for sink in &program.sinks {
+        if let Destination::File(rel, private, _) = &sink.ty.0 {
+            let host =
+                fs_host.ok_or_else(|| "missing --root directory for file sink".to_owned())?;
+            let (dest_path, maybe_id) = host.resolve_write_target(rel, *private)?;
+            if read_paths.contains(&dest_path) || maybe_id.is_some_and(|id| read_ids.contains(&id))
+            {
+                return Err(format!(
+                    "file sink '{rel}' overlaps a source, SQLite database, or secret file"
+                ));
+            }
+            if !write_paths.insert(dest_path) {
+                return Err(format!("multiple file sinks target the same path '{rel}'"));
+            }
+            if let Some(id) = maybe_id {
+                if !write_ids.insert(id) {
+                    return Err(format!("multiple file sinks alias the same file '{rel}'"));
                 }
-                if !write_paths.insert(dest_path) {
-                    return Err(format!("multiple file sinks target the same path '{rel}'"));
-                }
-                if let Some(id) = maybe_id {
-                    if !write_ids.insert(id) {
-                        return Err(format!("multiple file sinks alias the same file '{rel}'"));
-                    }
-                    file_ids.insert(id);
-                }
+                file_ids.insert(id);
             }
         }
     }
-    check_db_upsert_target_aliases(program, &db_resolved, &source_file_ids)?;
-    Ok(PreparedResources {
-        fs_host,
-        db_resolved,
-        secrets,
-        file_ids,
-    })
+    Ok(())
 }
 
 fn load_runtime_secrets(

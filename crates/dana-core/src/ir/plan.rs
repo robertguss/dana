@@ -83,6 +83,166 @@ pub fn infer(p: &Program, i: usize, op: &Op) -> Parsed<TableTy> {
 pub fn infer_with(p: &Program, i: usize, op: &Op, ctx: Option<&Context>) -> Parsed<TableTy> {
     infer_detailed(p, i, op, ctx).map_err(CheckErr::code)
 }
+fn infer_union(a: &TableTy, u: &TableTy) -> Parsed<TableTy> {
+    let mut t = a.clone();
+    require(t.names() == u.names())?;
+    let shift = grain::next_stream(&t);
+    for (f, g) in t.fields.iter_mut().zip(&u.fields) {
+        require(f.ty == g.ty)?;
+        f.label = f.label.join(&g.label);
+        let keep_current = f.grain.risk == Risk::Current
+            && g.grain.risk == Risk::Current
+            && grain::disjoint_plans(&f.grain.origins, &g.grain.origins);
+        let shifted = grain::shift_origins(&g.grain, shift);
+        f.grain.merge(&shifted);
+        if !keep_current {
+            f.grain.fan();
+        }
+        f.generation = Gen::Raw;
+    }
+    grain::canonicalize_streams(&mut t.fields);
+    t.order = t.axes().join(&u.axes());
+    t.membership = t.membership.join(&u.membership);
+    t.outcome = t.outcome.join(&u.outcome);
+    t.grain = Grain {
+        keys: vec![],
+        singleton: false,
+    };
+    Ok(t)
+}
+
+fn infer_column_mask(p: &Program, i: usize, op: &Op, t: &mut TableTy, ns: &[String]) -> Parsed<()> {
+    require(!ns.is_empty())?;
+    t.labels(ns)?;
+    match op {
+        Op::Select(..) => {
+            t.fields = ns
+                .iter()
+                .map(|n| t.field(n).cloned())
+                .collect::<Parsed<_>>()?;
+        }
+        Op::Drop(..) => t.fields.retain(|f| !ns.contains(&f.name)),
+        Op::Redact(j, _) => {
+            let reads = grain::read_ancestors(p, i, *j);
+            let fresh_origins = grain::table_origins(t, &reads, i);
+            for f in &mut t.fields {
+                if ns.contains(&f.name) {
+                    *f = Field {
+                        name: f.name.clone(),
+                        ty: ScalarTy::required(Base::Text),
+                        label: bottom(),
+                        grain: ColGrain {
+                            risk: Risk::Current,
+                            origins: fresh_origins.clone(),
+                        },
+                        generation: Gen::Raw,
+                    };
+                }
+            }
+        }
+        _ => (),
+    }
+    let names = t
+        .names()
+        .into_iter()
+        .filter(|n| !matches!(op, Op::Redact(..)) || !ns.contains(n))
+        .collect::<Vec<_>>();
+    grain::retain(t, &names);
+    Ok(())
+}
+
+fn infer_rename(t: &mut TableTy, pairs: &[(String, String)]) -> Parsed<()> {
+    require(!pairs.is_empty())?;
+    t.labels(&pairs.iter().map(|p| p.1.clone()).collect::<Vec<_>>())?;
+    let rename = |n: &mut String| {
+        if let Some((new, _)) = pairs.iter().find(|p| p.1 == *n) {
+            *n = new.clone();
+        }
+    };
+    for k in &mut t.grain.keys {
+        for n in k {
+            rename(n);
+        }
+    }
+    for f in &mut t.fields {
+        rename(&mut f.name);
+        for o in &mut f.grain.origins {
+            for n in &mut o.determinant {
+                rename(n);
+            }
+        }
+        f.grain.origins.sort_by_cached_key(Wire::render);
+        f.grain.origins.dedup();
+    }
+    Ok(())
+}
+
+fn infer_derive(
+    p: &Program,
+    i: usize,
+    j: usize,
+    original: &TableTy,
+    t: &mut TableTy,
+    assign: &[(String, Expr)],
+) -> Parsed<()> {
+    require(!assign.is_empty())?;
+    let reads = grain::read_ancestors(p, i, j);
+    let fresh_origins = grain::table_origins(original, &reads, i);
+    let mut intact = original.names();
+    for (pos, (n, e)) in assign.iter().enumerate() {
+        require(!assign[..pos].iter().any(|x| x.0 == *n))?;
+        check_expr(e, &original.fields)?;
+        t.outcome = t.outcome.join(&e.failure);
+        if matches!(&e.term, Term::Field(x) if x == n) {
+            continue;
+        }
+        intact.retain(|x| x != n);
+        let generation = match e.term {
+            Term::Bucket(..) => Gen::Bucketed,
+            Term::Round(..) => Gen::Rounded,
+            Term::Un(Unary::Coarsen, _) => Gen::Coarsened,
+            _ => Gen::Raw,
+        };
+        let mut g = e.grain.clone();
+        if g.origins.is_empty() {
+            g.origins = fresh_origins.clone();
+        }
+        let f = Field {
+            name: n.clone(),
+            ty: e.ty,
+            label: e.label.clone(),
+            grain: g,
+            generation,
+        };
+        if let Some(old) = t.fields.iter_mut().find(|x| x.name == *n) {
+            *old = f;
+        } else {
+            t.fields.push(f);
+        }
+    }
+    grain::retain(t, &intact);
+    Ok(())
+}
+
+fn infer_dedupe(p: &Program, op: &Op, t: &mut TableTy) -> Parsed<()> {
+    let ns = if let Op::Dedupe(_, ns) = op {
+        ns.clone()
+    } else {
+        t.names()
+    };
+    require(!ns.is_empty())?;
+    t.axes_to(t.axes().join(&t.labels(&ns)?));
+    if let Op::Dedupe(j, _) = op {
+        for f in &mut t.fields {
+            if f.grain.risk == Risk::FannedOut && grain::recoverable(p, *j, &f.name, &ns) {
+                f.grain.risk = Risk::Current;
+            }
+        }
+    }
+    t.grain.keys.push(ns);
+    Ok(())
+}
+
 pub(crate) fn infer_detailed(
     p: &Program,
     i: usize,
@@ -123,34 +283,7 @@ pub(crate) fn infer_detailed(
             aggregate::summary(get(*j)?, *j, &reads, ns, aggs)?
         }
         Op::Join(k, a, b, n) => join(*k, get(*a)?, get(*b)?, n)?,
-        Op::Union(a, b) => {
-            let mut t = get(*a)?.clone();
-            let u = get(*b)?;
-            require(t.names() == u.names())?;
-            let shift = grain::next_stream(&t);
-            for (f, g) in t.fields.iter_mut().zip(&u.fields) {
-                require(f.ty == g.ty)?;
-                f.label = f.label.join(&g.label);
-                let keep_current = f.grain.risk == Risk::Current
-                    && g.grain.risk == Risk::Current
-                    && grain::disjoint_plans(&f.grain.origins, &g.grain.origins);
-                let shifted = grain::shift_origins(&g.grain, shift);
-                f.grain.merge(&shifted);
-                if !keep_current {
-                    f.grain.fan();
-                }
-                f.generation = Gen::Raw
-            }
-            grain::canonicalize_streams(&mut t.fields);
-            t.order = t.axes().join(&u.axes());
-            t.membership = t.membership.join(&u.membership);
-            t.outcome = t.outcome.join(&u.outcome);
-            t.grain = Grain {
-                keys: vec![],
-                singleton: false,
-            };
-            t
-        }
+        Op::Union(a, b) => infer_union(get(*a)?, get(*b)?)?,
         Op::Where(j, _)
         | Op::Select(j, _)
         | Op::Drop(j, _)
@@ -168,136 +301,23 @@ pub(crate) fn infer_detailed(
             require(e.ty == ScalarTy::required(Base::Bool))?;
             t.outcome = t.outcome.join(&e.failure);
             t.membership = t.membership.join(&e.label);
-            t.order = t.axes()
+            t.order = t.axes();
         }
         Op::Select(_, ns) | Op::Drop(_, ns) | Op::Redact(_, ns) => {
-            require(!ns.is_empty())?;
-            t.labels(ns)?;
-            match op {
-                Op::Select(..) => {
-                    t.fields = ns
-                        .iter()
-                        .map(|n| t.field(n).cloned())
-                        .collect::<Parsed<_>>()?
-                }
-                Op::Drop(..) => t.fields.retain(|f| !ns.contains(&f.name)),
-                Op::Redact(j, _) => {
-                    let reads = grain::read_ancestors(p, i, *j);
-                    let fresh_origins = grain::table_origins(&t, &reads, i);
-                    for f in &mut t.fields {
-                        if ns.contains(&f.name) {
-                            *f = Field {
-                                name: f.name.clone(),
-                                ty: ScalarTy::required(Base::Text),
-                                label: bottom(),
-                                grain: ColGrain {
-                                    risk: Risk::Current,
-                                    origins: fresh_origins.clone(),
-                                },
-                                generation: Gen::Raw,
-                            }
-                        }
-                    }
-                }
-                _ => (),
-            }
-            let names = t
-                .names()
-                .into_iter()
-                .filter(|n| !matches!(op, Op::Redact(..)) || !ns.contains(n))
-                .collect::<Vec<_>>();
-            grain::retain(&mut t, &names)
+            infer_column_mask(p, i, op, &mut t, ns)?;
         }
-        Op::Rename(_, pairs) => {
-            require(!pairs.is_empty())?;
-            t.labels(&pairs.iter().map(|p| p.1.clone()).collect::<Vec<_>>())?;
-            let rename = |n: &mut String| {
-                if let Some((new, _)) = pairs.iter().find(|p| p.1 == *n) {
-                    *n = new.clone()
-                }
-            };
-            for k in &mut t.grain.keys {
-                for n in k {
-                    rename(n)
-                }
-            }
-            for f in &mut t.fields {
-                rename(&mut f.name);
-                for o in &mut f.grain.origins {
-                    for n in &mut o.determinant {
-                        rename(n)
-                    }
-                }
-                f.grain.origins.sort_by_cached_key(Wire::render);
-                f.grain.origins.dedup()
-            }
-        }
-        Op::Derive(j, assign) => {
-            require(!assign.is_empty())?;
-            let original = get(*j)?;
-            let reads = grain::read_ancestors(p, i, *j);
-            let fresh_origins = grain::table_origins(original, &reads, i);
-            let mut intact = original.names();
-            for (pos, (n, e)) in assign.iter().enumerate() {
-                require(!assign[..pos].iter().any(|x| x.0 == *n))?;
-                check_expr(e, &original.fields)?;
-                t.outcome = t.outcome.join(&e.failure);
-                if matches!(&e.term,Term::Field(x) if x==n) {
-                    continue;
-                }
-                intact.retain(|x| x != n);
-                let generation = match e.term {
-                    Term::Bucket(..) => Gen::Bucketed,
-                    Term::Round(..) => Gen::Rounded,
-                    Term::Un(Unary::Coarsen, _) => Gen::Coarsened,
-                    _ => Gen::Raw,
-                };
-                let mut g = e.grain.clone();
-                if g.origins.is_empty() {
-                    g.origins = fresh_origins.clone();
-                }
-                let f = Field {
-                    name: n.clone(),
-                    ty: e.ty,
-                    label: e.label.clone(),
-                    grain: g,
-                    generation,
-                };
-                if let Some(old) = t.fields.iter_mut().find(|x| x.name == *n) {
-                    *old = f
-                } else {
-                    t.fields.push(f)
-                }
-            }
-            grain::retain(&mut t, &intact)
-        }
+        Op::Rename(_, pairs) => infer_rename(&mut t, pairs)?,
+        Op::Derive(j, assign) => infer_derive(p, i, *j, get(*j)?, &mut t, assign)?,
         Op::Sort(_, orders) => {
             require(!orders.is_empty())?;
-            t.order = t
-                .axes()
-                .join(&t.labels(&orders.iter().map(|o| o.name().clone()).collect::<Vec<_>>())?)
+            let names = orders.iter().map(|o| o.name().clone()).collect::<Vec<_>>();
+            t.order = t.axes().join(&t.labels(&names)?);
         }
         Op::Limit(_, n) => {
             t.axes_to(t.axes());
-            t.grain.singleton |= *n <= 1
+            t.grain.singleton |= *n <= 1;
         }
-        Op::Distinct(_) | Op::Dedupe(..) => {
-            let ns = if let Op::Dedupe(_, ns) = op {
-                ns.clone()
-            } else {
-                t.names()
-            };
-            require(!ns.is_empty())?;
-            t.axes_to(t.axes().join(&t.labels(&ns)?));
-            if let Op::Dedupe(j, _) = op {
-                for f in &mut t.fields {
-                    if f.grain.risk == Risk::FannedOut && grain::recoverable(p, *j, &f.name, &ns) {
-                        f.grain.risk = Risk::Current
-                    }
-                }
-            }
-            t.grain.keys.push(ns)
-        }
+        Op::Distinct(_) | Op::Dedupe(..) => infer_dedupe(p, op, &mut t)?,
         _ => (),
     }
     require(!t.fields.is_empty() && t.fields.iter().all(|f| identifier(&f.name)))?;

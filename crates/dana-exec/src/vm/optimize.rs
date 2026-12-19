@@ -54,6 +54,112 @@ pub fn optimize_parquet_read(p: &Program, source_idx: usize) -> ParquetScanOpt {
     }
 }
 
+fn mark_all_cols(p: &Program, dep: usize, demand: &mut [BTreeSet<String>]) {
+    for name in p.plans[dep].0.names() {
+        demand[dep].insert(name);
+    }
+}
+
+fn propagate_rename_demand(
+    parent: usize,
+    pairs: &[(String, String)],
+    needed: &BTreeSet<String>,
+    demand: &mut [BTreeSet<String>],
+) {
+    let mut rev: BTreeMap<&str, &str> = BTreeMap::new();
+    for (new, old) in pairs {
+        rev.insert(new.as_str(), old.as_str());
+    }
+    for col in needed {
+        let orig = rev.get(col.as_str()).copied().unwrap_or(col.as_str());
+        demand[parent].insert(orig.to_owned());
+    }
+}
+
+fn propagate_step_demand(
+    p: &Program,
+    pi: usize,
+    demand: &mut [BTreeSet<String>],
+    need_all_upstream: &mut [bool],
+) {
+    if need_all_upstream[pi] {
+        for dep in p.plans[pi].1.parents() {
+            need_all_upstream[dep] = true;
+            mark_all_cols(p, dep, demand);
+        }
+        return;
+    }
+    let needed = demand[pi].clone();
+    match &p.plans[pi].1 {
+        Op::Read(..) => {}
+        Op::Where(parent, e) => {
+            demand[*parent].extend(needed);
+            collect_expr_cols(e, &mut demand[*parent]);
+        }
+        Op::Select(parent, cols) => {
+            for c in cols {
+                demand[*parent].insert(c.clone());
+            }
+        }
+        op if matches!(op, Op::Drop(..) | Op::Limit(..) | Op::Declassify(..)) => {
+            let parent = op.parents()[0];
+            demand[parent].extend(needed);
+        }
+        Op::Distinct(parent) => mark_all_cols(p, *parent, demand),
+        Op::Dedupe(parent, keys) | Op::Redact(parent, keys) => {
+            demand[*parent].extend(needed);
+            for k in keys {
+                demand[*parent].insert(k.clone());
+            }
+        }
+        Op::Rename(parent, pairs) => propagate_rename_demand(*parent, pairs, &needed, demand),
+        Op::Derive(parent, assigns) => {
+            for col in &needed {
+                if !assigns.iter().any(|(a, _)| a == col) {
+                    demand[*parent].insert(col.clone());
+                }
+            }
+            for (_, e) in assigns {
+                collect_expr_cols(e, &mut demand[*parent]);
+            }
+        }
+        Op::Pseudonymize(parent, col, _, _) => {
+            demand[*parent].extend(needed);
+            demand[*parent].insert(col.clone());
+        }
+        Op::Sort(parent, orders) => {
+            demand[*parent].extend(needed);
+            for o in orders {
+                demand[*parent].insert(match o {
+                    Order::Asc(n) | Order::Desc(n) => n.clone(),
+                });
+            }
+        }
+        Op::Summarize(parent, keys, aggs) => {
+            for k in keys {
+                demand[*parent].insert(k.clone());
+            }
+            for (_, a) in aggs {
+                if let Some(e) = a.arg() {
+                    collect_expr_cols(e, &mut demand[*parent]);
+                }
+            }
+        }
+        Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
+            mark_all_cols(p, *j, demand);
+            if let Op::Summarize(base, _, _) = &p.plans[*j].1 {
+                demand[*base].insert(person.clone());
+            }
+        }
+        op => {
+            for dep in op.parents() {
+                need_all_upstream[dep] = true;
+                mark_all_cols(p, dep, demand);
+            }
+        }
+    }
+}
+
 fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTreeSet<String> {
     let n = p.plans.len();
     let mut demand: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
@@ -65,116 +171,11 @@ fn collect_needed_source_cols(p: &Program, src: &Source, read_pi: usize) -> BTre
         plan: step,
     } in &p.sinks
     {
-        for name in p.plans[*step].0.names() {
-            demand[*step].insert(name);
-        }
+        mark_all_cols(p, *step, &mut demand);
     }
 
-    let add_expr_cols = |step: usize, e: &Expr, demand: &mut [BTreeSet<String>]| {
-        collect_expr_cols(e, &mut demand[step]);
-    };
-
     for pi in (read_pi..n).rev() {
-        let mark_all = |dep: usize, demand: &mut [BTreeSet<String>]| {
-            for name in p.plans[dep].0.names() {
-                demand[dep].insert(name);
-            }
-        };
-        if need_all_upstream[pi] {
-            for dep in p.plans[pi].1.parents() {
-                need_all_upstream[dep] = true;
-                mark_all(dep, &mut demand);
-            }
-            continue;
-        }
-        let needed = demand[pi].clone();
-        match &p.plans[pi].1 {
-            Op::Read(..) => {}
-            Op::Where(parent, e) => {
-                demand[*parent].extend(needed);
-                add_expr_cols(*parent, e, &mut demand);
-            }
-            Op::Select(parent, cols) => {
-                for c in cols {
-                    demand[*parent].insert(c.clone());
-                }
-            }
-            op if matches!(op, Op::Drop(..) | Op::Limit(..) | Op::Declassify(..)) => {
-                let parent = op.parents()[0];
-                demand[parent].extend(needed);
-            }
-            Op::Distinct(parent) => {
-                for name in p.plans[*parent].0.names() {
-                    demand[*parent].insert(name);
-                }
-            }
-            Op::Dedupe(parent, keys) => {
-                demand[*parent].extend(needed);
-                for k in keys {
-                    demand[*parent].insert(k.clone());
-                }
-            }
-            Op::Rename(parent, pairs) => {
-                let mut rev: BTreeMap<&str, &str> = BTreeMap::new();
-                for (new, old) in pairs {
-                    rev.insert(new.as_str(), old.as_str());
-                }
-                for col in &needed {
-                    let orig = rev.get(col.as_str()).copied().unwrap_or(col.as_str());
-                    demand[*parent].insert(orig.to_owned());
-                }
-            }
-            Op::Derive(parent, assigns) => {
-                for col in &needed {
-                    if !assigns.iter().any(|(a, _)| a == col) {
-                        demand[*parent].insert(col.clone());
-                    }
-                }
-                for (_, e) in assigns {
-                    add_expr_cols(*parent, e, &mut demand);
-                }
-            }
-            Op::Redact(parent, cols) => {
-                demand[*parent].extend(needed);
-                for c in cols {
-                    demand[*parent].insert(c.clone());
-                }
-            }
-            Op::Pseudonymize(parent, col, _, _) => {
-                demand[*parent].extend(needed);
-                demand[*parent].insert(col.clone());
-            }
-            Op::Sort(parent, orders) => {
-                demand[*parent].extend(needed);
-                for o in orders {
-                    demand[*parent].insert(match o {
-                        Order::Asc(n) | Order::Desc(n) => n.clone(),
-                    });
-                }
-            }
-            Op::Summarize(parent, keys, aggs) => {
-                for k in keys {
-                    demand[*parent].insert(k.clone());
-                }
-                for (_, a) in aggs {
-                    if let Some(e) = a.arg() {
-                        add_expr_cols(*parent, e, &mut demand);
-                    }
-                }
-            }
-            Op::Groups(j, _, person, _) | Op::Cells(j, _, person, _) => {
-                mark_all(*j, &mut demand);
-                if let Op::Summarize(base, _, _) = &p.plans[*j].1 {
-                    demand[*base].insert(person.clone());
-                }
-            }
-            op => {
-                for dep in op.parents() {
-                    need_all_upstream[dep] = true;
-                    mark_all(dep, &mut demand);
-                }
-            }
-        }
+        propagate_step_demand(p, pi, &mut demand, &mut need_all_upstream);
     }
 
     let mut out = demand[read_pi].clone();

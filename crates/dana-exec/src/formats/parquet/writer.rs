@@ -10,7 +10,7 @@ use parquet::data_type::{
     Int32Type, Int64Type,
 };
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use parquet::file::writer::SerializedFileWriter;
+use parquet::file::writer::{SerializedColumnWriter, SerializedFileWriter};
 use parquet::schema::types::{Type as SchemaType, TypePtr};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -140,82 +140,7 @@ impl<W: Write + Send> ParquetWriter<W> {
             } else {
                 None
             };
-            let defs = def_levels.as_deref();
-            match &col.data {
-                ColumnData::Int(v) | ColumnData::Timestamp(v) | ColumnData::Duration(v) => {
-                    let vals: Vec<i64> = (0..col.len())
-                        .filter(|&r| col.is_valid(r))
-                        .map(|r| v[r])
-                        .collect();
-                    col_writer
-                        .typed::<Int64Type>()
-                        .write_batch(&vals, defs, None)
-                        .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
-                }
-                ColumnData::Decimal(v) => {
-                    let vals: Vec<FixedLenByteArray> = (0..col.len())
-                        .filter(|&r| col.is_valid(r))
-                        .map(|r| FixedLenByteArray::from(v[r].to_be_bytes().to_vec()))
-                        .collect();
-                    col_writer
-                        .typed::<FixedLenByteArrayType>()
-                        .write_batch(&vals, defs, None)
-                        .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
-                }
-                ColumnData::Float(v) => {
-                    let vals: Vec<f64> = (0..col.len())
-                        .filter(|&r| col.is_valid(r))
-                        .map(|r| {
-                            let f = f64::from_bits(v[r]);
-                            if f == 0.0 { 0.0 } else { f }
-                        })
-                        .collect();
-                    col_writer
-                        .typed::<DoubleType>()
-                        .write_batch(&vals, defs, None)
-                        .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
-                }
-                ColumnData::Bool(v) => {
-                    let vals: Vec<bool> = (0..col.len())
-                        .filter(|&r| col.is_valid(r))
-                        .map(|r| v[r] != 0)
-                        .collect();
-                    col_writer
-                        .typed::<BoolType>()
-                        .write_batch(&vals, defs, None)
-                        .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
-                }
-                ColumnData::Text { .. } => {
-                    let vals: Vec<ByteArray> = (0..col.len())
-                        .filter(|&r| col.is_valid(r))
-                        .map(|r| ByteArray::from(col.data.text_at(r).unwrap_or("")))
-                        .collect();
-                    col_writer
-                        .typed::<ByteArrayType>()
-                        .write_batch(&vals, defs, None)
-                        .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
-                }
-                ColumnData::Bytes { .. } => {
-                    let vals: Vec<ByteArray> = (0..col.len())
-                        .filter(|&r| col.is_valid(r))
-                        .map(|r| ByteArray::from(col.data.bytes_at(r).unwrap_or(&[]).to_vec()))
-                        .collect();
-                    col_writer
-                        .typed::<ByteArrayType>()
-                        .write_batch(&vals, defs, None)
-                        .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
-                }
-                ColumnData::Date(v) => {
-                    let vals: Vec<i32> = (0..col.len())
-                        .filter(|&r| col.is_valid(r))
-                        .map(|r| v[r])
-                        .collect();
-                    col_writer
-                        .typed::<Int32Type>()
-                        .write_batch(&vals, defs, None)
-                        .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
-                }
-            }
+            write_column_data(&mut col_writer, col, def_levels.as_deref())?;
             col_writer
                 .close()
                 .map_err(|e| io::Error::other(format!("Parquet column close failed: {e}")))?;
@@ -237,6 +162,89 @@ impl<W: Write + Send> ParquetWriter<W> {
         inner.flush()?;
         Ok(inner)
     }
+}
+
+fn write_column_data(
+    col_writer: &mut SerializedColumnWriter<'_>,
+    col: &Column,
+    defs: Option<&[i16]>,
+) -> io::Result<()> {
+    match &col.data {
+        ColumnData::Int(v) | ColumnData::Timestamp(v) | ColumnData::Duration(v) => {
+            let vals: Vec<i64> = (0..col.len())
+                .filter(|&r| col.is_valid(r))
+                .map(|r| v[r])
+                .collect();
+            col_writer
+                .typed::<Int64Type>()
+                .write_batch(&vals, defs, None)
+                .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
+        }
+        ColumnData::Decimal(v) => {
+            let vals: Vec<FixedLenByteArray> = (0..col.len())
+                .filter(|&r| col.is_valid(r))
+                .map(|r| FixedLenByteArray::from(v[r].to_be_bytes().to_vec()))
+                .collect();
+            col_writer
+                .typed::<FixedLenByteArrayType>()
+                .write_batch(&vals, defs, None)
+                .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
+        }
+        ColumnData::Float(v) => {
+            let vals: Vec<f64> = (0..col.len())
+                .filter(|&r| col.is_valid(r))
+                .map(|r| {
+                    let f = f64::from_bits(v[r]);
+                    if f == 0.0 { 0.0 } else { f }
+                })
+                .collect();
+            col_writer
+                .typed::<DoubleType>()
+                .write_batch(&vals, defs, None)
+                .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
+        }
+        ColumnData::Bool(v) => {
+            let vals: Vec<bool> = (0..col.len())
+                .filter(|&r| col.is_valid(r))
+                .map(|r| v[r] != 0)
+                .collect();
+            col_writer
+                .typed::<BoolType>()
+                .write_batch(&vals, defs, None)
+                .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
+        }
+        ColumnData::Text { .. } => {
+            let vals: Vec<ByteArray> = (0..col.len())
+                .filter(|&r| col.is_valid(r))
+                .map(|r| ByteArray::from(col.data.text_at(r).unwrap_or("")))
+                .collect();
+            col_writer
+                .typed::<ByteArrayType>()
+                .write_batch(&vals, defs, None)
+                .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
+        }
+        ColumnData::Bytes { .. } => {
+            let vals: Vec<ByteArray> = (0..col.len())
+                .filter(|&r| col.is_valid(r))
+                .map(|r| ByteArray::from(col.data.bytes_at(r).unwrap_or(&[]).to_vec()))
+                .collect();
+            col_writer
+                .typed::<ByteArrayType>()
+                .write_batch(&vals, defs, None)
+                .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
+        }
+        ColumnData::Date(v) => {
+            let vals: Vec<i32> = (0..col.len())
+                .filter(|&r| col.is_valid(r))
+                .map(|r| v[r])
+                .collect();
+            col_writer
+                .typed::<Int32Type>()
+                .write_batch(&vals, defs, None)
+                .map_err(|e| io::Error::other(format!("Parquet write failed: {e}")))?;
+        }
+    }
+    Ok(())
 }
 
 fn build_schema(fields: &[Field]) -> io::Result<TypePtr> {

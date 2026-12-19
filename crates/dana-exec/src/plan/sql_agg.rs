@@ -117,15 +117,45 @@ pub(crate) fn compile_summarize(
     Ok((body, Vec::new(), Vec::new(), Vec::new()))
 }
 
-pub(crate) fn compile_window(
-    g: &mut SqlGen,
-    in_ty: &TableTy,
-    out_ty: &TableTy,
-    j: usize,
-    parts: &[String],
-    orders: &[Order],
-    wins: &[(String, Win)],
-) -> Result<PostCompileOut, String> {
+struct WindowPostState {
+    has_rolling_mean: bool,
+    final_cols: Vec<String>,
+    sql_tys: Vec<ScalarTy>,
+    post_ops: Vec<WindowPostOp>,
+}
+
+impl WindowPostState {
+    fn new(has_rolling_mean: bool) -> Self {
+        Self {
+            has_rolling_mean,
+            final_cols: Vec::new(),
+            sql_tys: Vec::new(),
+            post_ops: Vec::new(),
+        }
+    }
+
+    fn record_passthrough(&mut self, col: String, ty: ScalarTy) {
+        if self.has_rolling_mean {
+            let sql_col = self.final_cols.len();
+            self.final_cols.push(col);
+            self.sql_tys.push(ty);
+            self.post_ops.push(WindowPostOp::PassThrough { sql_col });
+        }
+    }
+
+    fn record_rolling_mean(&mut self, sum_alias: String, cnt_alias: String) {
+        let sum_col = self.final_cols.len();
+        let count_col = sum_col + 1;
+        self.final_cols.push(sum_alias);
+        self.sql_tys.push(ScalarTy::optional(Base::Text));
+        self.final_cols.push(cnt_alias);
+        self.sql_tys.push(ScalarTy::required(Base::Int));
+        self.post_ops
+            .push(WindowPostOp::RollingMeanNumericText { sum_col, count_col });
+    }
+}
+
+fn build_partition_clause(g: &SqlGen, in_ty: &TableTy, parts: &[String]) -> Result<String, String> {
     let mut part_exprs = Vec::with_capacity(parts.len());
     for p in parts {
         let base = in_ty
@@ -136,30 +166,95 @@ pub(crate) fn compile_window(
             .ok_or_else(|| format!("missing window partition column '{p}'"))?;
         part_exprs.push(g.col_with_collate(p, base, None)?);
     }
-    let part_clause = if part_exprs.is_empty() {
-        String::new()
+    if part_exprs.is_empty() {
+        Ok(String::new())
     } else {
-        format!("PARTITION BY {} ", part_exprs.join(", "))
+        Ok(format!("PARTITION BY {} ", part_exprs.join(", ")))
+    }
+}
+
+fn compile_running_sum_sql(
+    g: &mut SqlGen,
+    e: &dana_core::ir::Expr,
+    part_clause: &str,
+    stable_ord: &str,
+) -> Result<String, String> {
+    let se = g.compile_expr(e)?;
+    let sum_arg = if e.ty.base == Base::Int {
+        format!("CAST(({se}) AS BIGINT)")
+    } else {
+        se
     };
+    let sum_over = format!(
+        "SUM({sum_arg}) OVER ({part_clause}ORDER BY {stable_ord} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+    );
+    Ok(match e.ty.base {
+        Base::Int => format!("CAST(COALESCE({sum_over}, 0) AS BIGINT)"),
+        Base::Decimal => format!("COALESCE({sum_over}, 0::numeric)"),
+        _ => format!("COALESCE({sum_over}, 0)"),
+    })
+}
+
+struct WindowClause<'a> {
+    part_clause: &'a str,
+    stable_ord: &'a str,
+}
+
+fn compile_rolling_mean_parts(
+    g: &mut SqlGen,
+    e: &dana_core::ir::Expr,
+    n: usize,
+    wi: usize,
+    clause: &WindowClause<'_>,
+    select_parts: &mut Vec<String>,
+    post: &mut WindowPostState,
+) -> Result<(), String> {
+    let mut frame = String::new();
+    if n == 1 {
+        frame.push_str("ROWS BETWEEN CURRENT ROW AND CURRENT ROW");
+    } else {
+        let _ = write!(frame, "ROWS BETWEEN {} PRECEDING AND CURRENT ROW", n - 1);
+    }
+    let se = g.compile_expr(e)?;
+    let sum_arg = if e.ty.base == Base::Int {
+        format!("CAST(({se}) AS BIGINT)")
+    } else {
+        se.clone()
+    };
+    let sum_alias = format!("\"__dana$rm_sum_{wi}\"");
+    let cnt_alias = format!("\"__dana$rm_cnt_{wi}\"");
+    let part_clause = clause.part_clause;
+    let stable_ord = clause.stable_ord;
+    select_parts.push(format!(
+        "CAST(SUM({sum_arg}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS TEXT) AS {sum_alias}"
+    ));
+    select_parts.push(format!(
+        "COUNT({se}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS {cnt_alias}"
+    ));
+    post.record_rolling_mean(sum_alias, cnt_alias);
+    Ok(())
+}
+
+pub(crate) fn compile_window(
+    g: &mut SqlGen,
+    in_ty: &TableTy,
+    out_ty: &TableTy,
+    j: usize,
+    parts: &[String],
+    orders: &[Order],
+    wins: &[(String, Win)],
+) -> Result<PostCompileOut, String> {
+    let part_clause = build_partition_clause(g, in_ty, parts)?;
     let peer_ord = g.format_orders(in_ty, orders)?.join(", ");
     let stable_ord = format!("{peer_ord}, {ORD_COL} ASC");
-
     let has_rolling_mean = wins.iter().any(|(_, w)| matches!(w, Win::RollingMean(..)));
-
     let mut select_parts = Vec::with_capacity(in_ty.fields.len() + wins.len() * 2 + 1);
-    let mut final_cols = Vec::new();
-    let mut sql_tys = Vec::new();
-    let mut post_ops = Vec::new();
+    let mut post = WindowPostState::new(has_rolling_mean);
 
     for f in &in_ty.fields {
         let q = quote_sql_ident(&f.name)?;
         select_parts.push(q.clone());
-        if has_rolling_mean {
-            let sql_idx = final_cols.len();
-            final_cols.push(q);
-            sql_tys.push(f.ty);
-            post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-        }
+        post.record_passthrough(q, f.ty);
     }
 
     for (wi, (w_name, w)) in wins.iter().enumerate() {
@@ -170,102 +265,39 @@ pub(crate) fn compile_window(
                 select_parts.push(format!(
                     "ROW_NUMBER() OVER ({part_clause}ORDER BY {stable_ord}) AS {q}"
                 ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
+                post.record_passthrough(q, out_field_ty);
             }
             Win::Rank => {
                 select_parts.push(format!(
                     "RANK() OVER ({part_clause}ORDER BY {peer_ord}) AS {q}"
                 ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
+                post.record_passthrough(q, out_field_ty);
             }
             Win::Lag(e) => {
                 let se = g.compile_expr(e)?;
                 select_parts.push(format!(
                     "LAG(({se}), 1) OVER ({part_clause}ORDER BY {stable_ord}) AS {q}"
                 ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
+                post.record_passthrough(q, out_field_ty);
             }
             Win::Lead(e) => {
                 let se = g.compile_expr(e)?;
                 select_parts.push(format!(
                     "LEAD(({se}), 1) OVER ({part_clause}ORDER BY {stable_ord}) AS {q}"
                 ));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
+                post.record_passthrough(q, out_field_ty);
             }
             Win::RunningSum(e) => {
-                let se = g.compile_expr(e)?;
-                let sum_arg = if e.ty.base == Base::Int {
-                    format!("CAST(({se}) AS BIGINT)")
-                } else {
-                    se
-                };
-                let sum_over = format!(
-                    "SUM({sum_arg}) OVER ({part_clause}ORDER BY {stable_ord} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
-                );
-                let expr_sql = match e.ty.base {
-                    Base::Int => format!("CAST(COALESCE({sum_over}, 0) AS BIGINT)"),
-                    Base::Decimal => format!("COALESCE({sum_over}, 0::numeric)"),
-                    _ => format!("COALESCE({sum_over}, 0)"),
-                };
+                let expr_sql = compile_running_sum_sql(g, e, &part_clause, &stable_ord)?;
                 select_parts.push(format!("{expr_sql} AS {q}"));
-                if has_rolling_mean {
-                    let sql_idx = final_cols.len();
-                    final_cols.push(q);
-                    sql_tys.push(out_field_ty);
-                    post_ops.push(WindowPostOp::PassThrough { sql_col: sql_idx });
-                }
+                post.record_passthrough(q, out_field_ty);
             }
             Win::RollingMean(e, n) => {
-                let mut frame = String::new();
-                if *n == 1 {
-                    frame.push_str("ROWS BETWEEN CURRENT ROW AND CURRENT ROW");
-                } else {
-                    let _ = write!(frame, "ROWS BETWEEN {} PRECEDING AND CURRENT ROW", n - 1);
-                }
-                let se = g.compile_expr(e)?;
-                let sum_arg = if e.ty.base == Base::Int {
-                    format!("CAST(({se}) AS BIGINT)")
-                } else {
-                    se.clone()
+                let clause = WindowClause {
+                    part_clause: &part_clause,
+                    stable_ord: &stable_ord,
                 };
-                let sum_alias = format!("\"__dana$rm_sum_{wi}\"");
-                let cnt_alias = format!("\"__dana$rm_cnt_{wi}\"");
-                let sum_col_idx = final_cols.len();
-                let count_col_idx = sum_col_idx + 1;
-                select_parts.push(format!(
-                    "CAST(SUM({sum_arg}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS TEXT) AS {sum_alias}"
-                ));
-                select_parts.push(format!(
-                    "COUNT({se}) OVER ({part_clause}ORDER BY {stable_ord} {frame}) AS {cnt_alias}"
-                ));
-                final_cols.push(sum_alias);
-                sql_tys.push(ScalarTy::optional(Base::Text));
-                final_cols.push(cnt_alias);
-                sql_tys.push(ScalarTy::required(Base::Int));
-                post_ops.push(WindowPostOp::RollingMeanNumericText {
-                    sum_col: sum_col_idx,
-                    count_col: count_col_idx,
-                });
+                compile_rolling_mean_parts(g, e, *n, wi, &clause, &mut select_parts, &mut post)?;
             }
         }
     }
@@ -273,5 +305,5 @@ pub(crate) fn compile_window(
     select_parts.push(ORD_COL.to_owned());
     let from_clause = SqlGen::cte_name(j);
     let body = format!("SELECT {} FROM {from_clause}", select_parts.join(", "));
-    Ok((body, final_cols, sql_tys, post_ops))
+    Ok((body, post.final_cols, post.sql_tys, post.post_ops))
 }

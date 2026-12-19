@@ -232,215 +232,240 @@ pub fn parse_dry_run_args(rest: &[String]) -> Result<DryRunConfig, String> {
     Ok(DryRunConfig { run, preview })
 }
 
+fn has_flag(rest: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    rest.iter().any(|a| a == flag || a.starts_with(&prefix))
+}
+
+fn next_flag_val<'a>(
+    rest: &'a [String],
+    i: &mut usize,
+    missing_msg: &str,
+) -> Result<&'a String, String> {
+    *i += 1;
+    rest.get(*i).ok_or_else(|| missing_msg.to_owned())
+}
+
+fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate {flag} flag"));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+struct ParsedExecArgs {
+    policy_paths: Vec<PathBuf>,
+    lock_path: Option<PathBuf>,
+    root: Option<PathBuf>,
+    db_bindings: BTreeMap<String, String>,
+    secret_files: BTreeMap<String, PathBuf>,
+    params: BTreeMap<String, String>,
+    allow_export: bool,
+    preview: PreviewMode,
+    parquet_compression: ParquetCompression,
+    max_memory_bytes: Option<usize>,
+    ledger: Option<PathBuf>,
+    resume_run_id: Option<String>,
+    idempotency_key: Option<String>,
+    expected_policy_sha256: Option<String>,
+    expected_lock_sha256: Option<String>,
+    input_manifest: Option<PathBuf>,
+    file: Option<PathBuf>,
+}
+
+impl Default for ParsedExecArgs {
+    fn default() -> Self {
+        Self {
+            policy_paths: Vec::new(),
+            lock_path: None,
+            root: None,
+            db_bindings: BTreeMap::new(),
+            secret_files: BTreeMap::new(),
+            params: BTreeMap::new(),
+            allow_export: false,
+            preview: PreviewMode::Strict,
+            parquet_compression: ParquetCompression::Zstd,
+            max_memory_bytes: None,
+            ledger: None,
+            resume_run_id: None,
+            idempotency_key: None,
+            expected_policy_sha256: None,
+            expected_lock_sha256: None,
+            input_manifest: None,
+            file: None,
+        }
+    }
+}
+
 fn parse_exec_args(
     rest: &[String],
     allow_write_flags: bool,
     cmd: &str,
 ) -> Result<(RunConfig, PreviewMode), String> {
-    let mut policy_paths: Vec<PathBuf> = Vec::new();
-    let mut lock_path: Option<PathBuf> = None;
-    let mut root: Option<PathBuf> = None;
-    let mut db_bindings: BTreeMap<String, String> = BTreeMap::new();
-    let mut secret_files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut params: BTreeMap<String, String> = BTreeMap::new();
-    let mut allow_export = false;
-    let mut preview = PreviewMode::Strict;
-    let mut parquet_compression = ParquetCompression::Zstd;
-    let mut max_memory_bytes: Option<usize> = None;
-    let mut ledger: Option<PathBuf> = None;
-    let mut resume_run_id: Option<String> = None;
-    let mut idempotency_key: Option<String> = None;
-    let mut expected_policy_sha256: Option<String> = None;
-    let mut expected_lock_sha256: Option<String> = None;
-    let mut input_manifest: Option<PathBuf> = None;
-    let mut file: Option<PathBuf> = None;
-
+    let mut parsed = ParsedExecArgs::default();
     let mut i = 0;
     while i < rest.len() {
-        match rest[i].as_str() {
-            "--policy" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --policy".to_owned())?;
-                policy_paths.push(PathBuf::from(val));
-            }
-            "--lock" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --lock".to_owned())?;
-                if lock_path.is_some() {
-                    return Err("duplicate --lock flag".into());
-                }
-                lock_path = Some(PathBuf::from(val));
-            }
-            "--root" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --root".to_owned())?;
-                if root.is_some() {
-                    return Err("duplicate --root flag".into());
-                }
-                root = Some(PathBuf::from(val));
-            }
-            "--db" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing NAME=PATH_OR_URI after --db".to_owned())?;
-                let (name, spec) = parse_kv_str(val, "--db")?;
-                if db_bindings.insert(name.clone(), spec).is_some() {
-                    return Err(format!(
-                        "duplicate --db binding for '{}'",
-                        scrub_cli_token(&name)
-                    ));
-                }
-            }
-            "--secret-file" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing KEY=PATH after --secret-file".to_owned())?;
-                let (key, path) = parse_kv_pair(val, "--secret-file")?;
-                if secret_files.insert(key.clone(), path).is_some() {
-                    return Err(format!(
-                        "duplicate --secret-file binding for '{}'",
-                        scrub_cli_token(&key)
-                    ));
-                }
-            }
-            "--param" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing NAME=VALUE after --param".to_owned())?;
-                let (name, value) = parse_param_kv(val)?;
-                if params.insert(name.clone(), value).is_some() {
-                    return Err(format!(
-                        "duplicate --param binding for '{}'",
-                        scrub_cli_token(&name)
-                    ));
-                }
-            }
-            "--allow-export" if allow_write_flags => {
-                allow_export = true;
-            }
-            "--allow-preview" if !allow_write_flags => {
-                preview = PreviewMode::AllowPreview;
-            }
-            "--parquet-compression" if allow_write_flags => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing codec after --parquet-compression".to_owned())?;
-                parquet_compression = ParquetCompression::parse_cli(val)?;
-            }
-            "--max-memory-mb" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing MiB integer after --max-memory-mb".to_owned())?;
-                if max_memory_bytes.is_some() {
-                    return Err("duplicate --max-memory-mb flag".into());
-                }
-                max_memory_bytes = Some(parse_max_memory_mb(val, "--max-memory-mb")?);
-            }
-            "--ledger" if allow_write_flags => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --ledger".to_owned())?;
-                if ledger.is_some() {
-                    return Err("duplicate --ledger flag".into());
-                }
-                ledger = Some(PathBuf::from(val));
-            }
-            "--resume" if allow_write_flags => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing RUN_ID after --resume".to_owned())?;
-                if resume_run_id.is_some() {
-                    return Err("duplicate --resume flag".into());
-                }
-                if !is_valid_run_id(val) {
-                    return Err("invalid --resume RUN_ID: expected 32 lowercase hex digits".into());
-                }
-                resume_run_id = Some(val.clone());
-            }
-            "--idempotency-key" if allow_write_flags => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing KEY after --idempotency-key".to_owned())?;
-                if idempotency_key.is_some() {
-                    return Err("duplicate --idempotency-key flag".into());
-                }
-                validate_idempotency_key(val)?;
-                idempotency_key = Some(val.clone());
-            }
-            "--expected-policy-sha256" if allow_write_flags => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing HEX after --expected-policy-sha256".to_owned())?;
-                if expected_policy_sha256.is_some() {
-                    return Err("duplicate --expected-policy-sha256 flag".into());
-                }
-                if !is_valid_digest_hex(val) {
-                    return Err(
-                        "invalid --expected-policy-sha256: expected 64 lowercase hex digits".into(),
-                    );
-                }
-                expected_policy_sha256 = Some(val.clone());
-            }
-            "--expected-lock-sha256" if allow_write_flags => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing HEX after --expected-lock-sha256".to_owned())?;
-                if expected_lock_sha256.is_some() {
-                    return Err("duplicate --expected-lock-sha256 flag".into());
-                }
-                if !is_valid_digest_hex(val) {
-                    return Err(
-                        "invalid --expected-lock-sha256: expected 64 lowercase hex digits".into(),
-                    );
-                }
-                expected_lock_sha256 = Some(val.clone());
-            }
-            "--input-manifest" if allow_write_flags => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --input-manifest".to_owned())?;
-                if input_manifest.is_some() {
-                    return Err("duplicate --input-manifest flag".into());
-                }
-                input_manifest = Some(PathBuf::from(val));
-            }
-            arg if arg.starts_with('-') => {
+        parse_exec_token(&mut parsed, rest, &mut i, allow_write_flags, cmd)?;
+        i += 1;
+    }
+    finalize_exec_args(parsed, allow_write_flags)
+}
+
+fn parse_exec_token(
+    p: &mut ParsedExecArgs,
+    rest: &[String],
+    i: &mut usize,
+    allow_write_flags: bool,
+    cmd: &str,
+) -> Result<(), String> {
+    match rest[*i].as_str() {
+        "--policy" => {
+            let val = next_flag_val(rest, i, "missing path after --policy")?;
+            p.policy_paths.push(PathBuf::from(val));
+        }
+        "--lock" => {
+            let val = next_flag_val(rest, i, "missing path after --lock")?;
+            set_once(&mut p.lock_path, PathBuf::from(val), "--lock")?;
+        }
+        "--root" => {
+            let val = next_flag_val(rest, i, "missing path after --root")?;
+            set_once(&mut p.root, PathBuf::from(val), "--root")?;
+        }
+        "--db" => {
+            let val = next_flag_val(rest, i, "missing NAME=PATH_OR_URI after --db")?;
+            let (name, spec) = parse_kv_str(val, "--db")?;
+            if p.db_bindings.insert(name.clone(), spec).is_some() {
                 return Err(format!(
-                    "unknown flag '{}' for dana {cmd}",
+                    "duplicate --db binding for '{}'",
+                    scrub_cli_token(&name)
+                ));
+            }
+        }
+        "--secret-file" => {
+            let val = next_flag_val(rest, i, "missing KEY=PATH after --secret-file")?;
+            let (key, path) = parse_kv_pair(val, "--secret-file")?;
+            if p.secret_files.insert(key.clone(), path).is_some() {
+                return Err(format!(
+                    "duplicate --secret-file binding for '{}'",
+                    scrub_cli_token(&key)
+                ));
+            }
+        }
+        "--param" => {
+            let val = next_flag_val(rest, i, "missing NAME=VALUE after --param")?;
+            let (name, value) = parse_param_kv(val)?;
+            if p.params.insert(name.clone(), value).is_some() {
+                return Err(format!(
+                    "duplicate --param binding for '{}'",
+                    scrub_cli_token(&name)
+                ));
+            }
+        }
+        "--allow-export" if allow_write_flags => p.allow_export = true,
+        "--allow-preview" if !allow_write_flags => p.preview = PreviewMode::AllowPreview,
+        "--max-memory-mb" => {
+            let val = next_flag_val(rest, i, "missing MiB integer after --max-memory-mb")?;
+            if p.max_memory_bytes.is_some() {
+                return Err("duplicate --max-memory-mb flag".into());
+            }
+            p.max_memory_bytes = Some(parse_max_memory_mb(val, "--max-memory-mb")?);
+        }
+        flag if allow_write_flags && parse_write_only_flag(p, flag, rest, i)? => {}
+        arg if arg.starts_with('-') => {
+            return Err(format!(
+                "unknown flag '{}' for dana {cmd}",
+                scrub_cli_token(arg)
+            ));
+        }
+        arg => {
+            if p.file.is_some() {
+                return Err(format!(
+                    "unexpected extra argument '{}'",
                     scrub_cli_token(arg)
                 ));
             }
-            arg => {
-                if file.is_some() {
-                    return Err(format!(
-                        "unexpected extra argument '{}'",
-                        scrub_cli_token(arg)
-                    ));
-                }
-                file = Some(PathBuf::from(arg));
-            }
+            p.file = Some(PathBuf::from(arg));
         }
-        i += 1;
     }
+    Ok(())
+}
 
-    let file = file.ok_or_else(|| {
+fn parse_write_only_flag(
+    p: &mut ParsedExecArgs,
+    flag: &str,
+    rest: &[String],
+    i: &mut usize,
+) -> Result<bool, String> {
+    match flag {
+        "--parquet-compression" => {
+            let val = next_flag_val(rest, i, "missing codec after --parquet-compression")?;
+            p.parquet_compression = ParquetCompression::parse_cli(val)?;
+        }
+        "--ledger" => {
+            let val = next_flag_val(rest, i, "missing path after --ledger")?;
+            set_once(&mut p.ledger, PathBuf::from(val), "--ledger")?;
+        }
+        "--resume" => {
+            let val = next_flag_val(rest, i, "missing RUN_ID after --resume")?;
+            if p.resume_run_id.is_some() {
+                return Err("duplicate --resume flag".into());
+            }
+            if !is_valid_run_id(val) {
+                return Err("invalid --resume RUN_ID: expected 32 lowercase hex digits".into());
+            }
+            p.resume_run_id = Some(val.clone());
+        }
+        "--idempotency-key" => {
+            let val = next_flag_val(rest, i, "missing KEY after --idempotency-key")?;
+            if p.idempotency_key.is_some() {
+                return Err("duplicate --idempotency-key flag".into());
+            }
+            validate_idempotency_key(val)?;
+            p.idempotency_key = Some(val.clone());
+        }
+        "--expected-policy-sha256" => {
+            let val = next_flag_val(rest, i, "missing HEX after --expected-policy-sha256")?;
+            if p.expected_policy_sha256.is_some() {
+                return Err("duplicate --expected-policy-sha256 flag".into());
+            }
+            if !is_valid_digest_hex(val) {
+                return Err(
+                    "invalid --expected-policy-sha256: expected 64 lowercase hex digits".into(),
+                );
+            }
+            p.expected_policy_sha256 = Some(val.clone());
+        }
+        "--expected-lock-sha256" => {
+            let val = next_flag_val(rest, i, "missing HEX after --expected-lock-sha256")?;
+            if p.expected_lock_sha256.is_some() {
+                return Err("duplicate --expected-lock-sha256 flag".into());
+            }
+            if !is_valid_digest_hex(val) {
+                return Err(
+                    "invalid --expected-lock-sha256: expected 64 lowercase hex digits".into(),
+                );
+            }
+            p.expected_lock_sha256 = Some(val.clone());
+        }
+        "--input-manifest" => {
+            let val = next_flag_val(rest, i, "missing path after --input-manifest")?;
+            set_once(
+                &mut p.input_manifest,
+                PathBuf::from(val),
+                "--input-manifest",
+            )?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn finalize_exec_args(
+    p: ParsedExecArgs,
+    allow_write_flags: bool,
+) -> Result<(RunConfig, PreviewMode), String> {
+    let file = p.file.ok_or_else(|| {
         if allow_write_flags {
             "usage: dana run [--policy PATH]... [--lock PATH] [--root DIR] [--db NAME=PATH_OR_URI]... [--secret-file KEY=PATH]... [--param NAME=VALUE]... [--allow-export] [--max-memory-mb N] [--ledger PATH] [--resume RUN_ID] [--idempotency-key KEY] [--expected-policy-sha256 HEX] [--expected-lock-sha256 HEX] [--input-manifest PATH] [--parquet-compression zstd|gzip|uncompressed] FILE".to_owned()
         } else {
@@ -448,11 +473,11 @@ fn parse_exec_args(
         }
     })?;
 
-    if resume_run_id.is_some() && idempotency_key.is_some() {
+    if p.resume_run_id.is_some() && p.idempotency_key.is_some() {
         return Err("--resume and --idempotency-key cannot be combined".into());
     }
 
-    let (all_policy_paths, eff_lock_path) = effective_metadata_paths(&policy_paths, lock_path)?;
+    let (all_policy_paths, eff_lock_path) = effective_metadata_paths(&p.policy_paths, p.lock_path)?;
     let mut policy_snapshots: Vec<Vec<u8>> = Vec::new();
     let mut lock_raw_sha256: Option<String> = None;
     let (maybe_policy, lock) = read_host_policy_and_lock(
@@ -469,10 +494,10 @@ fn parse_exec_args(
     let policy = maybe_policy.unwrap_or_default();
     let policy_sha256 = Some(hash_policy_raw_snapshots(&policy_snapshots));
 
-    let root = effective_root(root)?;
-    let max_memory_bytes = effective_max_memory_bytes(max_memory_bytes)?;
+    let root = effective_root(p.root)?;
+    let max_memory_bytes = effective_max_memory_bytes(p.max_memory_bytes)?;
     let ledger = if allow_write_flags {
-        effective_ledger_path(ledger)?
+        effective_ledger_path(p.ledger)?
     } else {
         None
     };
@@ -483,24 +508,24 @@ fn parse_exec_args(
             policy,
             lock,
             root,
-            db_bindings,
-            secret_files,
-            params,
-            allow_export,
-            parquet_compression,
+            db_bindings: p.db_bindings,
+            secret_files: p.secret_files,
+            params: p.params,
+            allow_export: p.allow_export,
+            parquet_compression: p.parquet_compression,
             max_memory_bytes,
             durability: DurabilityConfig {
                 ledger,
-                resume_run_id,
-                idempotency_key,
-                expected_policy_sha256,
-                expected_lock_sha256,
-                input_manifest,
+                resume_run_id: p.resume_run_id,
+                idempotency_key: p.idempotency_key,
+                expected_policy_sha256: p.expected_policy_sha256,
+                expected_lock_sha256: p.expected_lock_sha256,
+                input_manifest: p.input_manifest,
                 policy_sha256,
                 lock_sha256: lock_raw_sha256,
             },
         },
-        preview,
+        p.preview,
     ))
 }
 
@@ -588,23 +613,13 @@ fn parse_source_args_inner(
     cmd: &str,
     allow_explain_flags: bool,
 ) -> Result<ExplainArgs, String> {
-    if rest
-        .iter()
-        .any(|a| a == "--allow-export" || a.starts_with("--allow-export="))
-    {
+    if has_flag(rest, "--allow-export") {
         return Err("--allow-export is only accepted by 'dana run'".into());
     }
-    if rest
-        .iter()
-        .any(|a| a == "--allow-preview" || a.starts_with("--allow-preview="))
-    {
+    if has_flag(rest, "--allow-preview") {
         return Err("--allow-preview is only accepted by 'dana dry-run'".into());
     }
-    if !allow_explain_flags
-        && rest
-            .iter()
-            .any(|a| a == "--show-constants" || a.starts_with("--show-constants="))
-    {
+    if !allow_explain_flags && has_flag(rest, "--show-constants") {
         return Err("--show-constants is only accepted by 'dana explain'".into());
     }
     let mut policy_paths: Vec<PathBuf> = Vec::new();
@@ -617,27 +632,15 @@ fn parse_source_args_inner(
     while i < rest.len() {
         match rest[i].as_str() {
             "--policy" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --policy".to_owned())?;
+                let val = next_flag_val(rest, &mut i, "missing path after --policy")?;
                 policy_paths.push(PathBuf::from(val));
             }
             "--lock" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --lock".to_owned())?;
-                if lock_path.is_some() {
-                    return Err("duplicate --lock flag".into());
-                }
-                lock_path = Some(PathBuf::from(val));
+                let val = next_flag_val(rest, &mut i, "missing path after --lock")?;
+                set_once(&mut lock_path, PathBuf::from(val), "--lock")?;
             }
             "--param" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing NAME=VALUE after --param".to_owned())?;
+                let val = next_flag_val(rest, &mut i, "missing NAME=VALUE after --param")?;
                 let (name, value) = parse_param_kv(val)?;
                 if params.insert(name.clone(), value).is_some() {
                     return Err(format!(
@@ -646,12 +649,8 @@ fn parse_source_args_inner(
                     ));
                 }
             }
-            "--json" if allow_explain_flags => {
-                json = true;
-            }
-            "--show-constants" if allow_explain_flags => {
-                constants = ExplainConstants::Concrete;
-            }
+            "--json" if allow_explain_flags => json = true,
+            "--show-constants" if allow_explain_flags => constants = ExplainConstants::Concrete,
             arg if arg.starts_with('-') => {
                 return Err(format!(
                     "unknown flag '{}' for dana {cmd}",

@@ -271,84 +271,131 @@ impl Parser {
         Ok(expr)
     }
 
+    fn parse_typed_lit(
+        &mut self,
+        base: Base,
+        start: crate::frontend::Span,
+    ) -> Result<Expr, Diagnostic> {
+        self.advance();
+        self.expect(&TokenKind::LParen, "'('")?;
+        let (s, _) = self.expect_str()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        Ok(Expr {
+            kind: ExprKind::Lit(Lit::Typed(base, s)),
+            span: start.join(end),
+        })
+    }
+
+    fn parse_interpolation(
+        &mut self,
+        prefix: String,
+        start: crate::frontend::Span,
+    ) -> Result<Expr, Diagnostic> {
+        self.advance();
+        let mut parts = Vec::new();
+        let mut e = self.parse_expr()?;
+        loop {
+            match self.cur().kind.clone() {
+                TokenKind::Middle(seg) => {
+                    self.advance();
+                    parts.push((e, seg));
+                    e = self.parse_expr()?;
+                }
+                TokenKind::Finish(tail) => {
+                    let end = self.advance().span;
+                    parts.push((e, tail));
+                    return Ok(Expr {
+                        kind: ExprKind::Interpolate(prefix, parts),
+                        span: start.join(end),
+                    });
+                }
+                _ => return Err(self.err("expected string interpolation continuation")),
+            }
+        }
+    }
+
+    fn parse_unary_builtin(&mut self, start: crate::frontend::Span) -> Result<Expr, Diagnostic> {
+        let kind = self.advance().kind;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let e = self.parse_expr()?;
+        let end = self.expect(&TokenKind::RParen, "')'")?.span;
+        let expr_kind = match kind {
+            TokenKind::Coarsen => ExprKind::Coarsen(Box::new(e)),
+            TokenKind::ValidateToken => ExprKind::ValidateToken(Box::new(e)),
+            TokenKind::ToDecimal => ExprKind::ToDecimal(Box::new(e)),
+            TokenKind::ToInt => ExprKind::ToInt(Box::new(e)),
+            TokenKind::ToFloat => ExprKind::ToFloat(Box::new(e)),
+            TokenKind::TryParseInt => ExprKind::TryParse(Base::Int, Box::new(e)),
+            TokenKind::TryParseDecimal => ExprKind::TryParse(Base::Decimal, Box::new(e)),
+            TokenKind::TryParseFloat => ExprKind::TryParse(Base::Float, Box::new(e)),
+            TokenKind::TryParseBool => ExprKind::TryParse(Base::Bool, Box::new(e)),
+            TokenKind::TryParseDate => ExprKind::TryParse(Base::Date, Box::new(e)),
+            _ => ExprKind::TryParse(Base::Timestamp, Box::new(e)),
+        };
+        Ok(Expr {
+            kind: expr_kind,
+            span: start.join(end),
+        })
+    }
+
+    fn parse_var_or_call(
+        &mut self,
+        name: String,
+        start: crate::frontend::Span,
+    ) -> Result<Expr, Diagnostic> {
+        self.advance();
+        if !self.eat(&TokenKind::LParen) {
+            return Ok(Expr {
+                kind: ExprKind::Var(name),
+                span: start,
+            });
+        }
+        let mut args = Vec::new();
+        if !self.eat(&TokenKind::RParen) {
+            args.push(self.parse_expr()?);
+            while self.eat(&TokenKind::Comma) {
+                args.push(self.parse_expr()?);
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+        }
+        let end = self.tokens[self.pos - 1].span;
+        Ok(Expr {
+            kind: ExprKind::Call(name, args),
+            span: start.join(end),
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
         let tok = self.cur().clone();
         match tok.kind {
-            TokenKind::Zero => {
+            TokenKind::Zero
+            | TokenKind::Pos(_)
+            | TokenKind::Dec(_)
+            | TokenKind::Real(_)
+            | TokenKind::Str(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::NoneKw => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Int("0".into())),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Pos(raw) => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Int(raw)),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Dec(raw) => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Decimal(raw)),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Real(raw) => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Float(raw)),
-                    span: tok.span,
-                })
-            }
-            TokenKind::Str(s) => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Str(s)),
-                    span: tok.span,
-                })
-            }
-            TokenKind::True => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Bool(true)),
-                    span: tok.span,
-                })
-            }
-            TokenKind::False => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Bool(false)),
-                    span: tok.span,
-                })
-            }
-            TokenKind::NoneKw => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Lit(Lit::None),
-                    span: tok.span,
-                })
-            }
-            TokenKind::TyDate
-            | TokenKind::TyTimestamp
-            | TokenKind::TyDuration
-            | TokenKind::TyBytes => {
-                let base = match tok.kind {
-                    TokenKind::TyDate => Base::Date,
-                    TokenKind::TyTimestamp => Base::Timestamp,
-                    TokenKind::TyDuration => Base::Duration,
-                    _ => Base::Bytes,
+                let lit = match tok.kind {
+                    TokenKind::Zero => Lit::Int("0".into()),
+                    TokenKind::Pos(raw) => Lit::Int(raw),
+                    TokenKind::Dec(raw) => Lit::Decimal(raw),
+                    TokenKind::Real(raw) => Lit::Float(raw),
+                    TokenKind::Str(s) => Lit::Str(s),
+                    TokenKind::True => Lit::Bool(true),
+                    TokenKind::False => Lit::Bool(false),
+                    _ => Lit::None,
                 };
-                self.advance();
-                self.expect(&TokenKind::LParen, "'('")?;
-                let (s, _) = self.expect_str()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
                 Ok(Expr {
-                    kind: ExprKind::Lit(Lit::Typed(base, s)),
-                    span: tok.span.join(end),
+                    kind: ExprKind::Lit(lit),
+                    span: tok.span,
                 })
             }
+            TokenKind::TyDate => self.parse_typed_lit(Base::Date, tok.span),
+            TokenKind::TyTimestamp => self.parse_typed_lit(Base::Timestamp, tok.span),
+            TokenKind::TyDuration => self.parse_typed_lit(Base::Duration, tok.span),
+            TokenKind::TyBytes => self.parse_typed_lit(Base::Bytes, tok.span),
             TokenKind::Dot => {
                 let col = self.parse_col()?;
                 Ok(Expr {
@@ -366,29 +413,7 @@ impl Parser {
                 })
             }
             TokenKind::If => self.parse_if(),
-            TokenKind::Start(prefix) => {
-                self.advance();
-                let mut parts = Vec::new();
-                let mut e = self.parse_expr()?;
-                loop {
-                    match self.cur().kind.clone() {
-                        TokenKind::Middle(seg) => {
-                            self.advance();
-                            parts.push((e, seg));
-                            e = self.parse_expr()?;
-                        }
-                        TokenKind::Finish(tail) => {
-                            let end = self.advance().span;
-                            parts.push((e, tail));
-                            return Ok(Expr {
-                                kind: ExprKind::Interpolate(prefix, parts),
-                                span: tok.span.join(end),
-                            });
-                        }
-                        _ => return Err(self.err("expected string interpolation continuation")),
-                    }
-                }
-            }
+            TokenKind::Start(prefix) => self.parse_interpolation(prefix, tok.span),
             TokenKind::Bucket => {
                 self.advance();
                 self.expect(&TokenKind::LParen, "'('")?;
@@ -423,52 +448,8 @@ impl Parser {
             | TokenKind::TryParseFloat
             | TokenKind::TryParseBool
             | TokenKind::TryParseDate
-            | TokenKind::TryParseTimestamp => {
-                let kind = self.advance().kind;
-                self.expect(&TokenKind::LParen, "'('")?;
-                let e = self.parse_expr()?;
-                let end = self.expect(&TokenKind::RParen, "')'")?.span;
-                let expr_kind = match kind {
-                    TokenKind::Coarsen => ExprKind::Coarsen(Box::new(e)),
-                    TokenKind::ValidateToken => ExprKind::ValidateToken(Box::new(e)),
-                    TokenKind::ToDecimal => ExprKind::ToDecimal(Box::new(e)),
-                    TokenKind::ToInt => ExprKind::ToInt(Box::new(e)),
-                    TokenKind::ToFloat => ExprKind::ToFloat(Box::new(e)),
-                    TokenKind::TryParseInt => ExprKind::TryParse(Base::Int, Box::new(e)),
-                    TokenKind::TryParseDecimal => ExprKind::TryParse(Base::Decimal, Box::new(e)),
-                    TokenKind::TryParseFloat => ExprKind::TryParse(Base::Float, Box::new(e)),
-                    TokenKind::TryParseBool => ExprKind::TryParse(Base::Bool, Box::new(e)),
-                    TokenKind::TryParseDate => ExprKind::TryParse(Base::Date, Box::new(e)),
-                    _ => ExprKind::TryParse(Base::Timestamp, Box::new(e)),
-                };
-                Ok(Expr {
-                    kind: expr_kind,
-                    span: tok.span.join(end),
-                })
-            }
-            _ if tok.kind.is_var_name() => {
-                self.advance();
-                if self.eat(&TokenKind::LParen) {
-                    let mut args = Vec::new();
-                    if !self.eat(&TokenKind::RParen) {
-                        args.push(self.parse_expr()?);
-                        while self.eat(&TokenKind::Comma) {
-                            args.push(self.parse_expr()?);
-                        }
-                        self.expect(&TokenKind::RParen, "')'")?;
-                    }
-                    let end = self.tokens[self.pos - 1].span;
-                    Ok(Expr {
-                        kind: ExprKind::Call(tok.lexeme, args),
-                        span: tok.span.join(end),
-                    })
-                } else {
-                    Ok(Expr {
-                        kind: ExprKind::Var(tok.lexeme),
-                        span: tok.span,
-                    })
-                }
-            }
+            | TokenKind::TryParseTimestamp => self.parse_unary_builtin(tok.span),
+            _ if tok.kind.is_var_name() => self.parse_var_or_call(tok.lexeme, tok.span),
             _ => Err(self.err("expected expression")),
         }
     }

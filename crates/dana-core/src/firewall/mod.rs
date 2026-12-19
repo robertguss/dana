@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 pub const MIN_LITERAL_SECRET_LEN: usize = 12;
 
+const _: () = {
+    assert!(MIN_LITERAL_SECRET_LEN >= 8);
+};
+
 #[derive(Debug)]
 pub struct FirewallRules<S: AsRef<[u8]> = Vec<u8>> {
     host_paths: Vec<String>,

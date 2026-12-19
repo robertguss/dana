@@ -110,86 +110,13 @@ pub fn generate_scenario(seed: u64, forced_family: Option<PipelineFamily>) -> Sc
         _ => PipelineFamily::RejectionBoundary,
     });
 
-    let num_dims = 2 + rng.gen_range(4);
-    let mut dims = Vec::with_capacity(num_dims);
-    for i in 0..num_dims {
-        dims.push(DimRow {
-            dept_id: (i as i64) + 1,
-            dept: DEPT_NAMES[i % DEPT_NAMES.len()].to_owned(),
-            tier: rng.gen_i64_range(1, 5),
-        });
-    }
-
+    let dims = generate_dims(&mut rng);
     let min_group_size = (5 + rng.gen_range(3)) as u64;
-    let mut facts = Vec::new();
-    let mut next_row_id = 1i64;
-    let mut next_person_id = 100i64;
-
-    if family == PipelineFamily::JoinAggSuppressWindow {
-        let mut group_targets: Vec<usize> = Vec::with_capacity(num_dims);
-        for d in 0..num_dims {
-            let k = min_group_size as usize;
-            let people_in_dept = match d {
-                0 => k + 1,
-                1 => k.saturating_sub(1).max(1),
-                2 => k,
-                _ => match rng.gen_range(4) {
-                    0 => k.saturating_sub(1).max(1),
-                    1 => k,
-                    2 => k + 2,
-                    _ => 1,
-                },
-            };
-            group_targets.push(people_in_dept);
-        }
-        for (d, &people_count) in group_targets.iter().enumerate() {
-            let dept_id = (d as i64) + 1;
-            for _ in 0..people_count {
-                let person_id = next_person_id;
-                next_person_id += 1;
-                let reps = 1 + rng.gen_range(2);
-                for _ in 0..reps {
-                    facts.push(make_fact_row(
-                        &mut rng,
-                        next_row_id,
-                        person_id,
-                        dept_id,
-                        false,
-                    ));
-                    next_row_id += 1;
-                }
-            }
-        }
-        if rng.gen_bool(1, 3) {
-            facts.push(make_fact_row(
-                &mut rng,
-                next_row_id,
-                next_person_id,
-                999,
-                false,
-            ));
-        }
-        rng.shuffle(&mut facts);
+    let facts = if family == PipelineFamily::JoinAggSuppressWindow {
+        generate_join_agg_facts(&mut rng, dims.len(), min_group_size)
     } else {
-        let num_facts = 6 + rng.gen_range(20);
-        for _ in 0..num_facts {
-            let dept_id = if rng.gen_bool(1, 4) {
-                999
-            } else {
-                (rng.gen_range(num_dims) as i64) + 1
-            };
-            let person_id = 100 + (rng.gen_range(8) as i64);
-            let bad_csv = family == PipelineFamily::RegulatedQuarantine && rng.gen_bool(1, 4);
-            facts.push(make_fact_row(
-                &mut rng,
-                next_row_id,
-                person_id,
-                dept_id,
-                bad_csv,
-            ));
-            next_row_id += 1;
-        }
-    }
+        generate_general_facts(&mut rng, dims.len(), family)
+    };
 
     let suppress = if family == PipelineFamily::JoinAggSuppressWindow {
         match rng.gen_range(4) {
@@ -207,13 +134,11 @@ pub fn generate_scenario(seed: u64, forced_family: Option<PipelineFamily>) -> Sc
     } else {
         None
     };
-
     let limit = if rng.gen_bool(1, 3) {
         Some(1 + rng.gen_range(8))
     } else {
         None
     };
-
     let rejection_kind = if rng.gen_bool(1, 2) {
         RejectionKind::FanOutDoubleCount
     } else {
@@ -236,6 +161,89 @@ pub fn generate_scenario(seed: u64, forced_family: Option<PipelineFamily>) -> Sc
         use_anti_join: rng.gen_bool(1, 2),
         rejection_kind,
     }
+}
+
+fn generate_dims(rng: &mut SeedRng) -> Vec<DimRow> {
+    let num_dims = 2 + rng.gen_range(4);
+    let mut dims = Vec::with_capacity(num_dims);
+    for i in 0..num_dims {
+        dims.push(DimRow {
+            dept_id: (i as i64) + 1,
+            dept: DEPT_NAMES[i % DEPT_NAMES.len()].to_owned(),
+            tier: rng.gen_i64_range(1, 5),
+        });
+    }
+    dims
+}
+
+fn generate_join_agg_facts(
+    rng: &mut SeedRng,
+    num_dims: usize,
+    min_group_size: u64,
+) -> Vec<FactRow> {
+    let mut facts = Vec::new();
+    let mut next_row_id = 1i64;
+    let mut next_person_id = 100i64;
+    let k = min_group_size as usize;
+
+    let mut group_targets: Vec<usize> = Vec::with_capacity(num_dims);
+    for d in 0..num_dims {
+        let people_in_dept = match d {
+            0 => k + 1,
+            1 => k.saturating_sub(1).max(1),
+            2 => k,
+            _ => match rng.gen_range(4) {
+                0 => k.saturating_sub(1).max(1),
+                1 => k,
+                2 => k + 2,
+                _ => 1,
+            },
+        };
+        group_targets.push(people_in_dept);
+    }
+    for (d, &people_count) in group_targets.iter().enumerate() {
+        let dept_id = (d as i64) + 1;
+        for _ in 0..people_count {
+            let person_id = next_person_id;
+            next_person_id += 1;
+            let reps = 1 + rng.gen_range(2);
+            for _ in 0..reps {
+                facts.push(make_fact_row(rng, next_row_id, person_id, dept_id, false));
+                next_row_id += 1;
+            }
+        }
+    }
+    if rng.gen_bool(1, 3) {
+        facts.push(make_fact_row(rng, next_row_id, next_person_id, 999, false));
+    }
+    rng.shuffle(&mut facts);
+    facts
+}
+
+fn generate_general_facts(
+    rng: &mut SeedRng,
+    num_dims: usize,
+    family: PipelineFamily,
+) -> Vec<FactRow> {
+    let mut facts = Vec::new();
+    let num_facts = 6 + rng.gen_range(20);
+    for idx in 0..num_facts {
+        let dept_id = if rng.gen_bool(1, 4) {
+            999
+        } else {
+            (rng.gen_range(num_dims) as i64) + 1
+        };
+        let person_id = 100 + (rng.gen_range(8) as i64);
+        let bad_csv = family == PipelineFamily::RegulatedQuarantine && rng.gen_bool(1, 4);
+        facts.push(make_fact_row(
+            rng,
+            (idx as i64) + 1,
+            person_id,
+            dept_id,
+            bad_csv,
+        ));
+    }
+    facts
 }
 
 fn make_fact_row(
@@ -318,194 +326,215 @@ pub fn render_file_scenario(sc: &Scenario) -> RenderedProgram {
     let has_secret_order = sc.secret_order && sc.family != PipelineFamily::RegulatedQuarantine;
     let order_tags = if has_secret_order { "[secret]" } else { "[]" };
     match sc.family {
-        PipelineFamily::JoinAggSuppressWindow => {
-            write_dim_schema(&mut dana);
-            write_fact_schema(&mut dana, false);
-            let _ = writeln!(dana, "source dims = file(\"dims.csv\") as Dim");
-            let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
-            let _ = writeln!(dana, "pipeline out = facts.ok");
-            if let Some(min_amt) = sc.filter_min_amount {
-                let _ = writeln!(dana, "  |> where(.amount >= {min_amt})");
-            }
-            if sc.use_derive {
-                let _ = writeln!(dana, "  |> derive(adj_amount: .amount + (.bonus ?? 0))");
-            }
-            let join_verb = if sc.use_left_join {
-                "left_join_many_to_one"
-            } else {
-                "join_many_to_one"
-            };
-            let _ = writeln!(dana, "  |> {join_verb}(dims.ok, on: .dept_id)");
-            if sc.use_left_join {
-                let _ = writeln!(dana, "  |> derive(dept_label: .dept ?? \"Unknown\")");
-                let _ = writeln!(dana, "  |> group_by(.dept_label)");
-            } else {
-                let _ = writeln!(dana, "  |> group_by(.dept)");
-            }
-            let sum_col = if sc.use_derive {
-                ".adj_amount"
-            } else {
-                ".amount"
-            };
-            let _ = writeln!(
-                dana,
-                "  |> summarize(headcount: count_distinct(.person_id), total: sum({sum_col}), bonus_sum: sum(.bonus), price_sum: sum(.price), cnt: count(), hi: max({sum_col}), lo: min({sum_col}))"
-            );
-            match sc.suppress {
-                SuppressKind::None => {}
-                SuppressKind::DropGroups => {
-                    let _ = writeln!(
-                        dana,
-                        "  |> suppress_small_groups(min: {}, distinct_by: .person_id, mode: drop)",
-                        sc.min_group_size
-                    );
-                }
-                SuppressKind::MaskGroups => {
-                    let _ = writeln!(
-                        dana,
-                        "  |> suppress_small_groups(min: {}, distinct_by: .person_id, mode: mask)",
-                        sc.min_group_size
-                    );
-                }
-                SuppressKind::MaskCells => {
-                    let _ = writeln!(
-                        dana,
-                        "  |> suppress_small_cells(min: {}, distinct_by: .person_id, columns: [.total])",
-                        sc.min_group_size
-                    );
-                }
-            }
-            let grp_col = if sc.use_left_join {
-                ".dept_label"
-            } else {
-                ".dept"
-            };
-            if sc.use_window {
-                let _ = writeln!(
-                    dana,
-                    "  |> window(order_by: [desc(.total), asc({grp_col})], rnk: rank(), rn: row_number(), rsum: running_sum(.total))"
-                );
-            }
-            let _ = writeln!(dana, "  |> sort(asc({grp_col}))");
-            if let Some(lim) = sc.limit {
-                let _ = writeln!(dana, "  |> limit({lim})");
-            }
-            let _ = writeln!(
-                dana,
-                "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from out"
-            );
-        }
-        PipelineFamily::PartitionWindow => {
-            write_fact_schema(&mut dana, false);
-            let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
-            let _ = writeln!(dana, "pipeline out = facts.ok");
-            if let Some(min_amt) = sc.filter_min_amount {
-                let _ = writeln!(dana, "  |> where(.amount >= {min_amt})");
-            }
-            let _ = writeln!(
-                dana,
-                "  |> select(.row_id, .dept_id, .amount, .bonus, .price, .note)"
-            );
-            let _ = writeln!(
-                dana,
-                "  |> window(partition_by: [.dept_id], order_by: [desc(.amount), asc(.row_id)], rn: row_number(), rnk: rank(), rsum: running_sum(.amount), prev_bonus: lag(.bonus), next_amt: lead(.amount), roll: rolling_mean(.amount, 3))"
-            );
-            let _ = writeln!(dana, "  |> sort(asc(.dept_id), asc(.rn), asc(.row_id))");
-            if let Some(lim) = sc.limit {
-                let _ = writeln!(dana, "  |> limit({lim})");
-            }
-            let _ = writeln!(
-                dana,
-                "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from out"
-            );
-        }
-        PipelineFamily::RegulatedQuarantine => {
-            write_fact_schema(&mut dana, true);
-            let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
-            let _ = writeln!(dana, "pipeline clean = facts.ok");
-            let _ = writeln!(dana, "  |> redact(.secret_tok)");
-            let _ = writeln!(
-                dana,
-                "  |> pseudonymize(.person_id, key: secret(\"hmac_key\"), version: 1)"
-            );
-            let _ = writeln!(dana, "  |> derive(clean_note: .note.trim)");
-            let _ = writeln!(
-                dana,
-                "  |> select(.row_id, .person_id, .dept_id, .amount, .bonus, .price, .clean_note)"
-            );
-            let _ = writeln!(dana, "  |> sort(asc(.row_id))");
-            let _ = writeln!(
-                dana,
-                "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from clean"
-            );
-            let _ = writeln!(
-                dana,
-                "sink bad_rows = file(\"out/quarantine.jsonl\", private: true, allows: [pii, secret]) from facts.bad |> select(.line, .column, .error_kind)"
-            );
-        }
-        PipelineFamily::SetOpsAndDecimal => {
-            write_dim_schema(&mut dana);
-            write_fact_schema(&mut dana, false);
-            let _ = writeln!(dana, "source dims = file(\"dims.csv\") as Dim");
-            let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
-            let _ = writeln!(dana, "pipeline out = facts.ok");
-            let set_verb = if sc.use_anti_join {
-                "anti_join"
-            } else {
-                "semi_join"
-            };
-            let _ = writeln!(dana, "  |> {set_verb}(dims.ok, on: .dept_id)");
-            if let Some(min_amt) = sc.filter_min_amount {
-                let _ = writeln!(dana, "  |> where(.amount >= {min_amt})");
-            }
-            let _ = writeln!(
-                dana,
-                "  |> derive(net_price: .price + 0.10, eff_bonus: .bonus ?? -1)"
-            );
-            let _ = writeln!(dana, "  |> select(.dept_id, .eff_bonus, .net_price)");
-            let _ = writeln!(dana, "  |> distinct");
-            let _ = writeln!(
-                dana,
-                "  |> sort(asc(.dept_id), asc(.eff_bonus), asc(.net_price))"
-            );
-            if let Some(lim) = sc.limit {
-                let _ = writeln!(dana, "  |> limit({lim})");
-            }
-            let _ = writeln!(
-                dana,
-                "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from out"
-            );
-        }
-        PipelineFamily::RejectionBoundary => {
-            write_dim_schema(&mut dana);
-            write_fact_schema(&mut dana, false);
-            let _ = writeln!(dana, "source dims = file(\"dims.csv\") as Dim");
-            let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
-            match sc.rejection_kind {
-                RejectionKind::FanOutDoubleCount => {
-                    let _ = writeln!(dana, "pipeline bad = dims.ok");
-                    let _ = writeln!(dana, "  |> join_many(facts.ok, on: .dept_id)");
-                    let _ = writeln!(dana, "  |> group_by(.dept)");
-                    let _ = writeln!(dana, "  |> summarize(bad_tier: sum(.tier))");
-                    let _ = writeln!(
-                        dana,
-                        "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from bad"
-                    );
-                }
-                RejectionKind::SecretToPublicSink => {
-                    let _ = writeln!(
-                        dana,
-                        "pipeline bad = facts.ok |> select(.row_id, .secret_tok)"
-                    );
-                    let _ = writeln!(
-                        dana,
-                        "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: []) from bad"
-                    );
-                }
-            }
-        }
+        PipelineFamily::JoinAggSuppressWindow => render_join_agg_dana(sc, &mut dana),
+        PipelineFamily::PartitionWindow => render_partition_window_dana(sc, &mut dana),
+        PipelineFamily::RegulatedQuarantine => render_regulated_quarantine_dana(&mut dana),
+        PipelineFamily::SetOpsAndDecimal => render_set_ops_dana(sc, &mut dana),
+        PipelineFamily::RejectionBoundary => render_rejection_dana(sc, &mut dana),
     }
 
+    let (policy_src, lock_src, sqlite_lock_src) = render_policy_and_locks(sc, order_tags);
+    RenderedProgram {
+        dana_src: dana,
+        policy_src,
+        lock_src,
+        sqlite_lock_src,
+    }
+}
+
+fn render_join_agg_dana(sc: &Scenario, dana: &mut String) {
+    write_dim_schema(dana);
+    write_fact_schema(dana, false);
+    let _ = writeln!(dana, "source dims = file(\"dims.csv\") as Dim");
+    let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
+    let _ = writeln!(dana, "pipeline out = facts.ok");
+    if let Some(min_amt) = sc.filter_min_amount {
+        let _ = writeln!(dana, "  |> where(.amount >= {min_amt})");
+    }
+    if sc.use_derive {
+        let _ = writeln!(dana, "  |> derive(adj_amount: .amount + (.bonus ?? 0))");
+    }
+    let join_verb = if sc.use_left_join {
+        "left_join_many_to_one"
+    } else {
+        "join_many_to_one"
+    };
+    let _ = writeln!(dana, "  |> {join_verb}(dims.ok, on: .dept_id)");
+    if sc.use_left_join {
+        let _ = writeln!(dana, "  |> derive(dept_label: .dept ?? \"Unknown\")");
+        let _ = writeln!(dana, "  |> group_by(.dept_label)");
+    } else {
+        let _ = writeln!(dana, "  |> group_by(.dept)");
+    }
+    let sum_col = if sc.use_derive {
+        ".adj_amount"
+    } else {
+        ".amount"
+    };
+    let _ = writeln!(
+        dana,
+        "  |> summarize(headcount: count_distinct(.person_id), total: sum({sum_col}), bonus_sum: sum(.bonus), price_sum: sum(.price), cnt: count(), hi: max({sum_col}), lo: min({sum_col}))"
+    );
+    write_suppression_stage(dana, sc.suppress, sc.min_group_size);
+    let grp_col = if sc.use_left_join {
+        ".dept_label"
+    } else {
+        ".dept"
+    };
+    if sc.use_window {
+        let _ = writeln!(
+            dana,
+            "  |> window(order_by: [desc(.total), asc({grp_col})], rnk: rank(), rn: row_number(), rsum: running_sum(.total))"
+        );
+    }
+    let _ = writeln!(dana, "  |> sort(asc({grp_col}))");
+    if let Some(lim) = sc.limit {
+        let _ = writeln!(dana, "  |> limit({lim})");
+    }
+    let _ = writeln!(
+        dana,
+        "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from out"
+    );
+}
+
+fn write_suppression_stage(dana: &mut String, suppress: SuppressKind, min_group_size: u64) {
+    match suppress {
+        SuppressKind::None => {}
+        SuppressKind::DropGroups => {
+            let _ = writeln!(
+                dana,
+                "  |> suppress_small_groups(min: {min_group_size}, distinct_by: .person_id, mode: drop)"
+            );
+        }
+        SuppressKind::MaskGroups => {
+            let _ = writeln!(
+                dana,
+                "  |> suppress_small_groups(min: {min_group_size}, distinct_by: .person_id, mode: mask)"
+            );
+        }
+        SuppressKind::MaskCells => {
+            let _ = writeln!(
+                dana,
+                "  |> suppress_small_cells(min: {min_group_size}, distinct_by: .person_id, columns: [.total])"
+            );
+        }
+    }
+}
+
+fn render_partition_window_dana(sc: &Scenario, dana: &mut String) {
+    write_fact_schema(dana, false);
+    let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
+    let _ = writeln!(dana, "pipeline out = facts.ok");
+    if let Some(min_amt) = sc.filter_min_amount {
+        let _ = writeln!(dana, "  |> where(.amount >= {min_amt})");
+    }
+    let _ = writeln!(
+        dana,
+        "  |> select(.row_id, .dept_id, .amount, .bonus, .price, .note)"
+    );
+    let _ = writeln!(
+        dana,
+        "  |> window(partition_by: [.dept_id], order_by: [desc(.amount), asc(.row_id)], rn: row_number(), rnk: rank(), rsum: running_sum(.amount), prev_bonus: lag(.bonus), next_amt: lead(.amount), roll: rolling_mean(.amount, 3))"
+    );
+    let _ = writeln!(dana, "  |> sort(asc(.dept_id), asc(.rn), asc(.row_id))");
+    if let Some(lim) = sc.limit {
+        let _ = writeln!(dana, "  |> limit({lim})");
+    }
+    let _ = writeln!(
+        dana,
+        "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from out"
+    );
+}
+
+fn render_regulated_quarantine_dana(dana: &mut String) {
+    write_fact_schema(dana, true);
+    let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
+    let _ = writeln!(dana, "pipeline clean = facts.ok");
+    let _ = writeln!(dana, "  |> redact(.secret_tok)");
+    let _ = writeln!(
+        dana,
+        "  |> pseudonymize(.person_id, key: secret(\"hmac_key\"), version: 1)"
+    );
+    let _ = writeln!(dana, "  |> derive(clean_note: .note.trim)");
+    let _ = writeln!(
+        dana,
+        "  |> select(.row_id, .person_id, .dept_id, .amount, .bonus, .price, .clean_note)"
+    );
+    let _ = writeln!(dana, "  |> sort(asc(.row_id))");
+    let _ = writeln!(
+        dana,
+        "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from clean"
+    );
+    let _ = writeln!(
+        dana,
+        "sink bad_rows = file(\"out/quarantine.jsonl\", private: true, allows: [pii, secret]) from facts.bad |> select(.line, .column, .error_kind)"
+    );
+}
+
+fn render_set_ops_dana(sc: &Scenario, dana: &mut String) {
+    write_dim_schema(dana);
+    write_fact_schema(dana, false);
+    let _ = writeln!(dana, "source dims = file(\"dims.csv\") as Dim");
+    let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
+    let _ = writeln!(dana, "pipeline out = facts.ok");
+    let set_verb = if sc.use_anti_join {
+        "anti_join"
+    } else {
+        "semi_join"
+    };
+    let _ = writeln!(dana, "  |> {set_verb}(dims.ok, on: .dept_id)");
+    if let Some(min_amt) = sc.filter_min_amount {
+        let _ = writeln!(dana, "  |> where(.amount >= {min_amt})");
+    }
+    let _ = writeln!(
+        dana,
+        "  |> derive(net_price: .price + 0.10, eff_bonus: .bonus ?? -1)"
+    );
+    let _ = writeln!(dana, "  |> select(.dept_id, .eff_bonus, .net_price)");
+    let _ = writeln!(dana, "  |> distinct");
+    let _ = writeln!(
+        dana,
+        "  |> sort(asc(.dept_id), asc(.eff_bonus), asc(.net_price))"
+    );
+    if let Some(lim) = sc.limit {
+        let _ = writeln!(dana, "  |> limit({lim})");
+    }
+    let _ = writeln!(
+        dana,
+        "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from out"
+    );
+}
+
+fn render_rejection_dana(sc: &Scenario, dana: &mut String) {
+    write_dim_schema(dana);
+    write_fact_schema(dana, false);
+    let _ = writeln!(dana, "source dims = file(\"dims.csv\") as Dim");
+    let _ = writeln!(dana, "source facts = file(\"facts.csv\") as Fact");
+    match sc.rejection_kind {
+        RejectionKind::FanOutDoubleCount => {
+            let _ = writeln!(dana, "pipeline bad = dims.ok");
+            let _ = writeln!(dana, "  |> join_many(facts.ok, on: .dept_id)");
+            let _ = writeln!(dana, "  |> group_by(.dept)");
+            let _ = writeln!(dana, "  |> summarize(bad_tier: sum(.tier))");
+            let _ = writeln!(
+                dana,
+                "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: [pii, secret]) from bad"
+            );
+        }
+        RejectionKind::SecretToPublicSink => {
+            let _ = writeln!(
+                dana,
+                "pipeline bad = facts.ok |> select(.row_id, .secret_tok)"
+            );
+            let _ = writeln!(
+                dana,
+                "sink report = file(\"out/report.csv\", private: true, sanitize_formulas: true, allows: []) from bad"
+            );
+        }
+    }
+}
+
+fn render_policy_and_locks(sc: &Scenario, order_tags: &str) -> (String, String, String) {
     let policy_src = format!(
         "min_group_size {}\n\
          forbid manual_declassify\n\
@@ -520,62 +549,34 @@ pub fn render_file_scenario(sc: &Scenario) -> RenderedProgram {
          allow export file \"out/quarantine.jsonl\" [pii, secret]\n",
         sc.min_group_size
     );
-
-    let lock_src = format!(
-        "file \"dims.csv\" {{\n\
-         \x20 row []\n\
-         \x20 order []\n\
-         \x20 dept_id: bigint []\n\
-         \x20 dept: text []\n\
-         \x20 tier: bigint []\n\
-         \x20 key(.dept_id)\n\
-         }}\n\
-         file \"facts.csv\" {{\n\
-         \x20 row []\n\
-         \x20 order {order_tags}\n\
-         \x20 row_id: bigint []\n\
-         \x20 person_id: bigint [pii, person_id]\n\
-         \x20 dept_id: bigint []\n\
-         \x20 amount: bigint []\n\
-         \x20 bonus: bigint? []\n\
-         \x20 price: numeric []\n\
-         \x20 note: text []\n\
-         \x20 secret_tok: text [secret]\n\
-         \x20 key(.row_id)\n\
-         }}\n"
-    );
-
-    let sqlite_lock_src = format!(
-        "database App sqlite\n\
-         table \"dims\" {{\n\
-         \x20 row []\n\
-         \x20 order []\n\
-         \x20 dept_id: bigint []\n\
-         \x20 dept: text []\n\
-         \x20 tier: bigint []\n\
-         \x20 key(.dept_id)\n\
-         }}\n\
-         table \"facts\" {{\n\
-         \x20 row []\n\
-         \x20 order {order_tags}\n\
-         \x20 row_id: bigint []\n\
-         \x20 person_id: bigint [pii, person_id]\n\
-         \x20 dept_id: bigint []\n\
-         \x20 amount: bigint []\n\
-         \x20 bonus: bigint? []\n\
-         \x20 price: numeric []\n\
-         \x20 note: text []\n\
-         \x20 secret_tok: text [secret]\n\
-         \x20 key(.row_id)\n\
-         }}\n"
-    );
-
-    RenderedProgram {
-        dana_src: dana,
-        policy_src,
-        lock_src,
-        sqlite_lock_src,
-    }
+    let render_lock = |prefix: &str, dims_hdr: &str, facts_hdr: &str| {
+        format!(
+            "{prefix}{dims_hdr} {{\n\
+             \x20 row []\n\
+             \x20 order []\n\
+             \x20 dept_id: bigint []\n\
+             \x20 dept: text []\n\
+             \x20 tier: bigint []\n\
+             \x20 key(.dept_id)\n\
+             }}\n\
+             {facts_hdr} {{\n\
+             \x20 row []\n\
+             \x20 order {order_tags}\n\
+             \x20 row_id: bigint []\n\
+             \x20 person_id: bigint [pii, person_id]\n\
+             \x20 dept_id: bigint []\n\
+             \x20 amount: bigint []\n\
+             \x20 bonus: bigint? []\n\
+             \x20 price: numeric []\n\
+             \x20 note: text []\n\
+             \x20 secret_tok: text [secret]\n\
+             \x20 key(.row_id)\n\
+             }}\n"
+        )
+    };
+    let lock_src = render_lock("", "file \"dims.csv\"", "file \"facts.csv\"");
+    let sqlite_lock_src = render_lock("database App sqlite\n", "table \"dims\"", "table \"facts\"");
+    (policy_src, lock_src, sqlite_lock_src)
 }
 
 #[must_use]

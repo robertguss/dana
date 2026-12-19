@@ -488,6 +488,61 @@ fn resolve_pg_prev_and_target<'a>(
     Ok(Some((out_name, prev_entry)))
 }
 
+fn collect_postgres_live_columns(
+    out_name: &str,
+    columns: Vec<crate::db::postgres::PgIntrospectedColumn>,
+    prev_entry: Option<&EntryLock>,
+    notices: &mut Vec<String>,
+) -> Result<(BTreeMap<String, ColLock>, Vec<String>), String> {
+    let mut live_supported = BTreeMap::new();
+    let mut live_order = Vec::with_capacity(columns.len());
+    for col in columns {
+        if col.generated {
+            notices.push(format!(
+                "notice: skipped generated PostgreSQL column '{}.{}'",
+                sanitize_display(out_name),
+                sanitize_display(&col.name)
+            ));
+            continue;
+        }
+        let Some(detected_nt) = col.native_type else {
+            notices.push(format!(
+                "notice: skipped unsupported PostgreSQL column '{}.{}' (type '{}', OID {})",
+                sanitize_display(out_name),
+                sanitize_display(&col.name),
+                sanitize_display(&col.type_name),
+                col.type_oid
+            ));
+            continue;
+        };
+        validate_catalog_name("PostgreSQL column", &col.name)?;
+        let nt = if col.type_oid == oid::INT8
+            && prev_entry
+                .and_then(|e| e.col(&col.name))
+                .is_some_and(|c| c.native_type == NativeType::DurationUs)
+        {
+            NativeType::DurationUs
+        } else {
+            detected_nt
+        };
+        live_order.push(col.name.clone());
+        live_supported.insert(
+            col.name.clone(),
+            ColLock {
+                name: col.name,
+                native_type: nt,
+                base: nt.base(),
+                nullable: col.nullable,
+                tags: Vec::new(),
+                trust_override: None,
+                person_id: false,
+                non_additive: false,
+            },
+        );
+    }
+    Ok((live_supported, live_order))
+}
+
 fn merge_postgres_tables(
     db_name: &str,
     raw_tables: Vec<PgIntrospectedTable>,
@@ -525,52 +580,8 @@ fn merge_postgres_tables(
         else {
             continue;
         };
-        let mut live_supported = BTreeMap::new();
-        let mut live_order = Vec::with_capacity(tbl.columns.len());
-        for col in tbl.columns {
-            if col.generated {
-                notices.push(format!(
-                    "notice: skipped generated PostgreSQL column '{}.{}'",
-                    sanitize_display(&out_name),
-                    sanitize_display(&col.name)
-                ));
-                continue;
-            }
-            let Some(detected_nt) = col.native_type else {
-                notices.push(format!(
-                    "notice: skipped unsupported PostgreSQL column '{}.{}' (type '{}', OID {})",
-                    sanitize_display(&out_name),
-                    sanitize_display(&col.name),
-                    sanitize_display(&col.type_name),
-                    col.type_oid
-                ));
-                continue;
-            };
-            validate_catalog_name("PostgreSQL column", &col.name)?;
-            let nt = if col.type_oid == oid::INT8
-                && prev_entry
-                    .and_then(|e| e.col(&col.name))
-                    .is_some_and(|c| c.native_type == NativeType::DurationUs)
-            {
-                NativeType::DurationUs
-            } else {
-                detected_nt
-            };
-            live_order.push(col.name.clone());
-            live_supported.insert(
-                col.name.clone(),
-                ColLock {
-                    name: col.name,
-                    native_type: nt,
-                    base: nt.base(),
-                    nullable: col.nullable,
-                    tags: Vec::new(),
-                    trust_override: None,
-                    person_id: false,
-                    non_additive: false,
-                },
-            );
-        }
+        let (live_supported, live_order) =
+            collect_postgres_live_columns(&out_name, tbl.columns, prev_entry, notices)?;
         let cols = select_synced_columns(
             "PostgreSQL",
             &out_name,

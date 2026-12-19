@@ -12,191 +12,86 @@ use crate::{
 use std::collections::BTreeSet;
 
 impl<'a> LowerState<'a> {
-    pub(super) fn record_risk_causes(&mut self, idx: usize, op: &Op, ty: &TableTy, span: Span) {
-        let mut updates: Vec<(String, RiskCause)> = Vec::new();
+    fn propagate_parent_risks(
+        &self,
+        parent: usize,
+        ty: &TableTy,
+        skip: impl Fn(&str) -> bool,
+        updates: &mut Vec<(String, RiskCause)>,
+    ) {
+        for f in &ty.fields {
+            if !skip(&f.name)
+                && f.grain.risk != Risk::Current
+                && let Some(c) = self.meta.risk_causes.get(&(parent, f.name.clone()))
+            {
+                updates.push((f.name.clone(), c.clone()));
+            }
+        }
+    }
+
+    fn record_join_risk_causes(
+        &self,
+        kind: Kind,
+        parents: (usize, usize),
+        on: &[String],
+        ty: &TableTy,
+        span: Span,
+        updates: &mut Vec<(String, RiskCause)>,
+    ) {
+        let (a, b) = parents;
+        let left_ty = &self.program.plans[a].0;
+        let right_ty = &self.program.plans[b].0;
+        let l_cov = left_ty.grain.covers(on);
+        let r_cov = right_ty.grain.covers(on);
+        let v_name = join_kw(kind);
+        for f in &ty.fields {
+            if f.grain.risk == Risk::Current {
+                continue;
+            }
+            let in_left = left_ty.field(&f.name).is_ok();
+            let in_right =
+                !matches!(kind, Kind::Semi | Kind::Anti) && right_ty.field(&f.name).is_ok();
+            let existing = if in_left {
+                self.meta.risk_causes.get(&(a, f.name.clone())).or_else(|| {
+                    if in_right {
+                        self.meta.risk_causes.get(&(b, f.name.clone()))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                self.meta.risk_causes.get(&(b, f.name.clone()))
+            };
+            if let Some(c) = existing {
+                updates.push((f.name.clone(), c.clone()));
+                continue;
+            }
+            let dedupe_hint = if in_left && !r_cov {
+                recoverable_key_hint(&self.program, a, left_ty, &f.name, true)
+            } else if in_right && !l_cov {
+                recoverable_key_hint(&self.program, b, right_ty, &f.name, !kind.outer())
+            } else {
+                None
+            };
+            updates.push((
+                f.name.clone(),
+                RiskCause::JoinedFanOut {
+                    verb: v_name,
+                    span,
+                    dedupe_hint,
+                },
+            ));
+        }
+    }
+
+    fn record_reshape_risk_causes(
+        &self,
+        op: &Op,
+        ty: &TableTy,
+        span: Span,
+        updates: &mut Vec<(String, RiskCause)>,
+    ) {
         match op {
-            Op::Where(j, _)
-            | Op::Select(j, _)
-            | Op::Drop(j, _)
-            | Op::Sort(j, _)
-            | Op::Limit(j, _)
-            | Op::Distinct(j)
-            | Op::Shuffle(j)
-            | Op::Declassify(j, ..)
-            | Op::Groups(j, ..)
-            | Op::Cells(j, ..) => {
-                for f in &ty.fields {
-                    if f.grain.risk != Risk::Current
-                        && let Some(c) = self.meta.risk_causes.get(&(*j, f.name.clone()))
-                    {
-                        updates.push((f.name.clone(), c.clone()));
-                    }
-                }
-            }
-            Op::Redact(j, ns) => {
-                for f in &ty.fields {
-                    if !ns.contains(&f.name)
-                        && f.grain.risk != Risk::Current
-                        && let Some(c) = self.meta.risk_causes.get(&(*j, f.name.clone()))
-                    {
-                        updates.push((f.name.clone(), c.clone()));
-                    }
-                }
-            }
-            Op::Pseudonymize(j, target, ..) => {
-                for f in &ty.fields {
-                    if f.name != *target
-                        && f.grain.risk != Risk::Current
-                        && let Some(c) = self.meta.risk_causes.get(&(*j, f.name.clone()))
-                    {
-                        updates.push((f.name.clone(), c.clone()));
-                    }
-                }
-            }
-            Op::Dedupe(j, _) => {
-                for f in &ty.fields {
-                    if f.grain.risk != Risk::Current
-                        && let Some(c) = self.meta.risk_causes.get(&(*j, f.name.clone()))
-                    {
-                        updates.push((f.name.clone(), c.clone()));
-                    }
-                }
-            }
-            Op::Rename(j, pairs) => {
-                for f in &ty.fields {
-                    if f.grain.risk != Risk::Current {
-                        let old = pairs
-                            .iter()
-                            .find(|(n, _)| *n == f.name)
-                            .map_or(f.name.as_str(), |(_, o)| o.as_str());
-                        if let Some(c) = self.meta.risk_causes.get(&(*j, old.to_owned())) {
-                            updates.push((f.name.clone(), c.clone()));
-                        }
-                    }
-                }
-            }
-            Op::Derive(j, binds) => {
-                for f in &ty.fields {
-                    if f.grain.risk == Risk::Current {
-                        continue;
-                    }
-                    if let Some((_, e)) = binds.iter().find(|(n, _)| *n == f.name) {
-                        if let Some(c) = first_expr_cause(*j, e, &self.meta.risk_causes) {
-                            updates.push((f.name.clone(), c));
-                        } else {
-                            updates.push((
-                                f.name.clone(),
-                                RiskCause::ExprNonAdditive {
-                                    span,
-                                    reason: explain_non_additive_expr(e),
-                                },
-                            ));
-                        }
-                    } else if let Some(c) = self.meta.risk_causes.get(&(*j, f.name.clone())) {
-                        updates.push((f.name.clone(), c.clone()));
-                    }
-                }
-            }
-            Op::Join(kind, a, b, on) => {
-                let left_ty = &self.program.plans[*a].0;
-                let right_ty = &self.program.plans[*b].0;
-                let l_cov = left_ty.grain.covers(on);
-                let r_cov = right_ty.grain.covers(on);
-                let v_name = join_kw(*kind);
-                for f in &ty.fields {
-                    if f.grain.risk == Risk::Current {
-                        continue;
-                    }
-                    let in_left = left_ty.field(&f.name).is_ok();
-                    let in_right =
-                        !matches!(kind, Kind::Semi | Kind::Anti) && right_ty.field(&f.name).is_ok();
-                    let existing = if in_left {
-                        self.meta
-                            .risk_causes
-                            .get(&(*a, f.name.clone()))
-                            .or_else(|| {
-                                if in_right {
-                                    self.meta.risk_causes.get(&(*b, f.name.clone()))
-                                } else {
-                                    None
-                                }
-                            })
-                    } else {
-                        self.meta.risk_causes.get(&(*b, f.name.clone()))
-                    };
-                    if let Some(c) = existing {
-                        updates.push((f.name.clone(), c.clone()));
-                    } else {
-                        let dedupe_hint = if in_left && !r_cov {
-                            left_ty
-                                .grain
-                                .keys
-                                .iter()
-                                .find(|k| {
-                                    !k.is_empty()
-                                        && crate::ir::grain::recoverable(
-                                            &self.program,
-                                            *a,
-                                            &f.name,
-                                            k,
-                                        )
-                                })
-                                .map(|k| {
-                                    k.iter()
-                                        .map(|c| format!(".{c}"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                })
-                        } else if in_right && !l_cov {
-                            right_ty
-                                .grain
-                                .keys
-                                .iter()
-                                .find(|k| {
-                                    !k.is_empty()
-                                        && !kind.outer()
-                                        && crate::ir::grain::recoverable(
-                                            &self.program,
-                                            *b,
-                                            &f.name,
-                                            k,
-                                        )
-                                })
-                                .map(|k| {
-                                    k.iter()
-                                        .map(|c| format!(".{c}"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                })
-                        } else {
-                            None
-                        };
-                        updates.push((
-                            f.name.clone(),
-                            RiskCause::JoinedFanOut {
-                                verb: v_name,
-                                span,
-                                dedupe_hint,
-                            },
-                        ));
-                    }
-                }
-            }
-            Op::Union(a, b) => {
-                for f in &ty.fields {
-                    if f.grain.risk == Risk::Current {
-                        continue;
-                    }
-                    let c = self
-                        .meta
-                        .risk_causes
-                        .get(&(*a, f.name.clone()))
-                        .or_else(|| self.meta.risk_causes.get(&(*b, f.name.clone())))
-                        .cloned()
-                        .unwrap_or(RiskCause::UnionFanOut { span });
-                    updates.push((f.name.clone(), c));
-                }
-            }
             Op::Summarize(j, ns, aggs) => {
                 for f in &ty.fields {
                     if f.grain.risk == Risk::Current {
@@ -260,12 +155,112 @@ impl<'a> LowerState<'a> {
                     }
                 }
             }
+            _ => (),
+        }
+    }
+
+    pub(super) fn record_risk_causes(&mut self, idx: usize, op: &Op, ty: &TableTy, span: Span) {
+        let mut updates: Vec<(String, RiskCause)> = Vec::new();
+        match op {
+            Op::Where(j, _)
+            | Op::Select(j, _)
+            | Op::Drop(j, _)
+            | Op::Sort(j, _)
+            | Op::Limit(j, _)
+            | Op::Distinct(j)
+            | Op::Dedupe(j, _)
+            | Op::Shuffle(j)
+            | Op::Declassify(j, ..)
+            | Op::Groups(j, ..)
+            | Op::Cells(j, ..) => self.propagate_parent_risks(*j, ty, |_| false, &mut updates),
+            Op::Redact(j, ns) => {
+                self.propagate_parent_risks(*j, ty, |n| ns.iter().any(|x| x == n), &mut updates);
+            }
+            Op::Pseudonymize(j, target, ..) => {
+                self.propagate_parent_risks(*j, ty, |n| n == target, &mut updates);
+            }
+            Op::Rename(j, pairs) => {
+                for f in &ty.fields {
+                    if f.grain.risk != Risk::Current {
+                        let old = pairs
+                            .iter()
+                            .find(|(n, _)| *n == f.name)
+                            .map_or(f.name.as_str(), |(_, o)| o.as_str());
+                        if let Some(c) = self.meta.risk_causes.get(&(*j, old.to_owned())) {
+                            updates.push((f.name.clone(), c.clone()));
+                        }
+                    }
+                }
+            }
+            Op::Derive(j, binds) => {
+                for f in &ty.fields {
+                    if f.grain.risk == Risk::Current {
+                        continue;
+                    }
+                    if let Some((_, e)) = binds.iter().find(|(n, _)| *n == f.name) {
+                        let cause =
+                            first_expr_cause(*j, e, &self.meta.risk_causes).unwrap_or_else(|| {
+                                RiskCause::ExprNonAdditive {
+                                    span,
+                                    reason: explain_non_additive_expr(e),
+                                }
+                            });
+                        updates.push((f.name.clone(), cause));
+                    } else if let Some(c) = self.meta.risk_causes.get(&(*j, f.name.clone())) {
+                        updates.push((f.name.clone(), c.clone()));
+                    }
+                }
+            }
+            Op::Join(kind, a, b, on) => {
+                self.record_join_risk_causes(*kind, (*a, *b), on, ty, span, &mut updates);
+            }
+            Op::Union(a, b) => {
+                for f in &ty.fields {
+                    if f.grain.risk == Risk::Current {
+                        continue;
+                    }
+                    let c = self
+                        .meta
+                        .risk_causes
+                        .get(&(*a, f.name.clone()))
+                        .or_else(|| self.meta.risk_causes.get(&(*b, f.name.clone())))
+                        .cloned()
+                        .unwrap_or(RiskCause::UnionFanOut { span });
+                    updates.push((f.name.clone(), c));
+                }
+            }
+            Op::Summarize(..) | Op::Window(..) | Op::Wider(..) | Op::Longer(..) => {
+                self.record_reshape_risk_causes(op, ty, span, &mut updates);
+            }
             Op::Read(..) => (),
         }
         for (col, cause) in updates {
             self.meta.risk_causes.insert((idx, col), cause);
         }
     }
+}
+
+fn recoverable_key_hint(
+    program: &crate::ir::Program,
+    plan_idx: usize,
+    table_ty: &TableTy,
+    col: &str,
+    allow: bool,
+) -> Option<String> {
+    if !allow {
+        return None;
+    }
+    table_ty
+        .grain
+        .keys
+        .iter()
+        .find(|k| !k.is_empty() && crate::ir::grain::recoverable(program, plan_idx, col, k))
+        .map(|k| {
+            k.iter()
+                .map(|c| format!(".{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
 }
 
 pub(super) fn check_cols_unique(ty: &TableTy, cols: &[Ident]) -> Result<Vec<String>, Diagnostic> {

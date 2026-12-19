@@ -19,6 +19,11 @@ pub enum FaultKind {
 impl FaultKind {
     pub const COUNT: usize = 6;
 
+    const _INVARIANT: () = {
+        assert!(Self::COUNT == 6);
+        assert!(Self::MemoryReserve as usize + 1 == Self::COUNT);
+    };
+
     #[must_use]
     pub const fn as_index(self) -> usize {
         self as usize

@@ -17,107 +17,18 @@ fn main() -> ExitCode {
 
 fn run_cli() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut start_seed = 1u64;
-    let mut seeds = 50u64;
-    let mut suite = VoprSuite::All;
-    let mut lean_bin: Option<PathBuf> = None;
-    let mut pg_uri: Option<String> = None;
-    let mut require_lean = false;
-    let mut shrink = true;
-    let mut require_coverage = true;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--seed" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --seed".to_owned())?;
-                start_seed = parse_u64(val)?;
-            }
-            "--seeds" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --seeds".to_owned())?;
-                seeds = parse_u64(val)?;
-            }
-            "--suite" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --suite".to_owned())?;
-                suite = match val.as_str() {
-                    "all" => VoprSuite::All,
-                    "diff" => VoprSuite::Diff,
-                    "ni" | "noninterference" => VoprSuite::NonInterference,
-                    "fault" => VoprSuite::Fault,
-                    other => return Err(format!("unknown --suite '{other}'")),
-                };
-            }
-            "--lean-bin" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --lean-bin".to_owned())?;
-                lean_bin = Some(PathBuf::from(val));
-            }
-            "--pg-uri" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "missing value for --pg-uri".to_owned())?;
-                pg_uri = Some(val.clone());
-            }
-            "--require-lean" => {
-                require_lean = true;
-            }
-            "--no-shrink" => {
-                shrink = false;
-            }
-            "--no-coverage-gate" => {
-                require_coverage = false;
-            }
-            "-h" | "--help" => {
-                println!(
-                    "Usage: dana-vopr [--seed N] [--seeds COUNT] [--suite all|diff|ni|fault] [--lean-bin PATH] [--require-lean] [--no-shrink] [--no-coverage-gate]"
-                );
-                return Ok(());
-            }
-            other => return Err(format!("unknown argument '{other}'")),
-        }
-        i += 1;
-    }
-
-    if lean_bin.is_none() {
-        let default_lean = PathBuf::from("formal/.lake/build/bin/danacore");
-        if default_lean.is_file() {
-            lean_bin = Some(default_lean);
-        }
-    }
-    if require_lean && lean_bin.as_ref().is_none_or(|p| !p.is_file()) {
-        return Err(
-            "missing Lean binary (formal/.lake/build/bin/danacore); run `make lean-bin`".into(),
-        );
-    }
-
-    let cfg = VoprConfig {
-        start_seed,
-        seeds,
-        suite,
-        lean_bin,
-        pg_uri,
-        shrink,
-        require_coverage,
+    let Some(cfg) = parse_cli_args(&args)? else {
+        return Ok(());
     };
     let t0 = Instant::now();
     match run_vopr(&cfg) {
         Ok(summary) => {
             let elapsed = t0.elapsed().as_secs_f64();
             println!(
-                "VOPR PASS: {} seeds (start={start_seed}, suite={suite:?}, lean={}, pg={}) in {elapsed:.2}s",
+                "VOPR PASS: {} seeds (start={}, suite={:?}, lean={}, pg={}) in {elapsed:.2}s",
                 summary.seeds_run,
+                cfg.start_seed,
+                cfg.suite,
                 cfg.lean_bin.is_some(),
                 cfg.pg_uri.is_some()
             );
@@ -140,6 +51,92 @@ fn run_cli() -> Result<(), String> {
             }
             Err(out)
         }
+    }
+}
+
+fn parse_cli_args(args: &[String]) -> Result<Option<VoprConfig>, String> {
+    let mut start_seed = 1u64;
+    let mut seeds = 50u64;
+    let mut suite = VoprSuite::All;
+    let mut lean_bin: Option<PathBuf> = None;
+    let mut pg_uri: Option<String> = None;
+    let mut require_lean = false;
+    let mut shrink = true;
+    let mut require_coverage = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed" => {
+                i += 1;
+                start_seed = parse_u64(next_arg(args, i, "--seed")?)?;
+            }
+            "--seeds" => {
+                i += 1;
+                seeds = parse_u64(next_arg(args, i, "--seeds")?)?;
+            }
+            "--suite" => {
+                i += 1;
+                suite = parse_suite(next_arg(args, i, "--suite")?)?;
+            }
+            "--lean-bin" => {
+                i += 1;
+                lean_bin = Some(PathBuf::from(next_arg(args, i, "--lean-bin")?));
+            }
+            "--pg-uri" => {
+                i += 1;
+                pg_uri = Some(next_arg(args, i, "--pg-uri")?.to_owned());
+            }
+            "--require-lean" => require_lean = true,
+            "--no-shrink" => shrink = false,
+            "--no-coverage-gate" => require_coverage = false,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: dana-vopr [--seed N] [--seeds COUNT] [--suite all|diff|ni|fault] [--lean-bin PATH] [--require-lean] [--no-shrink] [--no-coverage-gate]"
+                );
+                return Ok(None);
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    if lean_bin.is_none() {
+        let default_lean = PathBuf::from("formal/.lake/build/bin/danacore");
+        if default_lean.is_file() {
+            lean_bin = Some(default_lean);
+        }
+    }
+    if require_lean && lean_bin.as_ref().is_none_or(|p| !p.is_file()) {
+        return Err(
+            "missing Lean binary (formal/.lake/build/bin/danacore); run `make lean-bin`".into(),
+        );
+    }
+
+    Ok(Some(VoprConfig {
+        start_seed,
+        seeds,
+        suite,
+        lean_bin,
+        pg_uri,
+        shrink,
+        require_coverage,
+    }))
+}
+
+fn next_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_suite(val: &str) -> Result<VoprSuite, String> {
+    match val {
+        "all" => Ok(VoprSuite::All),
+        "diff" => Ok(VoprSuite::Diff),
+        "ni" | "noninterference" => Ok(VoprSuite::NonInterference),
+        "fault" => Ok(VoprSuite::Fault),
+        other => Err(format!("unknown --suite '{other}'")),
     }
 }
 

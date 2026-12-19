@@ -329,61 +329,90 @@ fn run_single_fault_case(
     check_no_secret_in_files(&root, &ledger_path)?;
 
     if kind == FaultKind::LedgerPartialWrite {
-        let reopen = LedgerSession::open_locked(&ledger_path);
-        match reopen {
-            Ok(_) => {
-                return Err(format!(
-                    "torn ledger at {trigger_at} ({partial_bytes} bytes) was silently accepted!"
-                ));
-            }
-            Err(e) => {
-                if !e.contains("corrupt ledger") {
-                    return Err(format!(
-                        "torn ledger produced unexpected error (expected corrupt ledger): {e}"
-                    ));
-                }
-                *aggregate_report
-                    .events
-                    .entry("torn_ledger_fail_closed")
-                    .or_insert(0) += 1;
-                return Ok(());
-            }
-        }
+        return verify_torn_ledger_fail_closed(
+            &ledger_path,
+            trigger_at,
+            partial_bytes,
+            aggregate_report,
+        );
     }
 
-    let incomplete_run_id = if ledger_path.exists() {
-        let sess = LedgerSession::open_locked(&ledger_path)
-            .map_err(|e| format!("open ledger after {kind:?}@{trigger_at} failed: {e}"))?;
-        sess.state()
-            .runs
-            .iter()
-            .find(|(_, r)| !r.committed)
-            .map(|(id, _)| id.clone())
-    } else {
-        None
-    };
-
     let mut recovery_cfg = cfg.clone();
-    if let Some(rid) = incomplete_run_id {
+    if let Some(rid) = find_incomplete_run_id(&ledger_path, kind, trigger_at)? {
         recovery_cfg.durability.idempotency_key = None;
         recovery_cfg.durability.resume_run_id = Some(rid);
     }
-    let rec_scope = SimScope::observe_only();
-    let rec_res = run_with_config_opts(&recovery_cfg, false);
-    let rec_report = rec_scope.finish();
-    aggregate_report.merge(&rec_report);
-    rec_res.map_err(|e| format!("recovery after {kind:?}@{trigger_at} failed: {e}"))?;
-
+    run_observed_step(
+        &recovery_cfg,
+        aggregate_report,
+        &format!("recovery after {kind:?}@{trigger_at}"),
+    )?;
     verify_converged_to_baseline(&root, &db_path, baseline, kind, trigger_at)?;
 
-    let replay_scope = SimScope::observe_only();
-    let replay_res = run_with_config_opts(&cfg, false);
-    let replay_report = replay_scope.finish();
-    aggregate_report.merge(&replay_report);
-    replay_res.map_err(|e| format!("idempotent replay after {kind:?}@{trigger_at} failed: {e}"))?;
+    run_observed_step(
+        &cfg,
+        aggregate_report,
+        &format!("idempotent replay after {kind:?}@{trigger_at}"),
+    )?;
     verify_converged_to_baseline(&root, &db_path, baseline, kind, trigger_at)?;
 
     Ok(())
+}
+
+fn verify_torn_ledger_fail_closed(
+    ledger_path: &Path,
+    trigger_at: usize,
+    partial_bytes: usize,
+    aggregate_report: &mut SimReport,
+) -> Result<(), String> {
+    match LedgerSession::open_locked(ledger_path) {
+        Ok(_) => Err(format!(
+            "torn ledger at {trigger_at} ({partial_bytes} bytes) was silently accepted!"
+        )),
+        Err(e) => {
+            if !e.contains("corrupt ledger") {
+                return Err(format!(
+                    "torn ledger produced unexpected error (expected corrupt ledger): {e}"
+                ));
+            }
+            *aggregate_report
+                .events
+                .entry("torn_ledger_fail_closed")
+                .or_insert(0) += 1;
+            Ok(())
+        }
+    }
+}
+
+fn find_incomplete_run_id(
+    ledger_path: &Path,
+    kind: FaultKind,
+    trigger_at: usize,
+) -> Result<Option<String>, String> {
+    if !ledger_path.exists() {
+        return Ok(None);
+    }
+    let sess = LedgerSession::open_locked(ledger_path)
+        .map_err(|e| format!("open ledger after {kind:?}@{trigger_at} failed: {e}"))?;
+    Ok(sess
+        .state()
+        .runs
+        .iter()
+        .find(|(_, r)| !r.committed)
+        .map(|(id, _)| id.clone()))
+}
+
+fn run_observed_step(
+    cfg: &RunConfig,
+    aggregate_report: &mut SimReport,
+    context: &str,
+) -> Result<(), String> {
+    let scope = SimScope::observe_only();
+    let res = run_with_config_opts(cfg, false);
+    let report = scope.finish();
+    aggregate_report.merge(&report);
+    res.map(|_| ())
+        .map_err(|e| format!("{context} failed: {e}"))
 }
 
 fn check_atomic_output_state(

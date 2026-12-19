@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 const MAX_JSON_DEPTH: usize = 48;
+const LBRACE: u8 = 0x7b;
+const RBRACE: u8 = 0x7d;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Json {
@@ -143,7 +145,7 @@ impl<'a> JsonParser<'a> {
             b'f' => self.parse_lit(b"false", Json::Bool(false)),
             b'"' => self.parse_string().map(Json::String),
             b'[' => self.parse_array(),
-            b'{' => self.parse_object(),
+            LBRACE => self.parse_object(),
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err("unexpected token in JSON".into()),
         };
@@ -314,7 +316,7 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         let mut entries = Vec::new();
         let mut seen = BTreeSet::new();
-        if self.peek() == Some(b'}') {
+        if self.peek() == Some(RBRACE) {
             self.pos += 1;
             return Ok(Json::Object(entries));
         }
@@ -334,7 +336,7 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
-                Some(b'}') => {
+                Some(RBRACE) => {
                     self.pos += 1;
                     return Ok(Json::Object(entries));
                 }

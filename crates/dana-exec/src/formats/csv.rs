@@ -10,6 +10,8 @@ use crate::vm::stream::IntoPushFlow;
 use dana_core::ir::{ExtraColumns, Payload, Source};
 use std::io::{self, BufRead, BufReader, Read};
 
+const MAX_CSV_RECORD_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsvField {
     pub text: String,
@@ -85,6 +87,80 @@ impl<R: BufRead> CsvReader<R> {
         Ok(())
     }
 
+    fn expect_crlf(&mut self, rec_no: usize) -> io::Result<()> {
+        if self.next_byte()? != Some(b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bare CR outside quotes in CSV record {rec_no}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_quoted_field(
+        &mut self,
+        rec_no: usize,
+        field_bytes: &mut Vec<u8>,
+        total_bytes: &mut usize,
+    ) -> io::Result<Option<u8>> {
+        let mut closed = false;
+        let mut cur_byte = None;
+        loop {
+            match self.next_byte()? {
+                None => break,
+                Some(b'"') => match self.next_byte()? {
+                    Some(b'"') => push_record_byte(field_bytes, total_bytes, b'"')?,
+                    other => {
+                        closed = true;
+                        cur_byte = other;
+                        break;
+                    }
+                },
+                Some(b) => push_record_byte(field_bytes, total_bytes, b)?,
+            }
+        }
+        if !closed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unterminated quoted field in CSV record {rec_no}"),
+            ));
+        }
+        if let Some(b) = cur_byte
+            && b != self.delimiter
+            && b != b'\n'
+            && b != b'\r'
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected character after closing quote in CSV record {rec_no}"),
+            ));
+        }
+        Ok(cur_byte)
+    }
+
+    fn read_unquoted_field(
+        &mut self,
+        rec_no: usize,
+        mut cur_byte: Option<u8>,
+        field_bytes: &mut Vec<u8>,
+        total_bytes: &mut usize,
+    ) -> io::Result<Option<u8>> {
+        while let Some(b) = cur_byte {
+            if b == self.delimiter || b == b'\n' || b == b'\r' {
+                break;
+            }
+            if b == b'"' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unescaped quote in unquoted CSV field at record {rec_no}"),
+                ));
+            }
+            push_record_byte(field_bytes, total_bytes, b)?;
+            cur_byte = self.next_byte()?;
+        }
+        Ok(cur_byte)
+    }
+
     pub fn next_record(&mut self, rec_no: usize) -> io::Result<Option<Vec<CsvField>>> {
         self.skip_utf8_bom()?;
         if self.eof && self.pending_pos >= self.pending_len {
@@ -100,12 +176,7 @@ impl<R: BufRead> CsvReader<R> {
             }]));
         }
         if first == b'\r' {
-            if self.next_byte()? != Some(b'\n') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("bare CR outside quotes in CSV record {rec_no}"),
-                ));
-            }
+            self.expect_crlf(rec_no)?;
             return Ok(Some(vec![CsvField {
                 text: String::new(),
                 quoted: false,
@@ -116,82 +187,14 @@ impl<R: BufRead> CsvReader<R> {
         let mut cur_byte = Some(first);
         let mut field_bytes = Vec::new();
         let mut total_bytes = 0usize;
-        const MAX_CSV_RECORD_BYTES: usize = 32 * 1024 * 1024;
         loop {
             field_bytes.clear();
             let quoted = cur_byte == Some(b'"');
-            if quoted {
-                let mut closed = false;
-                loop {
-                    match self.next_byte()? {
-                        None => break,
-                        Some(b'"') => match self.next_byte()? {
-                            Some(b'"') => {
-                                total_bytes += 1;
-                                if total_bytes > MAX_CSV_RECORD_BYTES {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "CSV record exceeds maximum size",
-                                    ));
-                                }
-                                field_bytes.push(b'"');
-                            }
-                            other => {
-                                closed = true;
-                                cur_byte = other;
-                                break;
-                            }
-                        },
-                        Some(b) => {
-                            total_bytes += 1;
-                            if total_bytes > MAX_CSV_RECORD_BYTES {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "CSV record exceeds maximum size",
-                                ));
-                            }
-                            field_bytes.push(b);
-                        }
-                    }
-                }
-                if !closed {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unterminated quoted field in CSV record {rec_no}"),
-                    ));
-                }
-                if let Some(b) = cur_byte
-                    && b != self.delimiter
-                    && b != b'\n'
-                    && b != b'\r'
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unexpected character after closing quote in CSV record {rec_no}"),
-                    ));
-                }
+            cur_byte = if quoted {
+                self.read_quoted_field(rec_no, &mut field_bytes, &mut total_bytes)?
             } else {
-                while let Some(b) = cur_byte {
-                    if b == self.delimiter || b == b'\n' || b == b'\r' {
-                        break;
-                    }
-                    if b == b'"' {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unescaped quote in unquoted CSV field at record {rec_no}"),
-                        ));
-                    }
-                    total_bytes += 1;
-                    if total_bytes > MAX_CSV_RECORD_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "CSV record exceeds maximum size",
-                        ));
-                    }
-                    field_bytes.push(b);
-                    cur_byte = self.next_byte()?;
-                }
-            }
+                self.read_unquoted_field(rec_no, cur_byte, &mut field_bytes, &mut total_bytes)?
+            };
 
             let text = String::from_utf8(field_bytes.clone()).map_err(|e| {
                 io::Error::new(
@@ -209,26 +212,17 @@ impl<R: BufRead> CsvReader<R> {
                             text: String::new(),
                             quoted: false,
                         });
-                        if cur_byte == Some(b'\r') && self.next_byte()? != Some(b'\n') {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("bare CR outside quotes in CSV record {rec_no}"),
-                            ));
+                        if cur_byte == Some(b'\r') {
+                            self.expect_crlf(rec_no)?;
                         }
                         break;
                     }
                 }
                 Some(b'\r') => {
-                    if self.next_byte()? != Some(b'\n') {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("bare CR outside quotes in CSV record {rec_no}"),
-                        ));
-                    }
+                    self.expect_crlf(rec_no)?;
                     break;
                 }
-                Some(b'\n') | None => break,
-                Some(_) => break,
+                Some(b'\n') | None | Some(_) => break,
             }
         }
         Ok(Some(fields))
@@ -291,6 +285,22 @@ impl<R: BufRead> CsvReader<R> {
             None => Ok(None),
         }
     }
+}
+
+fn push_record_byte(
+    field_bytes: &mut Vec<u8>,
+    total_bytes: &mut usize,
+    byte: u8,
+) -> io::Result<()> {
+    *total_bytes += 1;
+    if *total_bytes > MAX_CSV_RECORD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CSV record exceeds maximum size",
+        ));
+    }
+    field_bytes.push(byte);
+    Ok(())
 }
 
 enum FastCsvRow {

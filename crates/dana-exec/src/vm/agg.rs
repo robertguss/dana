@@ -130,34 +130,8 @@ impl AggAcc {
                     *n += 1;
                 }
             }
-            Self::Min(cur) => {
-                let replace = cur.as_ref().is_none_or(|c| compare(p, c) == Ordering::Less);
-                if replace {
-                    let old_bytes = cur.as_ref().map_or(0, payload_bytes);
-                    let new_bytes = payload_bytes(p);
-                    if new_bytes > old_bytes {
-                        mem.reserve(new_bytes - old_bytes)?;
-                    } else if old_bytes > new_bytes {
-                        mem.release(old_bytes - new_bytes);
-                    }
-                    *cur = Some(p.clone());
-                }
-            }
-            Self::Max(cur) => {
-                let replace = cur
-                    .as_ref()
-                    .is_none_or(|c| compare(p, c) == Ordering::Greater);
-                if replace {
-                    let old_bytes = cur.as_ref().map_or(0, payload_bytes);
-                    let new_bytes = payload_bytes(p);
-                    if new_bytes > old_bytes {
-                        mem.reserve(new_bytes - old_bytes)?;
-                    } else if old_bytes > new_bytes {
-                        mem.release(old_bytes - new_bytes);
-                    }
-                    *cur = Some(p.clone());
-                }
-            }
+            Self::Min(cur) => update_extremum(cur, p, Ordering::Less, mem)?,
+            Self::Max(cur) => update_extremum(cur, p, Ordering::Greater, mem)?,
             Self::Samples { vals, .. } => {
                 mem.reserve(payload_bytes(p))?;
                 vals.push(p.clone());
@@ -172,16 +146,7 @@ impl AggAcc {
                 let Payload::Decimal(v) = *p else {
                     return Err(VmError::Code(Code::Invalid));
                 };
-                if let Some(cur) = *small {
-                    if let Some(next) = cur.checked_add(v).filter(|&x| x != i128::MIN) {
-                        *small = Some(next);
-                    } else {
-                        *big = BigInt::from(cur).add(&BigInt::from(v));
-                        *small = None;
-                    }
-                } else {
-                    *big = big.add(&BigInt::from(v));
-                }
+                add_decimal_sum(small, big, v);
             }
             Self::SumFloat(acc) => {
                 let Payload::Float(bits) = *p else {
@@ -206,16 +171,7 @@ impl AggAcc {
                     return Err(VmError::Code(Code::Invalid));
                 };
                 *count += 1;
-                if let Some(cur) = *small_sum {
-                    if let Some(next) = cur.checked_add(v).filter(|&x| x != i128::MIN) {
-                        *small_sum = Some(next);
-                    } else {
-                        *big_sum = BigInt::from(cur).add(&BigInt::from(v));
-                        *small_sum = None;
-                    }
-                } else {
-                    *big_sum = big_sum.add(&BigInt::from(v));
-                }
+                add_decimal_sum(small_sum, big_sum, v);
             }
             Self::MeanFloat { count, sum } => {
                 let Payload::Float(bits) = *p else {
@@ -332,6 +288,39 @@ impl AggAcc {
                 }
             }
         }
+    }
+}
+
+fn update_extremum(
+    cur: &mut Option<Payload>,
+    p: &Payload,
+    want: Ordering,
+    mem: &mut MemoryReservation,
+) -> Result<(), VmError> {
+    let replace = cur.as_ref().is_none_or(|c| compare(p, c) == want);
+    if replace {
+        let old_bytes = cur.as_ref().map_or(0, payload_bytes);
+        let new_bytes = payload_bytes(p);
+        if new_bytes > old_bytes {
+            mem.reserve(new_bytes - old_bytes)?;
+        } else if old_bytes > new_bytes {
+            mem.release(old_bytes - new_bytes);
+        }
+        *cur = Some(p.clone());
+    }
+    Ok(())
+}
+
+fn add_decimal_sum(small: &mut Option<i128>, big: &mut BigInt, v: i128) {
+    if let Some(cur) = *small {
+        if let Some(next) = cur.checked_add(v).filter(|&x| x != i128::MIN) {
+            *small = Some(next);
+        } else {
+            *big = BigInt::from(cur).add(&BigInt::from(v));
+            *small = None;
+        }
+    } else {
+        *big = big.add(&BigInt::from(v));
     }
 }
 

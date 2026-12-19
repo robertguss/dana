@@ -160,6 +160,208 @@ fn build_target_lineage(unit: &CheckedUnit, sink_name: Option<&str>, plan_idx: u
     Json::Object(obj)
 }
 
+fn record_read_source(
+    program: &Program,
+    src_idx: usize,
+    arm: Arm,
+    col: String,
+    source_cols: &mut BTreeSet<SourceColRef>,
+) {
+    let Some(src) = program.sources.get(src_idx) else {
+        return;
+    };
+    let (arm_str, raw_col) = match arm {
+        Arm::Ok => {
+            let raw = src
+                .columns
+                .iter()
+                .find(|c| c.name == col)
+                .map_or_else(|| col.clone(), |c| c.raw.clone());
+            ("ok", raw)
+        }
+        Arm::Bad => ("bad", col.clone()),
+    };
+    source_cols.insert(SourceColRef {
+        source: src.name.clone(),
+        arm: arm_str,
+        column: col,
+        raw_column: raw_col,
+    });
+}
+
+fn push_expr_ancestors(
+    pi: usize,
+    parent: usize,
+    expr: &Expr,
+    transforms: &mut BTreeSet<TransformEntry>,
+    stack: &mut Vec<(usize, String)>,
+) {
+    let mut refs = BTreeSet::new();
+    collect_expr_refs_and_transforms(pi, expr, &mut refs, transforms);
+    for r in refs {
+        stack.push((parent, r));
+    }
+}
+
+fn trace_window_col(
+    pi: usize,
+    op: &Op,
+    col: String,
+    transforms: &mut BTreeSet<TransformEntry>,
+    stack: &mut Vec<(usize, String)>,
+) {
+    let Op::Window(j, parts, orders, wins) = op else {
+        return;
+    };
+    let Some((_, win)) = wins.iter().find(|(n, _)| *n == col) else {
+        stack.push((*j, col));
+        return;
+    };
+    let mut refs = BTreeSet::new();
+    for p in parts {
+        refs.insert(p.clone());
+    }
+    for o in orders {
+        match o {
+            Order::Asc(c) | Order::Desc(c) => {
+                refs.insert(c.clone());
+            }
+        }
+    }
+    let arg = match win {
+        Win::Lag(e) | Win::Lead(e) | Win::RunningSum(e) | Win::RollingMean(e, _) => Some(e),
+        Win::RowNumber | Win::Rank => None,
+    };
+    if let Some(expr) = arg {
+        collect_expr_refs_and_transforms(pi, expr, &mut refs, transforms);
+    }
+    for r in refs {
+        stack.push((*j, r));
+    }
+}
+
+fn trace_privacy_step(
+    pi: usize,
+    op: &Op,
+    col: String,
+    step_tags: Vec<String>,
+    transforms: &mut BTreeSet<TransformEntry>,
+    stack: &mut Vec<(usize, String)>,
+) {
+    match op {
+        Op::Shuffle(j) => {
+            transforms.insert(TransformEntry {
+                plan: pi,
+                kind: "shuffle",
+                detail: String::new(),
+                approved_tags: step_tags,
+            });
+            stack.push((*j, col));
+        }
+        Op::Redact(j, cols) => {
+            if cols.contains(&col) {
+                transforms.insert(TransformEntry {
+                    plan: pi,
+                    kind: "redact",
+                    detail: col,
+                    approved_tags: step_tags,
+                });
+            } else {
+                stack.push((*j, col));
+            }
+        }
+        Op::Pseudonymize(j, target, key, ver) => {
+            if *target == col {
+                transforms.insert(TransformEntry {
+                    plan: pi,
+                    kind: "pseudonymize",
+                    detail: format!("key={key} version={ver}"),
+                    approved_tags: step_tags,
+                });
+            }
+            stack.push((*j, col));
+        }
+        Op::Groups(j, min, person, mode) => {
+            let mode_str = match mode {
+                Mode::Drop => "drop",
+                Mode::Mask => "mask",
+            };
+            transforms.insert(TransformEntry {
+                plan: pi,
+                kind: "suppress_small_groups",
+                detail: format!("min={min} distinct_by={person} mode={mode_str}"),
+                approved_tags: step_tags,
+            });
+            stack.push((*j, col));
+        }
+        Op::Cells(j, min, person, cols) => {
+            if cols.contains(&col) {
+                transforms.insert(TransformEntry {
+                    plan: pi,
+                    kind: "suppress_small_cells",
+                    detail: format!("min={min} distinct_by={person}"),
+                    approved_tags: step_tags,
+                });
+            }
+            stack.push((*j, col));
+        }
+        Op::Declassify(j, target, reason) => {
+            if *target == col {
+                transforms.insert(TransformEntry {
+                    plan: pi,
+                    kind: "declassify",
+                    detail: format!("reason={reason}"),
+                    approved_tags: step_tags,
+                });
+            }
+            stack.push((*j, col));
+        }
+        _ => {}
+    }
+}
+
+fn trace_reshape_or_join_step(
+    program: &Program,
+    op: &Op,
+    col: String,
+    stack: &mut Vec<(usize, String)>,
+) {
+    match op {
+        Op::Join(kind, a, b, _) => {
+            if program.plans[*a].0.field(&col).is_ok() {
+                stack.push((*a, col.clone()));
+            }
+            if !matches!(kind, crate::ir::Kind::Semi | crate::ir::Kind::Anti)
+                && program.plans[*b].0.field(&col).is_ok()
+            {
+                stack.push((*b, col));
+            }
+        }
+        Op::Union(a, b) => {
+            stack.push((*a, col.clone()));
+            stack.push((*b, col));
+        }
+        Op::Wider(j, names_col, vals_col, cols) => {
+            if cols.contains(&col) {
+                stack.push((*j, vals_col.clone()));
+                stack.push((*j, names_col.clone()));
+            } else {
+                stack.push((*j, col));
+            }
+        }
+        Op::Longer(j, melt_cols, name_col, val_col) => {
+            if col == *val_col {
+                for m in melt_cols {
+                    stack.push((*j, m.clone()));
+                }
+            } else if col != *name_col {
+                stack.push((*j, col));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn trace_column_ancestry(
     program: &Program,
     context: &Context,
@@ -170,7 +372,6 @@ fn trace_column_ancestry(
     let mut transforms = BTreeSet::new();
     let mut visited: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut stack: Vec<(usize, String)> = vec![(start_plan, start_col.to_owned())];
-
     let approvals_by_step = build_approvals_map(context);
 
     while let Some((pi, col)) = stack.pop() {
@@ -183,25 +384,7 @@ fn trace_column_ancestry(
         let step_tags = approvals_by_step.get(&pi).cloned().unwrap_or_default();
         match &plan.1 {
             Op::Read(src_idx, arm) => {
-                if let Some(src) = program.sources.get(*src_idx) {
-                    let (arm_str, raw_col) = match arm {
-                        Arm::Ok => {
-                            let raw = src
-                                .columns
-                                .iter()
-                                .find(|c| c.name == col)
-                                .map_or_else(|| col.clone(), |c| c.raw.clone());
-                            ("ok", raw)
-                        }
-                        Arm::Bad => ("bad", col.clone()),
-                    };
-                    source_cols.insert(SourceColRef {
-                        source: src.name.clone(),
-                        arm: arm_str,
-                        column: col,
-                        raw_column: raw_col,
-                    });
-                }
+                record_read_source(program, *src_idx, *arm, col, &mut source_cols);
             }
             Op::Where(j, _)
             | Op::Select(j, _)
@@ -209,18 +392,7 @@ fn trace_column_ancestry(
             | Op::Sort(j, _)
             | Op::Limit(j, _)
             | Op::Distinct(j)
-            | Op::Dedupe(j, _) => {
-                stack.push((*j, col));
-            }
-            Op::Shuffle(j) => {
-                transforms.insert(TransformEntry {
-                    plan: pi,
-                    kind: "shuffle",
-                    detail: String::new(),
-                    approved_tags: step_tags,
-                });
-                stack.push((*j, col));
-            }
+            | Op::Dedupe(j, _) => stack.push((*j, col)),
             Op::Rename(j, pairs) => {
                 let prev = pairs
                     .iter()
@@ -231,28 +403,10 @@ fn trace_column_ancestry(
             }
             Op::Derive(j, binds) => {
                 if let Some((_, expr)) = binds.iter().find(|(n, _)| *n == col) {
-                    let mut refs = BTreeSet::new();
-                    collect_expr_refs_and_transforms(pi, expr, &mut refs, &mut transforms);
-                    for r in refs {
-                        stack.push((*j, r));
-                    }
+                    push_expr_ancestors(pi, *j, expr, &mut transforms, &mut stack);
                 } else {
                     stack.push((*j, col));
                 }
-            }
-            Op::Join(kind, a, b, _) => {
-                if program.plans[*a].0.field(&col).is_ok() {
-                    stack.push((*a, col.clone()));
-                }
-                if !matches!(kind, crate::ir::Kind::Semi | crate::ir::Kind::Anti)
-                    && program.plans[*b].0.field(&col).is_ok()
-                {
-                    stack.push((*b, col));
-                }
-            }
-            Op::Union(a, b) => {
-                stack.push((*a, col.clone()));
-                stack.push((*b, col));
             }
             Op::Summarize(j, keys, aggs) => {
                 if keys.contains(&col) {
@@ -260,117 +414,22 @@ fn trace_column_ancestry(
                 } else if let Some((_, agg)) = aggs.iter().find(|(n, _)| *n == col)
                     && let Some(expr) = agg.arg()
                 {
-                    let mut refs = BTreeSet::new();
-                    collect_expr_refs_and_transforms(pi, expr, &mut refs, &mut transforms);
-                    for r in refs {
-                        stack.push((*j, r));
-                    }
+                    push_expr_ancestors(pi, *j, expr, &mut transforms, &mut stack);
                 }
             }
-            Op::Window(j, parts, orders, wins) => {
-                if let Some((_, win)) = wins.iter().find(|(n, _)| *n == col) {
-                    let mut refs = BTreeSet::new();
-                    for p in parts {
-                        refs.insert(p.clone());
-                    }
-                    for o in orders {
-                        match o {
-                            Order::Asc(c) | Order::Desc(c) => {
-                                refs.insert(c.clone());
-                            }
-                        }
-                    }
-                    let arg = match win {
-                        Win::Lag(e)
-                        | Win::Lead(e)
-                        | Win::RunningSum(e)
-                        | Win::RollingMean(e, _) => Some(e),
-                        Win::RowNumber | Win::Rank => None,
-                    };
-                    if let Some(expr) = arg {
-                        collect_expr_refs_and_transforms(pi, expr, &mut refs, &mut transforms);
-                    }
-                    for r in refs {
-                        stack.push((*j, r));
-                    }
-                } else {
-                    stack.push((*j, col));
-                }
+            Op::Window(..) => {
+                trace_window_col(pi, &plan.1, col, &mut transforms, &mut stack);
             }
-            Op::Wider(j, names_col, vals_col, cols) => {
-                if cols.contains(&col) {
-                    stack.push((*j, vals_col.clone()));
-                    stack.push((*j, names_col.clone()));
-                } else {
-                    stack.push((*j, col));
-                }
+            Op::Join(..) | Op::Union(..) | Op::Wider(..) | Op::Longer(..) => {
+                trace_reshape_or_join_step(program, &plan.1, col, &mut stack);
             }
-            Op::Longer(j, melt_cols, name_col, val_col) => {
-                if col == *val_col {
-                    for m in melt_cols {
-                        stack.push((*j, m.clone()));
-                    }
-                } else if col != *name_col {
-                    stack.push((*j, col));
-                }
-            }
-            Op::Redact(j, cols) => {
-                if cols.contains(&col) {
-                    transforms.insert(TransformEntry {
-                        plan: pi,
-                        kind: "redact",
-                        detail: col,
-                        approved_tags: step_tags,
-                    });
-                } else {
-                    stack.push((*j, col));
-                }
-            }
-            Op::Pseudonymize(j, target, key, ver) => {
-                if *target == col {
-                    transforms.insert(TransformEntry {
-                        plan: pi,
-                        kind: "pseudonymize",
-                        detail: format!("key={key} version={ver}"),
-                        approved_tags: step_tags,
-                    });
-                }
-                stack.push((*j, col));
-            }
-            Op::Groups(j, min, person, mode) => {
-                let mode_str = match mode {
-                    Mode::Drop => "drop",
-                    Mode::Mask => "mask",
-                };
-                transforms.insert(TransformEntry {
-                    plan: pi,
-                    kind: "suppress_small_groups",
-                    detail: format!("min={min} distinct_by={person} mode={mode_str}"),
-                    approved_tags: step_tags,
-                });
-                stack.push((*j, col));
-            }
-            Op::Cells(j, min, person, cols) => {
-                if cols.contains(&col) {
-                    transforms.insert(TransformEntry {
-                        plan: pi,
-                        kind: "suppress_small_cells",
-                        detail: format!("min={min} distinct_by={person}"),
-                        approved_tags: step_tags,
-                    });
-                }
-                stack.push((*j, col));
-            }
-            Op::Declassify(j, target, reason) => {
-                if *target == col {
-                    transforms.insert(TransformEntry {
-                        plan: pi,
-                        kind: "declassify",
-                        detail: format!("reason={reason}"),
-                        approved_tags: step_tags,
-                    });
-                }
-                stack.push((*j, col));
+            Op::Shuffle(_)
+            | Op::Redact(..)
+            | Op::Pseudonymize(..)
+            | Op::Groups(..)
+            | Op::Cells(..)
+            | Op::Declassify(..) => {
+                trace_privacy_step(pi, &plan.1, col, step_tags, &mut transforms, &mut stack);
             }
         }
     }

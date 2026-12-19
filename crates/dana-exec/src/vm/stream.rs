@@ -417,24 +417,7 @@ impl UnaryStage {
                 out.push(ColumnBatch::from_cols(cols, batch.len));
             }
             Self::Derive { slots, out_tys, .. } => {
-                let mut derived_builders: Vec<ColumnBuilder> = slots
-                    .iter()
-                    .map(|(pos, _)| ColumnBuilder::new(out_tys[*pos], batch.len))
-                    .collect();
-                for r in 0..batch.len {
-                    for (slot_idx, (_, ce)) in slots.iter().enumerate() {
-                        let val = eval_expr_row(ce, &batch, r)?;
-                        derived_builders[slot_idx].push_payload(&val);
-                    }
-                }
-                let mut cols = batch.cols;
-                cols.resize_with(out_tys.len(), || {
-                    Column::empty(ScalarTy::required(Base::Int))
-                });
-                for ((pos, _), builder) in slots.iter().zip(derived_builders) {
-                    cols[*pos] = builder.finish();
-                }
-                out.push(ColumnBatch::from_cols(cols, batch.len));
+                out.push(eval_derive_batch(batch, slots, out_tys)?);
             }
             Self::Limit { remaining } => {
                 if *remaining == 0 || batch.is_empty() {
@@ -450,15 +433,7 @@ impl UnaryStage {
                 }
             }
             Self::Redact { indices, tys } => {
-                let mut batch = batch;
-                for (&ci, &ty) in indices.iter().zip(tys.iter()) {
-                    let mut b = ColumnBuilder::new(ty, batch.len);
-                    for _ in 0..batch.len {
-                        b.push_text("[REDACTED]");
-                    }
-                    batch.cols[ci] = b.finish();
-                }
-                out.push(batch);
+                out.push(eval_redact_batch(batch, indices, tys));
             }
             Self::Pseudonymize {
                 col_idx,
@@ -470,35 +445,19 @@ impl UnaryStage {
                 macs,
                 secret,
             } => {
-                let mut batch = batch;
-                let src_col = &batch.cols[*col_idx];
-                let mut b = ColumnBuilder::new(*out_ty, batch.len);
-                for r in 0..batch.len {
-                    let v = Value(*in_ty, src_col.get_payload(r));
-                    let digest = if let Some(macs) = macs {
-                        let mut found = macs.iter().filter(|m| {
-                            m.0 == *key_name && m.1 == *version && m.2 == *col_name && m.3 == v
-                        });
-                        let d = found.next().ok_or(Code::Invalid)?.4;
-                        if found.next().is_some() {
-                            return Err(VmError::Code(Code::Invalid));
-                        }
-                        d
-                    } else if let Some(key_bytes) = secret {
-                        let preimage = format!(
-                            "(pseudonym {} {} {})\n",
-                            version,
-                            quote(col_name),
-                            v.render()
-                        );
-                        hmac_sha256(key_bytes.as_bytes(), preimage.as_bytes())
-                    } else {
-                        return Err(VmError::Code(Code::Denied));
-                    };
-                    b.push_text(&format!("{version}-{}", hex(&digest)));
-                }
-                batch.cols[*col_idx] = b.finish();
-                out.push(batch);
+                out.push(eval_pseudonymize_batch(
+                    batch,
+                    &PseudonymizeParams {
+                        col_idx: *col_idx,
+                        col_name,
+                        in_ty: *in_ty,
+                        out_ty: *out_ty,
+                        key_name,
+                        version: *version,
+                        macs: macs.as_deref(),
+                        secret: secret.as_deref(),
+                    },
+                )?);
             }
             Self::Longer {
                 in_ty,
@@ -513,18 +472,7 @@ impl UnaryStage {
                 builder,
                 mem,
             } => {
-                for r in 0..batch.len {
-                    if let Some(added) = seen.insert_batch_row_tracked(&batch.cols, key_indices, r)
-                    {
-                        mem.reserve(added)?;
-                        builder.push_batch_row(&batch, r);
-                        if builder.is_full()
-                            && let Some(full) = builder.flush()
-                        {
-                            out.push(full);
-                        }
-                    }
-                }
+                eval_dedupe_batch(&batch, key_indices, seen, builder, mem, out)?;
             }
         }
         Ok(())
@@ -554,6 +502,112 @@ impl UnaryStage {
             out.push(rem);
         }
     }
+}
+
+fn eval_derive_batch(
+    batch: ColumnBatch,
+    slots: &[(usize, CompiledExpr)],
+    out_tys: &[ScalarTy],
+) -> Result<ColumnBatch, VmError> {
+    let mut derived_builders: Vec<ColumnBuilder> = slots
+        .iter()
+        .map(|(pos, _)| ColumnBuilder::new(out_tys[*pos], batch.len))
+        .collect();
+    for r in 0..batch.len {
+        for (slot_idx, (_, ce)) in slots.iter().enumerate() {
+            let val = eval_expr_row(ce, &batch, r)?;
+            derived_builders[slot_idx].push_payload(&val);
+        }
+    }
+    let mut cols = batch.cols;
+    cols.resize_with(out_tys.len(), || {
+        Column::empty(ScalarTy::required(Base::Int))
+    });
+    for ((pos, _), builder) in slots.iter().zip(derived_builders) {
+        cols[*pos] = builder.finish();
+    }
+    Ok(ColumnBatch::from_cols(cols, batch.len))
+}
+
+fn eval_redact_batch(mut batch: ColumnBatch, indices: &[usize], tys: &[ScalarTy]) -> ColumnBatch {
+    for (&ci, &ty) in indices.iter().zip(tys.iter()) {
+        let mut b = ColumnBuilder::new(ty, batch.len);
+        for _ in 0..batch.len {
+            b.push_text("[REDACTED]");
+        }
+        batch.cols[ci] = b.finish();
+    }
+    batch
+}
+
+struct PseudonymizeParams<'a> {
+    col_idx: usize,
+    col_name: &'a str,
+    in_ty: ScalarTy,
+    out_ty: ScalarTy,
+    key_name: &'a str,
+    version: usize,
+    macs: Option<&'a [MacEntry]>,
+    secret: Option<&'a SecretBuf>,
+}
+
+fn eval_pseudonymize_batch(
+    mut batch: ColumnBatch,
+    params: &PseudonymizeParams<'_>,
+) -> Result<ColumnBatch, VmError> {
+    let src_col = &batch.cols[params.col_idx];
+    let mut b = ColumnBuilder::new(params.out_ty, batch.len);
+    for r in 0..batch.len {
+        let v = Value(params.in_ty, src_col.get_payload(r));
+        let digest = if let Some(macs) = params.macs {
+            let mut found = macs.iter().filter(|m| {
+                m.0 == params.key_name
+                    && m.1 == params.version
+                    && m.2 == params.col_name
+                    && m.3 == v
+            });
+            let d = found.next().ok_or(Code::Invalid)?.4;
+            if found.next().is_some() {
+                return Err(VmError::Code(Code::Invalid));
+            }
+            d
+        } else if let Some(key_bytes) = params.secret {
+            let preimage = format!(
+                "(pseudonym {} {} {})\n",
+                params.version,
+                quote(params.col_name),
+                v.render()
+            );
+            hmac_sha256(key_bytes.as_bytes(), preimage.as_bytes())
+        } else {
+            return Err(VmError::Code(Code::Denied));
+        };
+        b.push_text(&format!("{}-{}", params.version, hex(&digest)));
+    }
+    batch.cols[params.col_idx] = b.finish();
+    Ok(batch)
+}
+
+fn eval_dedupe_batch(
+    batch: &ColumnBatch,
+    key_indices: &[usize],
+    seen: &mut ExactKeySet,
+    builder: &mut BatchBuilder,
+    mem: &mut MemoryReservation,
+    out: &mut Vec<ColumnBatch>,
+) -> Result<(), VmError> {
+    for r in 0..batch.len {
+        if let Some(added) = seen.insert_batch_row_tracked(&batch.cols, key_indices, r) {
+            mem.reserve(added)?;
+            builder.push_batch_row(batch, r);
+            if builder.is_full()
+                && let Some(full) = builder.flush()
+            {
+                out.push(full);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct ChainConsumer {

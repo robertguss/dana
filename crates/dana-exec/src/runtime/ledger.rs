@@ -23,6 +23,12 @@ pub(crate) const LEDGER_VERSION: u64 = 1;
 const MAX_LEDGER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
 
+const _: () = {
+    assert!(LEDGER_VERSION == 1);
+    assert!(MAX_LEDGER_BYTES >= 1024 * 1024);
+    assert!(MAX_IDEMPOTENCY_KEY_BYTES > 0);
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerRelease {
     pub sink: String,
@@ -122,7 +128,7 @@ impl LedgerState {
                 let id = prep.run_id.clone();
                 self.run_order.push(id.clone());
                 self.runs.insert(
-                    id,
+                    id.clone(),
                     RunState {
                         prepared: prep,
                         committed_sinks: BTreeSet::new(),
@@ -131,6 +137,8 @@ impl LedgerState {
                         failed_sink: None,
                     },
                 );
+                assert!(self.runs.contains_key(&id));
+                assert_eq!(self.run_order.last().map(String::as_str), Some(id.as_str()));
                 Ok(())
             }
             LedgerRecord::SinkCommitted {
@@ -154,6 +162,8 @@ impl LedgerState {
                 run.committed = true;
                 run.failed = false;
                 run.failed_sink = None;
+                assert!(run.committed);
+                assert!(!run.failed);
                 Ok(())
             }
             LedgerRecord::Failed {

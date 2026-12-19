@@ -73,7 +73,9 @@ fn format_lit(lit: &Lit, out: &mut String) {
 }
 
 fn format_schema(s: &SchemaDecl, out: &mut String) {
-    let _ = writeln!(out, "schema {} {{", s.name.name);
+    let _ = write!(out, "schema {} ", s.name.name);
+    out.push('\x7b');
+    out.push('\n');
     for f in &s.fields {
         let _ = write!(out, "  {}: {}", f.name.name, fmt_ty(f.ty));
         if let Some(alias) = &f.alias {
@@ -92,7 +94,7 @@ fn format_schema(s: &SchemaDecl, out: &mut String) {
         let cols: Vec<String> = key.iter().map(|k| format!(".{}", k.name)).collect();
         let _ = writeln!(out, "  key({})", cols.join(", "));
     }
-    out.push('}');
+    out.push('\x7d');
 }
 
 fn format_file_path(spec: &FilePathSpec, out: &mut String) {
@@ -248,6 +250,79 @@ fn fmt_ref(r: &TableRef) -> String {
     }
 }
 
+fn format_join_verb(kind: Kind, r: &TableRef, on: &[Ident], out: &mut String) {
+    let kw = match kind {
+        Kind::One => "join_one",
+        Kind::ManyToOne => "join_many_to_one",
+        Kind::Many => "join_many",
+        Kind::LeftOne => "left_join_one",
+        Kind::LeftManyToOne => "left_join_many_to_one",
+        Kind::LeftMany => "left_join_many",
+        Kind::Semi => "semi_join",
+        Kind::Anti => "anti_join",
+    };
+    let _ = write!(out, "{kw}({}, on: {})", fmt_ref(r), fmt_cols(on));
+}
+
+fn format_privacy_verb(kind: &VerbKind, out: &mut String) {
+    match kind {
+        VerbKind::Redact(cols) => {
+            let _ = write!(out, "redact({})", fmt_cols(cols));
+        }
+        VerbKind::Pseudonymize { col, key, version } => {
+            let _ = write!(
+                out,
+                "pseudonymize(.{}, key: secret({}), version: {})",
+                col.name,
+                fmt_str(key),
+                version.raw
+            );
+        }
+        VerbKind::SuppressSmallGroups {
+            min,
+            distinct_by,
+            mode,
+        } => {
+            let _ = write!(
+                out,
+                "suppress_small_groups(min: {}, distinct_by: .{}",
+                min.raw, distinct_by.name
+            );
+            if let Some(m) = mode {
+                let m_str = match m {
+                    Mode::Drop => "drop",
+                    Mode::Mask => "mask",
+                };
+                let _ = write!(out, ", mode: {m_str}");
+            }
+            out.push(')');
+        }
+        VerbKind::SuppressSmallCells {
+            min,
+            distinct_by,
+            columns,
+        } => {
+            let _ = write!(
+                out,
+                "suppress_small_cells(min: {}, distinct_by: .{}, columns: [{}])",
+                min.raw,
+                distinct_by.name,
+                fmt_cols(columns)
+            );
+        }
+        VerbKind::Shuffle => out.push_str("shuffle"),
+        VerbKind::Declassify { col, reason } => {
+            let _ = write!(
+                out,
+                "declassify(.{}, reason: {})",
+                col.name,
+                fmt_str(reason)
+            );
+        }
+        _ => {}
+    }
+}
+
 fn format_verb(v: &Verb, out: &mut String) {
     match &v.kind {
         VerbKind::Where(e) => {
@@ -283,19 +358,7 @@ fn format_verb(v: &Verb, out: &mut String) {
         VerbKind::DedupeBy(cols) => {
             let _ = write!(out, "dedupe_by({})", fmt_cols(cols));
         }
-        VerbKind::Join(kind, r, on) => {
-            let kw = match kind {
-                Kind::One => "join_one",
-                Kind::ManyToOne => "join_many_to_one",
-                Kind::Many => "join_many",
-                Kind::LeftOne => "left_join_one",
-                Kind::LeftManyToOne => "left_join_many_to_one",
-                Kind::LeftMany => "left_join_many",
-                Kind::Semi => "semi_join",
-                Kind::Anti => "anti_join",
-            };
-            let _ = write!(out, "{kw}({}, on: {})", fmt_ref(r), fmt_cols(on));
-        }
+        VerbKind::Join(kind, r, on) => format_join_verb(*kind, r, on, out),
         VerbKind::Union(r) => {
             let _ = write!(out, "union({})", fmt_ref(r));
         }
@@ -351,59 +414,12 @@ fn format_verb(v: &Verb, out: &mut String) {
                 values.name
             );
         }
-        VerbKind::Redact(cols) => {
-            let _ = write!(out, "redact({})", fmt_cols(cols));
-        }
-        VerbKind::Pseudonymize { col, key, version } => {
-            let _ = write!(
-                out,
-                "pseudonymize(.{}, key: secret({}), version: {})",
-                col.name,
-                fmt_str(key),
-                version.raw
-            );
-        }
-        VerbKind::SuppressSmallGroups {
-            min,
-            distinct_by,
-            mode,
-        } => {
-            let _ = write!(
-                out,
-                "suppress_small_groups(min: {}, distinct_by: .{}",
-                min.raw, distinct_by.name
-            );
-            if let Some(m) = mode {
-                let m_str = match m {
-                    Mode::Drop => "drop",
-                    Mode::Mask => "mask",
-                };
-                let _ = write!(out, ", mode: {m_str}");
-            }
-            out.push(')');
-        }
-        VerbKind::SuppressSmallCells {
-            min,
-            distinct_by,
-            columns,
-        } => {
-            let _ = write!(
-                out,
-                "suppress_small_cells(min: {}, distinct_by: .{}, columns: [{}])",
-                min.raw,
-                distinct_by.name,
-                fmt_cols(columns)
-            );
-        }
-        VerbKind::Shuffle => out.push_str("shuffle"),
-        VerbKind::Declassify { col, reason } => {
-            let _ = write!(
-                out,
-                "declassify(.{}, reason: {})",
-                col.name,
-                fmt_str(reason)
-            );
-        }
+        VerbKind::Redact(_)
+        | VerbKind::Pseudonymize { .. }
+        | VerbKind::SuppressSmallGroups { .. }
+        | VerbKind::SuppressSmallCells { .. }
+        | VerbKind::Shuffle
+        | VerbKind::Declassify { .. } => format_privacy_verb(&v.kind, out),
     }
 }
 
@@ -435,7 +451,9 @@ fn fmt_win(w: &WinSpec) -> String {
 }
 
 fn format_test(t: &TestDecl, out: &mut String) {
-    let _ = writeln!(out, "test {} {{", fmt_str(&t.title));
+    let _ = write!(out, "test {} ", fmt_str(&t.title));
+    out.push('\x7b');
+    out.push('\n');
     for f in &t.fakes {
         match f {
             FakeSpec::Db(src, tbl, _) => {
@@ -465,13 +483,13 @@ fn format_test(t: &TestDecl, out: &mut String) {
             }
         }
     }
-    out.push('}');
+    out.push('\x7d');
 }
 
 fn format_table_lit(tbl: &TableLit, indent: usize, out: &mut String) {
     let pad = " ".repeat(indent);
     let inner = " ".repeat(indent + 2);
-    out.push_str("table {\n");
+    out.push_str("table \x7b\n");
     let hdrs: Vec<&str> = tbl.headers.iter().map(|h| h.name.as_str()).collect();
     let _ = writeln!(out, "{inner}| {} |", hdrs.join(" | "));
     let dashes: Vec<&str> = tbl.headers.iter().map(|_| "---").collect();
@@ -480,7 +498,8 @@ fn format_table_lit(tbl: &TableLit, indent: usize, out: &mut String) {
         let cells: Vec<String> = row.iter().map(fmt_expr).collect();
         let _ = writeln!(out, "{inner}| {} |", cells.join(" | "));
     }
-    let _ = write!(out, "{pad}}}");
+    out.push_str(&pad);
+    out.push('\x7d');
 }
 
 fn fmt_ty(ty: ScalarTy) -> String {
@@ -542,7 +561,7 @@ pub(super) fn fmt_str_inner(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '$' if bytes.get(idx + 1) == Some(&b'{') => out.push_str("\\$"),
+            '$' if bytes.get(idx + 1) == Some(&0x7b) => out.push_str("\\$"),
             _ => out.push(ch),
         }
     }
