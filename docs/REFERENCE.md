@@ -183,7 +183,7 @@ Use `dana COMMAND FILE` unless specified. `check`, `run`, `dry-run`, `explain` a
 | ledger | Inspect private execution ledger status (`dana ledger status [--ledger PATH] [--json]`): committed, failed, and in-progress runs, per-sink progress, and cross-run `release_budget` usage without exposing raw data. |
 | test | Run isolated synthetic fixtures with exact assertion spans and full bounded synthetic diffs. |
 | format | Print deterministic equivalent source, idempotently. |
-| schema-sync | Propose lock from approved catalog, require independent human installation. |
+| schema-sync | Propose lock from approved DB catalog (`--db`) and/or CSV/TSV/Parquet file headers/footers (`--root DIR --file REL \| --dir REL`), reading zero data rows and requiring independent human installation. |
 | infer-schema | Propose schema from authorized metadata without samples or lowering floors. |
 | guide | No file. Print embedded reference. |
 

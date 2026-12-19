@@ -74,22 +74,22 @@ def Agg.sensitive : Agg → Bool
   | _ => true
 
 theorem checked_measure {a t ty} (ok : Agg.checkedType a t = .ok ty) (sensitive : a.sensitive) :
-    ∀ e, a.arg = some e → validExpr t.fields e ∧ e.grain.risk = .current := by
+    ∀ e, a.measureArg = some e → validExpr t.fields e ∧ e.grain.risk = .current := by
   unfold Agg.checkedType at ok
   split at ok <;> try contradiction
   rename_i h
-  cases a <;> simp [Agg.sensitive,Agg.allowed,Agg.arg] at h sensitive ⊢ <;> grind
+  cases a <;> simp [Agg.sensitive,Agg.allowed,Agg.measureArg,Agg.arg] at h sensitive ⊢ <;> grind
 
 def groupLineage (t : TableTy) (j : Nat) (deps : Dependencies) (a : Agg)
     (group : List Value × List IndexedRow) : Lineage :=
-  group.2.flatMap (contributes (usesInput t a) (materialized j deps a.arg))
+  group.2.flatMap (contributes (usesInput t a) (materialized j deps a.measureArg))
 
 theorem grouped_current {t : TableTy} {rows deps}
     (fields : currentFields t.fields rows deps) (aligned : alignedFields t.fields rows deps)
     (reads j ns a ty) (ok : Agg.checkedType a t = .ok ty) (sensitive : a.sensitive) :
-    carries ⟨.current,measureOrigins t reads j a.arg⟩ (indexedPartitions t.names ns rows)
+    carries ⟨.current,measureOrigins t reads j a.measureArg⟩ (indexedPartitions t.names ns rows)
       (groupLineage t j deps a) := by
-  have valid := materialized_current fields aligned reads j a.arg (checked_measure ok sensitive)
+  have valid := materialized_current fields aligned reads j a.measureArg (checked_measure ok sensitive)
   refine ⟨?_,fun u => summary_contributors u _ _ _ _ _ (valid.2 u)⟩
   intro g hg u hu
   obtain ⟨k,_,rfl⟩ := List.mem_map.mp hg
@@ -107,7 +107,7 @@ theorem group_bound {t : TableTy} {rows deps}
     (fields : currentFields t.fields rows deps) (aligned : alignedFields t.fields rows deps)
     (j ns a ty) (ok : Agg.checkedType a t = .ok ty) (sensitive : a.sensitive)
     (g) (mem : g ∈ indexedPartitions t.names ns rows) (u) :
-    multiplicity u (contributes (usesInput t a) (materialized j deps a.arg)) g.2 ≤ 1 := by
+    multiplicity u (contributes (usesInput t a) (materialized j deps a.measureArg)) g.2 ≤ 1 := by
   rw [multiplicity_flatten]
   exact individual_mass (lineage := groupLineage t j deps a) ((grouped_current fields aligned [] j ns a ty ok sensitive).2 u) mem
 
@@ -121,7 +121,7 @@ theorem frame_bound {t : TableTy} {rows deps}
     (fields : currentFields t.fields rows deps) (aligned : alignedFields t.fields rows deps)
     (j ns os a ty) (ok : Agg.checkedType a t = .ok ty) (sensitive : a.sensitive)
     (r width u) :
-    multiplicity u (materialized j deps a.arg) ((actualFrame t ns os rows r width).filter (usesInput t a)) ≤ 1 :=
-  window_bound _ _ _ _ _ _ _ _ ((materialized_current fields aligned [] j a.arg (checked_measure ok sensitive)).2 u)
+    multiplicity u (materialized j deps a.measureArg) ((actualFrame t ns os rows r width).filter (usesInput t a)) ≤ 1 :=
+  window_bound _ _ _ _ _ _ _ _ ((materialized_current fields aligned [] j a.measureArg (checked_measure ok sensitive)).2 u)
 
 end DanaCore

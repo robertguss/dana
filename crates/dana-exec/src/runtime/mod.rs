@@ -13,6 +13,7 @@ pub mod loader;
 mod preflight;
 mod redact;
 pub mod schema_sync;
+mod schema_sync_files;
 pub mod sinks;
 pub mod versions;
 

@@ -36,6 +36,7 @@ table "users" {
         existing_lock: Some(prev_lock.clone()),
         policy: None,
         pg_schemas: vec![],
+        ..Default::default()
     })?;
     let synced_lock = parse_lock(synced_txt.as_bytes())?;
     let pid_col = synced_lock
@@ -59,6 +60,7 @@ table "users" {
         existing_lock: Some(prev_lock),
         policy: None,
         pg_schemas: vec![],
+        ..Default::default()
     })
     .err()
     .ok_or("person_id turning nullable must fail schema-sync explicitly")?;

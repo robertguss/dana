@@ -104,7 +104,7 @@ def measureFailure (l : Label) (arg : Option Expr) :=
 def summaryField (t : TableTy) (reads : List Nat) (j : Nat) (d : Label) (x : NamedAgg) : Field :=
   let (n,a) := x
   let risk := match a with | .sum _ | .count | .countIf _ => Risk.current | _ => .nonAdditive
-  ⟨n,a.output,measureLabel d a.arg,⟨risk,measureOrigins t reads j a.arg⟩,.raw⟩
+  ⟨n,a.output,measureLabel d a.arg,⟨risk,measureOrigins t reads j a.measureArg⟩,.raw⟩
 
 def summaryType (t : TableTy) (reads : List Nat) (j : Nat) (ns : List String) (aggs : List NamedAgg) : Except Code TableTy := do
   require (!aggs.isEmpty)

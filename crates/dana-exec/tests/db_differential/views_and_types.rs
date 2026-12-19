@@ -339,6 +339,7 @@ table "wide_src" {
         existing_lock: Some(existing_subset),
         policy: Some(subset_policy),
         pg_schemas: vec![],
+        ..Default::default()
     })?;
     assert!(notices.iter().any(|n| n.contains("unused_num")));
     assert!(notices.iter().any(|n| n.contains("doubled")));
@@ -658,6 +659,7 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
         existing_lock: None,
         policy: None,
         pg_schemas: vec!["public".to_owned()],
+        ..Default::default()
     })?;
     assert!(notices.iter().any(|n| n.contains("raw_json")));
     assert!(notices.iter().any(|n| n.contains("tags")));

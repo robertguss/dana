@@ -5,7 +5,7 @@ namespace DanaCore
 
 def boundedFrame (b : AnnotatedBag) (j ns os a width) :=
   ∀ r ∈ b.rows.zipIdx, ∀ u,
-    multiplicity u (materialized j b.deps (Agg.arg a))
+    multiplicity u (materialized j b.deps (Agg.measureArg a))
       ((actualFrame b.ty ns os b.rows r width).filter (usesInput b.ty a)) ≤ 1
 
 def boundedWindow (b : AnnotatedBag) (j : Nat) (ns : List String) (os : List Order) : Win → Prop
@@ -31,7 +31,7 @@ theorem checked_window {b : AnnotatedBag} (good : b.good) (j ns os w)
 def reductionsBounded (p : Program) (bags : Array Rows) (h : History) :=
   (∀ (i : Nat) t j ns aggs, p.plans[i]? = some ⟨t,.summarize j ns aggs⟩ → j < bags.size →
     ∀ x ∈ aggs, x.2.sensitive → ∀ g ∈ indexedPartitions (h j).ty.names ns (h j).rows, ∀ u,
-      multiplicity u (contributes (usesInput (h j).ty x.2) (materialized j (h j).deps x.2.arg)) g.2 ≤ 1) ∧
+      multiplicity u (contributes (usesInput (h j).ty x.2) (materialized j (h j).deps x.2.measureArg)) g.2 ≤ 1) ∧
   (∀ (i : Nat) t j ns os ws, p.plans[i]? = some ⟨t,.window j ns os ws⟩ → j < bags.size →
     ∀ x ∈ ws, boundedWindow (h j) j ns os x.2)
 
