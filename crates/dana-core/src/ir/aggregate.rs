@@ -27,7 +27,10 @@ impl Agg {
             return Ok(ScalarTy::required(Base::Int));
         };
         check_expr(e, &t.fields)?;
-        if !matches!(self, Self::Min(_) | Self::Max(_) | Self::CountDistinct(_)) {
+        if !matches!(
+            self,
+            Self::Min(_) | Self::Max(_) | Self::CountDistinct(_) | Self::CountIf(_)
+        ) {
             require(e.grain.risk == Risk::Current)?
         }
         if let Self::Percentile(_, p) = self {
@@ -92,7 +95,7 @@ pub fn summary(
         if let Some(e) = a.arg() {
             label = label.join(&e.label);
             outcome = outcome.join(&e.failure);
-            if !e.grain.origins.is_empty() {
+            if !matches!(a, Agg::CountIf(_)) && !e.grain.origins.is_empty() {
                 grain = e.grain.clone()
             }
         }

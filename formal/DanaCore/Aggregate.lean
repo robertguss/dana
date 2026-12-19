@@ -8,6 +8,10 @@ def Agg.arg : Agg → Option Expr
   | .countDistinct e | .countIf e | .sum e | .min e | .max e | .mean e
   | .variance e | .stddev e | .median e | .percentile e _ => some e
 
+def Agg.measureArg : Agg → Option Expr
+  | .count | .countIf _ => none
+  | a => a.arg
+
 def statisticBase (b : Base) := if b == .float then Base.float else Base.decimal
 
 def Agg.output : Agg → ScalarTy
@@ -18,7 +22,7 @@ def Agg.output : Agg → ScalarTy
 
 def Agg.allowed : Agg → Bool
   | .count | .countDistinct _ | .min _ | .max _ => true
-  | .countIf e => e.grain.risk == .current && e.ty.base == .bool
+  | .countIf e => e.ty.base == .bool
   | .percentile e p => e.grain.risk == .current && numeric e.ty.base && 0 ≤ p && p ≤ scale
   | .sum e | .mean e | .variance e | .stddev e | .median e =>
     e.grain.risk == .current && numeric e.ty.base

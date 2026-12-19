@@ -3,6 +3,8 @@
 mod common;
 #[path = "schema_tools/explain_constants.rs"]
 mod explain_constants;
+#[path = "schema_tools/file_sync.rs"]
+mod file_sync;
 #[path = "schema_tools/sync_regressions.rs"]
 mod sync_regressions;
 #[path = "common/temp.rs"]
@@ -317,6 +319,7 @@ file "expenses.csv" {
         existing_lock: None,
         policy: None,
         pg_schemas: vec![],
+        ..Default::default()
     })?;
     assert!(
         gen_notices
@@ -341,6 +344,7 @@ file "expenses.csv" {
             existing_lock: None,
             policy: None,
             pg_schemas: vec![],
+            ..Default::default()
         })
         .is_err()
     );
@@ -361,6 +365,7 @@ file "expenses.csv" {
         existing_lock: None,
         policy: None,
         pg_schemas: vec![],
+        ..Default::default()
     }) else {
         return Err("control char in table name must fail".into());
     };
@@ -378,6 +383,7 @@ file "expenses.csv" {
             existing_lock: None,
             policy: None,
             pg_schemas: vec![],
+            ..Default::default()
         }
     );
     assert!(!dbg.contains("TOP_SECRET_PW_999"));
@@ -450,6 +456,7 @@ table "students" {
         existing_lock: Some(existing_pg_lock.clone()),
         policy: None,
         pg_schemas: vec!["public".to_owned()],
+        ..Default::default()
     })?;
     let pg_reparsed = parse_lock(pg_synced.as_bytes())?;
     assert_eq!(pg_reparsed, existing_pg_lock);
@@ -463,6 +470,7 @@ table "students" {
         existing_lock: None,
         policy: None,
         pg_schemas: vec!["public".to_owned()],
+        ..Default::default()
     })?;
     assert!(
         mixed_notices
@@ -483,6 +491,7 @@ table "students" {
         existing_lock: None,
         policy: None,
         pg_schemas: vec!["public".to_owned()],
+        ..Default::default()
     });
     assert!(only_bad_res.is_err());
 
@@ -492,6 +501,7 @@ table "students" {
         existing_lock: Some(existing_pg_lock),
         policy: Some(pg_policy),
         pg_schemas: vec!["public".to_owned()],
+        ..Default::default()
     })?;
     let filtered_lock = parse_lock(filtered_pg.as_bytes())?;
     assert!(filtered_lock.lookup_db("Seminary", "students").is_some());

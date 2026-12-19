@@ -359,7 +359,7 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
       obtain ⟨x,hx,hcon⟩ := List.mem_flatMap.mp hu
       unfold contributes at hcon
       split at hcon <;> try contradiction
-      cases harg : a.arg with
+      cases harg : a.measureArg with
       | none =>
         simp only [materialized,harg,baseOccurrence,List.mem_singleton] at hcon
         subst hcon
@@ -379,7 +379,7 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
           obtain ⟨m,gf,hfd,gnon,_,gsub,hdep⟩ := expression_leaf e ev enon hcon
           have gn : gf.name = m := by simpa using List.find?_some hfd
           obtain ⟨o,ho,ep,hs⟩ := spec.1 gf (List.mem_of_find?_eq_some hfd) gnon x (gmem x hx) u (gn.symm ▸ hdep)
-          have hom : o ∈ measureOrigins b.ty (readAncestors p i j) j a.arg := by simp [measureOrigins,harg,hempty]; exact gsub o ho
+          have hom : o ∈ measureOrigins b.ty (readAncestors p i j) j a.measureArg := by simp [measureOrigins,harg,hempty]; exact gsub o ho
           obtain ⟨o',ho',ep',es'⟩ := sps.1 o hom
           exact ⟨o',ho',ep'.trans ep,g,hidx,x,hx,.inr (by rwa [ep',es'])⟩
   · intro f hf cur coh o ho r1 hr1 r2 hr2 u equ hu1 ⟨g1,hg1,x1,hx1,hs1⟩ ⟨g2,hg2,x2,hx2,hs2⟩
@@ -452,7 +452,7 @@ theorem summary_stream (j ns aggs) : preservesStream (.summarize j ns aggs) := b
           have x0m := (gmem g1 (List.mem_of_getElem? hg1) x0 hx0).1
           unfold contributes at hcon
           split at hcon <;> try contradiction
-          cases harg : a.arg with
+          cases harg : a.measureArg with
           | none =>
             simp only [materialized,harg,baseOccurrence,List.mem_singleton] at hcon
             subst hcon

@@ -84,7 +84,10 @@ impl<'a> LowerState<'a> {
             }
         };
         if let Some(arg) = ir_agg.arg()
-            && !matches!(ir_agg, Agg::Min(_) | Agg::Max(_) | Agg::CountDistinct(_))
+            && !matches!(
+                ir_agg,
+                Agg::Min(_) | Agg::Max(_) | Agg::CountDistinct(_) | Agg::CountIf(_)
+            )
             && arg.grain.risk != Risk::Current
         {
             return Err(emit_e0205(

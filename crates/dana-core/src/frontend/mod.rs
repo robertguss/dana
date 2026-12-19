@@ -11,6 +11,7 @@ pub mod lower;
 pub mod params;
 pub mod parser;
 pub mod policy;
+mod policy_diag;
 pub mod privacy;
 pub mod resolve;
 pub mod sources;

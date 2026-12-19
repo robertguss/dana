@@ -1,15 +1,10 @@
 #![forbid(unsafe_code)]
-use super::{
-    Diagnostic,
-    privacy::{CheckedProgram, plan_diagnostic},
-};
+use super::{Diagnostic, privacy::CheckedProgram};
 use crate::{
     discover::catalog::entry_tags_within_grant,
     host::lock::{DbEngine, EntryLock, SchemaLock},
     ir::{
-        Adapter, Base, Context, Destination, Grant, Label, Program, Risk, Target, Trust, Wire,
-        check::{CheckErr, NodeId},
-        hex,
+        Adapter, Base, Context, Destination, Grant, Label, Program, Risk, Target, Trust,
         integrity::{delimited, sink_residual_outcome},
         release::is_certified_person_id,
     },
@@ -195,6 +190,9 @@ pub fn verify_destination_locks(
     verify_sinks_against_locks(checked, lock, &conflict, job_ctrl)
 }
 
+pub(super) use super::policy_diag::check_diagnostic;
+use super::policy_diag::format_sink_allows_diag;
+
 fn check_conflict_sink_grants(
     ctx: &Context,
     sink: &crate::ir::Sink,
@@ -205,11 +203,7 @@ fn check_conflict_sink_grants(
 ) -> Result<(), Diagnostic> {
     let l = sink.ty.1.all().join(outcome);
     if !l.within(&sink.ty.2) {
-        return Err(Diagnostic::new(
-            "E0201",
-            span,
-            format!("sink '{}' output tags exceed its allows list", sink.name),
-        ));
+        return Err(format_sink_allows_diag(ctx, sink, outcome, span, None));
     }
     if !l.tags.is_empty() && !private {
         let path = match target {
@@ -316,155 +310,6 @@ fn dest_lock_visible_to_grants(ctx: &Context, target: &Target, dest_lock: &Entry
         }
         _ => false,
     })
-}
-
-fn core_reject_diag(err: &CheckErr, span: Option<super::Span>) -> Diagnostic {
-    Diagnostic::new(
-        "E0203",
-        span,
-        format!(
-            "Core IR verification rejected program ({})",
-            err.clone().code().render()
-        ),
-    )
-}
-
-fn sink_check_diagnostic(checked: &CheckedProgram, i: usize, err: CheckErr) -> Diagnostic {
-    let sink = &checked.program.sinks[i];
-    let meta = &checked.meta;
-    let span = meta
-        .sink_dest_spans
-        .get(i)
-        .or_else(|| meta.sink_spans.get(i))
-        .copied();
-    match (err.clone(), &sink.ty.0) {
-        (CheckErr::FormulaFormat, Destination::File(path, ..)) => Diagnostic::new(
-            "E0202",
-            span,
-            format!("sanitize_formulas: true is only valid on delimited CSV/TSV files, got '{path}'"),
-        ),
-        (CheckErr::UntrustedText, Destination::File(path, ..)) => Diagnostic::new(
-            "E0202",
-            span,
-            format!("unsanitized delimited sink '{path}' cannot write untrusted Text values"),
-        )
-        .with_hint("set sanitize_formulas: true on the sink or discharge scalar tokens with validate_token(...)"),
-        (CheckErr::UntrustedControl, Destination::File(path, ..)) => Diagnostic::new(
-            "E0202",
-            span,
-            format!("unsanitized delimited sink '{path}' depends on untrusted control flow or unvalidated failures"),
-        )
-        .with_hint("add sanitize_formulas: true on the delimited file sink"),
-        (CheckErr::PrivateRequired, Destination::File(path, ..)) => Diagnostic::new(
-            "E0201",
-            span,
-            format!("protected file sink '{path}' requires private: true"),
-        ),
-        (CheckErr::SinkAllows, _) => Diagnostic::new(
-            "E0201",
-            span,
-            format!("sink '{}' output tags exceed its allows list", sink.name),
-        )
-        .with_hint(format!("current plan digest is {}", hex(&checked.digest))),
-        (CheckErr::WriteDenied, _) => Diagnostic::new(
-            "E0203",
-            span,
-            format!("missing or insufficient allow write grant for sink '{}'", sink.name),
-        ),
-        (CheckErr::ExportDenied, _) => {
-            if !checked.context.export_enabled {
-                Diagnostic::new(
-                    "E0203",
-                    span,
-                    "export denied: regulated job requires --allow-export",
-                )
-            } else {
-                Diagnostic::new(
-                    "E0203",
-                    span,
-                    format!("missing allow export grant for sink '{}'", sink.name),
-                )
-            }
-        }
-        (CheckErr::UpsertGrain, Destination::DbUpsert(conn, table, keys)) => {
-            let key_str = keys
-                .iter()
-                .map(|k| format!(".{k}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Diagnostic::new(
-                "E0204",
-                meta.sink_spans.get(i).copied(),
-                format!("db_upsert into {conn}.\"{table}\" requires input grain covering key({key_str})"),
-            )
-            .with_hint(format!(
-                "ensure upstream keys survive or apply dedupe_by({key_str}) before db_upsert"
-            ))
-        }
-        _ => core_reject_diag(&err, span),
-    }
-}
-
-pub(super) fn check_diagnostic(
-    checked: &CheckedProgram,
-    node: NodeId,
-    err: CheckErr,
-) -> Diagnostic {
-    let p = &checked.program;
-    let meta = &checked.meta;
-    match node {
-        NodeId::Program => core_reject_diag(&err, None),
-        NodeId::Source(i) => {
-            let span = meta.source_spans.get(i).copied();
-            let source = &p.sources[i];
-            match err {
-                CheckErr::ReadDenied => {
-                    let target = match &source.ty.0 {
-                        Adapter::File(path, _) => format!("file \"{path}\""),
-                        Adapter::Db(conn, table) => format!("db {conn} \"{table}\""),
-                    };
-                    Diagnostic::new(
-                        "E0203",
-                        span,
-                        format!("missing or insufficient allow read grant for {target}"),
-                    )
-                }
-                CheckErr::UndeclaredSourceTag(ref tag) => Diagnostic::new(
-                    "E0203",
-                    span,
-                    format!(
-                        "source '{}' carries schema.lock tag '{tag}' not declared in program",
-                        source.name
-                    ),
-                )
-                .with_hint(format!("declare 'tag {tag}' at top level")),
-                _ => core_reject_diag(&err, span),
-            }
-        }
-        NodeId::Plan(i) => {
-            let consumers: BTreeSet<String> = p
-                .sinks
-                .iter()
-                .filter(|s| crate::ir::fixtures::plan_ancestors(p, s.plan).contains(&i))
-                .map(|s| s.name.clone())
-                .collect();
-            plan_diagnostic(
-                &p.plans[i].1,
-                i,
-                &consumers,
-                meta.plan_spans.get(i).copied(),
-                &checked.context,
-                &hex(&checked.digest),
-                &err,
-            )
-        }
-        NodeId::Test(i) => Diagnostic::new(
-            "E0301",
-            meta.test_spans.get(i).copied(),
-            "invalid offline fixture bindings or assertions",
-        ),
-        NodeId::Sink(i) => sink_check_diagnostic(checked, i, err),
-    }
 }
 
 fn check_db_upsert_floors(

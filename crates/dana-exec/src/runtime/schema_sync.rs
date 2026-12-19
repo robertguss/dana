@@ -17,12 +17,15 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SchemaSyncConfig {
     pub db_bindings: BTreeMap<String, String>,
     pub existing_lock: Option<SchemaLock>,
     pub policy: Option<Policy>,
     pub pg_schemas: Vec<String>,
+    pub root: Option<PathBuf>,
+    pub files: Vec<String>,
+    pub dirs: Vec<String>,
 }
 
 impl fmt::Debug for SchemaSyncConfig {
@@ -37,6 +40,9 @@ impl fmt::Debug for SchemaSyncConfig {
             .field("existing_lock", &self.existing_lock)
             .field("policy", &self.policy)
             .field("pg_schemas", &self.pg_schemas)
+            .field("root", &self.root)
+            .field("files", &self.files)
+            .field("dirs", &self.dirs)
             .finish()
     }
 }
@@ -49,87 +55,125 @@ pub fn schema_sync_cli(rest: &[String]) -> Result<(), String> {
         .map_err(|e| format!("write error: {e}"))
 }
 
-pub fn parse_schema_sync_args(rest: &[String]) -> Result<SchemaSyncConfig, String> {
-    let mut db_bindings: BTreeMap<String, String> = BTreeMap::new();
-    let mut lock_path: Option<PathBuf> = None;
-    let mut policy_paths: Vec<PathBuf> = Vec::new();
-    let mut pg_schemas: Vec<String> = Vec::new();
+#[derive(Default)]
+struct ParsedSyncFlags {
+    db_bindings: BTreeMap<String, String>,
+    lock_path: Option<PathBuf>,
+    policy_paths: Vec<PathBuf>,
+    pg_schemas: Vec<String>,
+    root: Option<PathBuf>,
+    files: Vec<String>,
+    dirs: Vec<String>,
+}
 
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--db" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing NAME=PATH_OR_URI after --db".to_owned())?;
-                let Some((name, spec)) = val.split_once('=') else {
-                    return Err("expected NAME=PATH_OR_URI after --db".into());
-                };
-                if !is_ident(name) || spec.is_empty() {
-                    return Err("invalid database name or binding after --db".into());
-                }
-                if db_bindings
-                    .insert(name.to_owned(), spec.to_owned())
-                    .is_some()
-                {
-                    return Err(format!("duplicate --db binding for '{name}'"));
-                }
+const SCHEMA_SYNC_USAGE: &str = "usage: dana schema-sync [--db NAME=PATH_OR_URI...] [--root DIR (--file REL | --dir REL)...] [--lock PATH] [--policy PATH]... [--schema NAME]...";
+
+fn next_flag_val<'a>(rest: &'a [String], i: &mut usize, desc: &str) -> Result<&'a str, String> {
+    *i += 1;
+    rest.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing {desc}"))
+}
+
+fn parse_one_sync_flag(
+    rest: &[String],
+    i: &mut usize,
+    flags: &mut ParsedSyncFlags,
+) -> Result<(), String> {
+    match rest[*i].as_str() {
+        "--db" => {
+            let val = next_flag_val(rest, i, "NAME=PATH_OR_URI after --db")?;
+            let Some((name, spec)) = val.split_once('=') else {
+                return Err("expected NAME=PATH_OR_URI after --db".into());
+            };
+            if !is_ident(name) || spec.is_empty() {
+                return Err("invalid database name or binding after --db".into());
             }
-            "--lock" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --lock".to_owned())?;
-                if lock_path.is_some() {
-                    return Err("duplicate --lock flag".into());
-                }
-                lock_path = Some(PathBuf::from(val));
-            }
-            "--policy" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing path after --policy".to_owned())?;
-                policy_paths.push(PathBuf::from(val));
-            }
-            "--schema" => {
-                i += 1;
-                let val = rest
-                    .get(i)
-                    .ok_or_else(|| "missing schema name after --schema".to_owned())?;
-                if !has_no_controls(val) || val.contains('.') {
-                    return Err("invalid PostgreSQL schema name after --schema".into());
-                }
-                if !pg_schemas.contains(val) {
-                    pg_schemas.push(val.clone());
-                }
-            }
-            arg => {
-                let clean =
-                    dana_core::firewall::FirewallRules::<Vec<u8>>::default().scrub_error(arg);
-                return Err(format!(
-                    "unexpected argument '{clean}' for dana schema-sync\nusage: dana schema-sync --db NAME=PATH_OR_URI... [--lock PATH] [--policy PATH]... [--schema NAME]..."
-                ));
+            if flags
+                .db_bindings
+                .insert(name.to_owned(), spec.to_owned())
+                .is_some()
+            {
+                return Err(format!("duplicate --db binding for '{name}'"));
             }
         }
+        "--lock" => {
+            let val = next_flag_val(rest, i, "path after --lock")?;
+            if flags.lock_path.is_some() {
+                return Err("duplicate --lock flag".into());
+            }
+            flags.lock_path = Some(PathBuf::from(val));
+        }
+        "--policy" => {
+            let val = next_flag_val(rest, i, "path after --policy")?;
+            flags.policy_paths.push(PathBuf::from(val));
+        }
+        "--schema" => {
+            let val = next_flag_val(rest, i, "schema name after --schema")?;
+            if !has_no_controls(val) || val.contains('.') {
+                return Err("invalid PostgreSQL schema name after --schema".into());
+            }
+            if !flags.pg_schemas.iter().any(|s| s == val) {
+                flags.pg_schemas.push(val.to_owned());
+            }
+        }
+        "--root" => {
+            let val = next_flag_val(rest, i, "directory path after --root")?;
+            if flags.root.is_some() {
+                return Err("duplicate --root flag".into());
+            }
+            flags.root = Some(PathBuf::from(val));
+        }
+        "--file" => {
+            let val = next_flag_val(rest, i, "relative path after --file")?;
+            if !flags.files.iter().any(|f| f == val) {
+                flags.files.push(val.to_owned());
+            }
+        }
+        "--dir" => {
+            let val = next_flag_val(rest, i, "relative directory after --dir")?;
+            if !flags.dirs.iter().any(|d| d == val) {
+                flags.dirs.push(val.to_owned());
+            }
+        }
+        arg => {
+            let clean = dana_core::firewall::FirewallRules::<Vec<u8>>::default().scrub_error(arg);
+            return Err(format!(
+                "unexpected argument '{clean}' for dana schema-sync\n{SCHEMA_SYNC_USAGE}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_schema_sync_args(rest: &[String]) -> Result<SchemaSyncConfig, String> {
+    let mut flags = ParsedSyncFlags::default();
+    let mut i = 0;
+    while i < rest.len() {
+        parse_one_sync_flag(rest, &mut i, &mut flags)?;
         i += 1;
     }
 
-    if db_bindings.is_empty() {
-        return Err(
-            "usage: dana schema-sync --db NAME=PATH_OR_URI... [--lock PATH] [--policy PATH]... [--schema NAME]..."
-                .into(),
-        );
+    if flags.db_bindings.is_empty() && flags.files.is_empty() && flags.dirs.is_empty() {
+        return Err(SCHEMA_SYNC_USAGE.into());
+    }
+    if (!flags.files.is_empty() || !flags.dirs.is_empty()) && flags.root.is_none() {
+        return Err("dana schema-sync --file/--dir requires --root DIR".into());
+    }
+    if flags.root.is_some() && flags.files.is_empty() && flags.dirs.is_empty() {
+        return Err("dana schema-sync --root requires at least one --file or --dir".into());
     }
 
-    let (policy, existing_lock) = load_host_policy_and_lock(&policy_paths, lock_path)?;
+    let (policy, existing_lock) = load_host_policy_and_lock(&flags.policy_paths, flags.lock_path)?;
 
     Ok(SchemaSyncConfig {
-        db_bindings,
+        db_bindings: flags.db_bindings,
         existing_lock,
         policy,
-        pg_schemas,
+        pg_schemas: flags.pg_schemas,
+        root: flags.root,
+        files: flags.files,
+        dirs: flags.dirs,
     })
 }
 
@@ -186,6 +230,18 @@ pub fn run_schema_sync_with_notices(
         result.databases.insert(db_name.clone(), new_sec);
     }
 
+    if let Some(root) = &cfg.root {
+        crate::runtime::schema_sync_files::sync_file_entries(
+            root,
+            &cfg.files,
+            &cfg.dirs,
+            cfg.existing_lock.as_ref(),
+            cfg.policy.as_ref(),
+            &mut result,
+            &mut notices,
+        )?;
+    }
+
     let formatted = format_lock(&result);
     parse_lock(formatted.as_bytes())
         .map_err(|e| format!("internal error: generated non-canonical lock: {e}"))?;
@@ -200,7 +256,7 @@ fn table_permitted_by_policy(policy: Option<&Policy>, db_name: &str, table: &str
     pol.read.contains_key(&target) || pol.write.contains_key(&target)
 }
 
-fn validate_catalog_name(kind: &str, name: &str) -> Result<(), String> {
+pub(crate) fn validate_catalog_name(kind: &str, name: &str) -> Result<(), String> {
     if !has_no_controls(name) {
         return Err(format!(
             "unsupported control or forbidden character in {kind} name '{}'",
@@ -210,7 +266,7 @@ fn validate_catalog_name(kind: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_person_id_not_weakened(
+pub(crate) fn validate_person_id_not_weakened(
     engine_label: &str,
     table_name: &str,
     prev_entry: Option<&EntryLock>,
@@ -234,7 +290,7 @@ fn validate_person_id_not_weakened(
     Ok(())
 }
 
-fn select_synced_columns(
+pub(crate) fn select_synced_columns(
     engine_label: &str,
     table_name: &str,
     prev_entry: Option<&EntryLock>,
