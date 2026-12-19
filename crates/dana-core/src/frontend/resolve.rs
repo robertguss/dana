@@ -37,14 +37,7 @@ pub struct ResolvedProgram {
     pub closed_pipelines: Vec<usize>,
 }
 
-pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
-    if program.decls.len() > MAX_DECLARATIONS {
-        return Err(Diagnostic::new(
-            "E0101",
-            None,
-            format!("program exceeds maximum declaration count ({MAX_DECLARATIONS})"),
-        ));
-    }
+fn collect_decls(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
     let mut tags: BTreeSet<String> = BUILTIN_TAGS.iter().map(|s| (*s).to_owned()).collect();
     let mut decls = BTreeMap::new();
     let mut decl_spans: BTreeMap<String, Span> = BTreeMap::new();
@@ -122,17 +115,36 @@ pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
         decls.insert(name, kind);
     }
 
-    let tag_vec: Vec<String> = tags.into_iter().collect();
+    Ok(ResolvedProgram {
+        tags: tags.into_iter().collect(),
+        decls,
+        fn_map,
+        pipeline_map,
+        source_map,
+        schema_map,
+        param_map,
+        closed_pipelines,
+    })
+}
+
+pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
+    if program.decls.len() > MAX_DECLARATIONS {
+        return Err(Diagnostic::new(
+            "E0101",
+            None,
+            format!("program exceeds maximum declaration count ({MAX_DECLARATIONS})"),
+        ));
+    }
+    let resolved = collect_decls(program)?;
     let ctx = ResolveCtx {
         program,
-        tags: &tag_vec,
-        fn_map: &fn_map,
-        pipeline_map: &pipeline_map,
-        source_map: &source_map,
-        schema_map: &schema_map,
-        param_map: &param_map,
+        tags: &resolved.tags,
+        fn_map: &resolved.fn_map,
+        pipeline_map: &resolved.pipeline_map,
+        source_map: &resolved.source_map,
+        schema_map: &resolved.schema_map,
+        param_map: &resolved.param_map,
     };
-
     for decl in &program.decls {
         match decl {
             Decl::Tag(..) | Decl::Param(..) | Decl::Import(..) => (),
@@ -144,20 +156,9 @@ pub fn resolve(program: &Program) -> Result<ResolvedProgram, Diagnostic> {
             Decl::Test(t) => check_test(&ctx, t)?,
         }
     }
-
     check_fn_cycles(&ctx)?;
     check_pipeline_cycles(&ctx)?;
-
-    Ok(ResolvedProgram {
-        tags: tag_vec,
-        decls,
-        fn_map,
-        pipeline_map,
-        source_map,
-        schema_map,
-        param_map,
-        closed_pipelines,
-    })
+    Ok(resolved)
 }
 
 pub(crate) struct ResolveCtx<'a> {

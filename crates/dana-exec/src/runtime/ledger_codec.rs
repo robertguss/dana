@@ -15,90 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn record_to_json(rec: &LedgerRecord) -> Json {
     match rec {
-        LedgerRecord::Prepared(p) => Json::Object(vec![
-            ("v".into(), Json::Number(LEDGER_VERSION.to_string())),
-            ("event".into(), Json::String("prepared".into())),
-            ("run_id".into(), Json::String(p.run_id.clone())),
-            ("ts_utc".into(), Json::String(p.ts_utc.clone())),
-            (
-                "idempotency_key".into(),
-                match &p.idempotency_key {
-                    Some(k) => Json::String(k.clone()),
-                    None => Json::Null,
-                },
-            ),
-            (
-                "program_digest".into(),
-                Json::String(p.program_digest.clone()),
-            ),
-            (
-                "policy_sha256".into(),
-                Json::String(p.policy_sha256.clone()),
-            ),
-            (
-                "lock_sha256".into(),
-                match &p.lock_sha256 {
-                    Some(h) => Json::String(h.clone()),
-                    None => Json::Null,
-                },
-            ),
-            (
-                "input_versions".into(),
-                Json::Array(p.input_versions.iter().map(InputVersion::to_json).collect()),
-            ),
-            (
-                "releases".into(),
-                Json::Array(
-                    p.releases
-                        .iter()
-                        .map(|r| {
-                            Json::Object(vec![
-                                ("sink".into(), Json::String(r.sink.clone())),
-                                ("plan".into(), Json::Number(r.plan.to_string())),
-                                ("reason".into(), Json::String(r.reason.clone())),
-                                (
-                                    "tags".into(),
-                                    Json::Array(
-                                        r.tags.iter().map(|t| Json::String(t.clone())).collect(),
-                                    ),
-                                ),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-            (
-                "budget_targets".into(),
-                Json::Array(
-                    p.budget_targets
-                        .iter()
-                        .map(|t| Json::String(t.clone()))
-                        .collect(),
-                ),
-            ),
-            (
-                "sinks".into(),
-                Json::Array(
-                    p.sinks
-                        .iter()
-                        .map(|s| {
-                            Json::Object(vec![
-                                ("index".into(), Json::Number(s.index.to_string())),
-                                ("name".into(), Json::String(s.name.clone())),
-                                ("target".into(), Json::String(s.target.clone())),
-                                (
-                                    "staged_sha256".into(),
-                                    match &s.staged_sha256 {
-                                        Some(h) => Json::String(h.clone()),
-                                        None => Json::Null,
-                                    },
-                                ),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-        ]),
+        LedgerRecord::Prepared(p) => prepared_record_to_json(p),
         LedgerRecord::SinkCommitted {
             run_id,
             ts_utc,
@@ -130,16 +47,81 @@ pub(crate) fn record_to_json(rec: &LedgerRecord) -> Json {
             ("event".into(), Json::String("failed".into())),
             ("run_id".into(), Json::String(run_id.clone())),
             ("ts_utc".into(), Json::String(ts_utc.clone())),
-            (
-                "failed_sink".into(),
-                match failed_sink {
-                    Some(s) => Json::String(s.clone()),
-                    None => Json::Null,
-                },
-            ),
+            ("failed_sink".into(), opt_string_json(failed_sink)),
             ("stage".into(), Json::String(stage.clone())),
         ]),
     }
+}
+
+fn opt_string_json(val: &Option<String>) -> Json {
+    match val {
+        Some(s) => Json::String(s.clone()),
+        None => Json::Null,
+    }
+}
+
+fn prepared_record_to_json(p: &PreparedRecord) -> Json {
+    let releases = p
+        .releases
+        .iter()
+        .map(|r| {
+            Json::Object(vec![
+                ("sink".into(), Json::String(r.sink.clone())),
+                ("plan".into(), Json::Number(r.plan.to_string())),
+                ("reason".into(), Json::String(r.reason.clone())),
+                (
+                    "tags".into(),
+                    Json::Array(r.tags.iter().map(|t| Json::String(t.clone())).collect()),
+                ),
+            ])
+        })
+        .collect();
+    let sinks = p
+        .sinks
+        .iter()
+        .map(|s| {
+            Json::Object(vec![
+                ("index".into(), Json::Number(s.index.to_string())),
+                ("name".into(), Json::String(s.name.clone())),
+                ("target".into(), Json::String(s.target.clone())),
+                ("staged_sha256".into(), opt_string_json(&s.staged_sha256)),
+            ])
+        })
+        .collect();
+    Json::Object(vec![
+        ("v".into(), Json::Number(LEDGER_VERSION.to_string())),
+        ("event".into(), Json::String("prepared".into())),
+        ("run_id".into(), Json::String(p.run_id.clone())),
+        ("ts_utc".into(), Json::String(p.ts_utc.clone())),
+        (
+            "idempotency_key".into(),
+            opt_string_json(&p.idempotency_key),
+        ),
+        (
+            "program_digest".into(),
+            Json::String(p.program_digest.clone()),
+        ),
+        (
+            "policy_sha256".into(),
+            Json::String(p.policy_sha256.clone()),
+        ),
+        ("lock_sha256".into(), opt_string_json(&p.lock_sha256)),
+        (
+            "input_versions".into(),
+            Json::Array(p.input_versions.iter().map(InputVersion::to_json).collect()),
+        ),
+        ("releases".into(), Json::Array(releases)),
+        (
+            "budget_targets".into(),
+            Json::Array(
+                p.budget_targets
+                    .iter()
+                    .map(|t| Json::String(t.clone()))
+                    .collect(),
+            ),
+        ),
+        ("sinks".into(), Json::Array(sinks)),
+    ])
 }
 
 pub(crate) fn parse_ledger_record(line: &str) -> Result<LedgerRecord, String> {
@@ -155,78 +137,7 @@ pub(crate) fn parse_ledger_record(line: &str) -> Result<LedgerRecord, String> {
     }
     let ts_utc = json_str(&val, "ts_utc")?;
     match event.as_str() {
-        "prepared" => {
-            let idempotency_key = json_opt_str(&val, "idempotency_key")?;
-            let program_digest = json_str(&val, "program_digest")?;
-            let policy_sha256 = json_str(&val, "policy_sha256")?;
-            let lock_sha256 = json_opt_str(&val, "lock_sha256")?;
-            if !is_valid_digest_hex(&program_digest) || !is_valid_digest_hex(&policy_sha256) {
-                return Err("invalid digest hex in prepared record".into());
-            }
-            if let Some(ref lh) = lock_sha256
-                && !is_valid_digest_hex(lh)
-            {
-                return Err("invalid lock_sha256 hex in prepared record".into());
-            }
-            let input_versions = json_array(&val, "input_versions")?
-                .iter()
-                .map(InputVersion::from_json)
-                .collect::<Result<Vec<_>, _>>()?;
-            let releases = json_array(&val, "releases")?
-                .iter()
-                .map(|r| {
-                    let tags = json_array(r, "tags")?
-                        .iter()
-                        .map(|t| match t {
-                            Json::String(s) => Ok(s.clone()),
-                            _ => Err("non-string release tag".to_owned()),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(LedgerRelease {
-                        sink: json_str(r, "sink")?,
-                        plan: json_usize(r, "plan")?,
-                        reason: json_str(r, "reason")?,
-                        tags,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let budget_targets = json_array(&val, "budget_targets")?
-                .iter()
-                .map(|t| match t {
-                    Json::String(s) => Ok(s.clone()),
-                    _ => Err("non-string budget_target".to_owned()),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let sinks = json_array(&val, "sinks")?
-                .iter()
-                .map(|s| {
-                    let staged_sha256 = json_opt_str(s, "staged_sha256")?;
-                    if let Some(ref sh) = staged_sha256
-                        && !is_valid_digest_hex(sh)
-                    {
-                        return Err("invalid staged_sha256 hex".to_owned());
-                    }
-                    Ok(LedgerSinkSpec {
-                        index: json_usize(s, "index")?,
-                        name: json_str(s, "name")?,
-                        target: json_str(s, "target")?,
-                        staged_sha256,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok(LedgerRecord::Prepared(PreparedRecord {
-                run_id,
-                ts_utc,
-                idempotency_key,
-                program_digest,
-                policy_sha256,
-                lock_sha256,
-                input_versions,
-                releases,
-                budget_targets,
-                sinks,
-            }))
-        }
+        "prepared" => parse_prepared_record(&val, run_id, ts_utc),
         "sink_committed" => Ok(LedgerRecord::SinkCommitted {
             run_id,
             ts_utc,
@@ -243,6 +154,87 @@ pub(crate) fn parse_ledger_record(line: &str) -> Result<LedgerRecord, String> {
         }),
         _ => Err(format!("unknown ledger event '{}'", quote(&event))),
     }
+}
+
+fn parse_prepared_record(
+    val: &Json,
+    run_id: String,
+    ts_utc: String,
+) -> Result<LedgerRecord, String> {
+    let idempotency_key = json_opt_str(val, "idempotency_key")?;
+    let program_digest = json_str(val, "program_digest")?;
+    let policy_sha256 = json_str(val, "policy_sha256")?;
+    let lock_sha256 = json_opt_str(val, "lock_sha256")?;
+    if !is_valid_digest_hex(&program_digest) || !is_valid_digest_hex(&policy_sha256) {
+        return Err("invalid digest hex in prepared record".into());
+    }
+    if let Some(ref lh) = lock_sha256
+        && !is_valid_digest_hex(lh)
+    {
+        return Err("invalid lock_sha256 hex in prepared record".into());
+    }
+    let input_versions = json_array(val, "input_versions")?
+        .iter()
+        .map(InputVersion::from_json)
+        .collect::<Result<Vec<_>, _>>()?;
+    let releases = json_array(val, "releases")?
+        .iter()
+        .map(parse_ledger_release)
+        .collect::<Result<Vec<_>, _>>()?;
+    let budget_targets = json_array(val, "budget_targets")?
+        .iter()
+        .map(|t| match t {
+            Json::String(s) => Ok(s.clone()),
+            _ => Err("non-string budget_target".to_owned()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let sinks = json_array(val, "sinks")?
+        .iter()
+        .map(parse_ledger_sink_spec)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LedgerRecord::Prepared(PreparedRecord {
+        run_id,
+        ts_utc,
+        idempotency_key,
+        program_digest,
+        policy_sha256,
+        lock_sha256,
+        input_versions,
+        releases,
+        budget_targets,
+        sinks,
+    }))
+}
+
+fn parse_ledger_release(r: &Json) -> Result<LedgerRelease, String> {
+    let tags = json_array(r, "tags")?
+        .iter()
+        .map(|t| match t {
+            Json::String(s) => Ok(s.clone()),
+            _ => Err("non-string release tag".to_owned()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LedgerRelease {
+        sink: json_str(r, "sink")?,
+        plan: json_usize(r, "plan")?,
+        reason: json_str(r, "reason")?,
+        tags,
+    })
+}
+
+fn parse_ledger_sink_spec(s: &Json) -> Result<LedgerSinkSpec, String> {
+    let staged_sha256 = json_opt_str(s, "staged_sha256")?;
+    if let Some(ref sh) = staged_sha256
+        && !is_valid_digest_hex(sh)
+    {
+        return Err("invalid staged_sha256 hex".to_owned());
+    }
+    Ok(LedgerSinkSpec {
+        index: json_usize(s, "index")?,
+        name: json_str(s, "name")?,
+        target: json_str(s, "target")?,
+        staged_sha256,
+    })
 }
 
 fn json_str(obj: &Json, key: &str) -> Result<String, String> {
@@ -322,6 +314,15 @@ pub fn ledger_cli(rest: &[String]) -> Result<(), String> {
         .map_err(|e| format!("write error: {e}"))
 }
 
+struct LedgerStatusSummary<'a> {
+    total_runs: usize,
+    committed_runs: usize,
+    failed_runs: usize,
+    in_progress_runs: usize,
+    budget_usage: &'a std::collections::BTreeMap<String, usize>,
+    incomplete: Vec<&'a RunState>,
+}
+
 pub fn render_ledger_status(path: &Path, json_mode: bool) -> Result<String, String> {
     let (mut file, _) = open_ledger_file(path, false)?;
     file.lock_shared()
@@ -344,99 +345,107 @@ pub fn render_ledger_status(path: &Path, json_mode: bool) -> Result<String, Stri
             }
         }
     }
+    let summary = LedgerStatusSummary {
+        total_runs: state.runs.len(),
+        committed_runs,
+        failed_runs,
+        in_progress_runs,
+        budget_usage: &state.budget_usage,
+        incomplete,
+    };
     if json_mode {
-        let budget_entries: Vec<(String, Json)> = state
-            .budget_usage
-            .iter()
-            .map(|(k, v)| (k.clone(), Json::Number(v.to_string())))
-            .collect();
-        let inc_items: Vec<Json> = incomplete
-            .iter()
-            .map(|run| {
-                let committed_sinks: Vec<Json> = run
-                    .prepared
-                    .sinks
-                    .iter()
-                    .filter(|s| run.committed_sinks.contains(&s.index))
-                    .map(|s| Json::String(s.name.clone()))
-                    .collect();
-                let pending_sinks: Vec<Json> = run
-                    .prepared
-                    .sinks
-                    .iter()
-                    .filter(|s| !run.committed_sinks.contains(&s.index))
-                    .map(|s| Json::String(s.name.clone()))
-                    .collect();
-                Json::Object(vec![
-                    ("run_id".into(), Json::String(run.prepared.run_id.clone())),
-                    (
-                        "status".into(),
-                        Json::String(if run.failed { "failed" } else { "in_progress" }.into()),
-                    ),
-                    ("ts_utc".into(), Json::String(run.prepared.ts_utc.clone())),
-                    (
-                        "idempotency_key".into(),
-                        match &run.prepared.idempotency_key {
-                            Some(k) => Json::String(k.clone()),
-                            None => Json::Null,
-                        },
-                    ),
-                    (
-                        "program_digest".into(),
-                        Json::String(run.prepared.program_digest.clone()),
-                    ),
-                    ("committed_sinks".into(), Json::Array(committed_sinks)),
-                    ("pending_sinks".into(), Json::Array(pending_sinks)),
-                    (
-                        "failed_sink".into(),
-                        match &run.failed_sink {
-                            Some(s) => Json::String(s.clone()),
-                            None => Json::Null,
-                        },
-                    ),
-                ])
-            })
-            .collect();
-        let root = Json::Object(vec![
-            (
-                "total_runs".into(),
-                Json::Number(state.runs.len().to_string()),
-            ),
-            (
-                "committed_runs".into(),
-                Json::Number(committed_runs.to_string()),
-            ),
-            ("failed_runs".into(), Json::Number(failed_runs.to_string())),
-            (
-                "in_progress_runs".into(),
-                Json::Number(in_progress_runs.to_string()),
-            ),
-            ("budget_usage".into(), Json::Object(budget_entries)),
-            ("incomplete_runs".into(), Json::Array(inc_items)),
-        ]);
-        let mut s = root.to_json_string();
-        s.push('\n');
-        return Ok(s);
+        Ok(render_ledger_status_json(&summary))
+    } else {
+        Ok(render_ledger_status_text(&summary))
     }
+}
 
+fn render_ledger_status_json(summary: &LedgerStatusSummary<'_>) -> String {
+    let budget_entries: Vec<(String, Json)> = summary
+        .budget_usage
+        .iter()
+        .map(|(k, v)| (k.clone(), Json::Number(v.to_string())))
+        .collect();
+    let inc_items: Vec<Json> = summary
+        .incomplete
+        .iter()
+        .map(|run| {
+            let committed_sinks: Vec<Json> = run
+                .prepared
+                .sinks
+                .iter()
+                .filter(|s| run.committed_sinks.contains(&s.index))
+                .map(|s| Json::String(s.name.clone()))
+                .collect();
+            let pending_sinks: Vec<Json> = run
+                .prepared
+                .sinks
+                .iter()
+                .filter(|s| !run.committed_sinks.contains(&s.index))
+                .map(|s| Json::String(s.name.clone()))
+                .collect();
+            Json::Object(vec![
+                ("run_id".into(), Json::String(run.prepared.run_id.clone())),
+                (
+                    "status".into(),
+                    Json::String(if run.failed { "failed" } else { "in_progress" }.into()),
+                ),
+                ("ts_utc".into(), Json::String(run.prepared.ts_utc.clone())),
+                (
+                    "idempotency_key".into(),
+                    opt_string_json(&run.prepared.idempotency_key),
+                ),
+                (
+                    "program_digest".into(),
+                    Json::String(run.prepared.program_digest.clone()),
+                ),
+                ("committed_sinks".into(), Json::Array(committed_sinks)),
+                ("pending_sinks".into(), Json::Array(pending_sinks)),
+                ("failed_sink".into(), opt_string_json(&run.failed_sink)),
+            ])
+        })
+        .collect();
+    let root = Json::Object(vec![
+        (
+            "total_runs".into(),
+            Json::Number(summary.total_runs.to_string()),
+        ),
+        (
+            "committed_runs".into(),
+            Json::Number(summary.committed_runs.to_string()),
+        ),
+        (
+            "failed_runs".into(),
+            Json::Number(summary.failed_runs.to_string()),
+        ),
+        (
+            "in_progress_runs".into(),
+            Json::Number(summary.in_progress_runs.to_string()),
+        ),
+        ("budget_usage".into(), Json::Object(budget_entries)),
+        ("incomplete_runs".into(), Json::Array(inc_items)),
+    ]);
+    let mut s = root.to_json_string();
+    s.push('\n');
+    s
+}
+
+fn render_ledger_status_text(summary: &LedgerStatusSummary<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
         "runs: total={} committed={} failed={} in_progress={}",
-        state.runs.len(),
-        committed_runs,
-        failed_runs,
-        in_progress_runs
+        summary.total_runs, summary.committed_runs, summary.failed_runs, summary.in_progress_runs
     );
-    if !state.budget_usage.is_empty() {
+    if !summary.budget_usage.is_empty() {
         out.push_str("budget_usage:\n");
-        for (target, count) in &state.budget_usage {
+        for (target, count) in summary.budget_usage {
             let _ = writeln!(out, "  {target}: {count}");
         }
     }
-    if !incomplete.is_empty() {
+    if !summary.incomplete.is_empty() {
         out.push_str("incomplete_runs:\n");
-        for run in incomplete {
+        for run in &summary.incomplete {
             let status = if run.failed { "failed" } else { "in_progress" };
             let committed_names: Vec<&str> = run
                 .prepared
@@ -462,5 +471,5 @@ pub fn render_ledger_status(path: &Path, json_mode: bool) -> Result<String, Stri
             );
         }
     }
-    Ok(out)
+    out
 }

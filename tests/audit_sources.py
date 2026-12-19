@@ -41,6 +41,51 @@ def strip_rust_literals(source: str) -> str:
     )
 
 
+def strip_rust_literals_preserve_lines(source: str) -> str:
+    return RUST_LIT_OR_COMMENT.sub(
+        lambda m: m[0] if m[0] in {"//", "/*"} else "\n" * m[0].count("\n"),
+        source,
+    )
+
+
+RUST_FN_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?fn\s+(\w+)"
+)
+MAX_RUST_FN_LINES = 100
+
+
+def check_rust_fn_lengths(path: Path, source: str) -> None:
+    stripped_lines = strip_rust_literals_preserve_lines(source).splitlines()
+    i = 0
+    while i < len(stripped_lines):
+        m = RUST_FN_RE.match(stripped_lines[i])
+        if m:
+            name = m.group(1)
+            depth = 0
+            started = False
+            j = i
+            while j < len(stripped_lines):
+                for ch in stripped_lines[j]:
+                    if ch == "{":
+                        depth += 1
+                        started = True
+                    elif ch == "}":
+                        depth -= 1
+                if started and depth == 0:
+                    break
+                if not started and stripped_lines[j].rstrip().endswith(";"):
+                    break
+                j += 1
+            fn_lines = j - i + 1
+            if started and fn_lines > MAX_RUST_FN_LINES:
+                raise SystemExit(
+                    f"Function {name} in {path}:{i + 1} is {fn_lines} lines (limit {MAX_RUST_FN_LINES})"
+                )
+            i = j + 1
+        else:
+            i += 1
+
+
 rust = sorted([*Path("crates").rglob("*.rs"), *Path("tests").rglob("*.rs")])
 lean = sorted(p for p in Path("formal").rglob("*.lean") if ".lake" not in p.parts)
 for language, paths in [("Rust", rust), ("Lean", lean)]:
@@ -89,6 +134,7 @@ for language, paths in [("Rust", rust), ("Lean", lean)]:
                     raise SystemExit(
                         f"Compound assert!(a && b) forbidden in {path}; split into separate assertions"
                     )
+                check_rust_fn_lengths(path, source)
         elif re.search(r"--|/-", source):
             raise SystemExit(f"Review comment in {path}")
     print(language, total)

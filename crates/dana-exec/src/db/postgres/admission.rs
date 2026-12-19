@@ -27,6 +27,28 @@ enum Tok {
     Other,
 }
 
+fn scan_pg_quoted(input: &str, bytes: &[u8], i: &mut usize, quote: u8) -> Option<String> {
+    *i += 1;
+    let mut out = String::new();
+    let quote_char = char::from(quote);
+    while *i < bytes.len() {
+        if bytes[*i] == quote {
+            if bytes.get(*i + 1) == Some(&quote) {
+                out.push(quote_char);
+                *i += 2;
+            } else {
+                *i += 1;
+                return Some(out);
+            }
+        } else {
+            let ch = input[*i..].chars().next()?;
+            out.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    None
+}
+
 fn tokenize_pg_check(input: &str) -> Option<Vec<Tok>> {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -58,56 +80,10 @@ fn tokenize_pg_check(input: &str) -> Option<Vec<Tok>> {
                 out.push(Tok::Neq);
                 i += 2;
             }
-            b'\'' => {
-                i += 1;
-                let mut lit = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if bytes.get(i + 1) == Some(&b'\'') {
-                            lit.push('\'');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = input[i..].chars().next()?;
-                        lit.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return None;
-                }
-                out.push(Tok::StrLit(lit));
-            }
-            b'"' => {
-                i += 1;
-                let mut ident = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if bytes.get(i + 1) == Some(&b'"') {
-                            ident.push('"');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = input[i..].chars().next()?;
-                        ident.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return None;
-                }
-                out.push(Tok::QuotedIdent(ident));
-            }
+            b'\'' => out.push(Tok::StrLit(scan_pg_quoted(input, bytes, &mut i, b'\'')?)),
+            b'"' => out.push(Tok::QuotedIdent(scan_pg_quoted(
+                input, bytes, &mut i, b'"',
+            )?)),
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
                 i += 1;

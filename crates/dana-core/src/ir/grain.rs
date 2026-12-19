@@ -172,6 +172,46 @@ fn same_key(key: &[String], k: &[String]) -> bool {
 
 type PathMemo = BTreeMap<(usize, String, Key), Option<(usize, Key)>>;
 
+fn has_certified_origin(q: &Plan, domain: usize, name: &str, key: &[String]) -> bool {
+    let Ok(f) = q.0.field(name) else {
+        return false;
+    };
+    !key.is_empty()
+        && !key.iter().any(|x| q.0.field(x).is_err())
+        && f.grain.origins.iter().all(|o| o.plan == domain)
+        && f.grain
+            .origins
+            .iter()
+            .any(|o| same_key(key, &o.determinant))
+}
+
+fn map_rename_old(pairs: &[(String, String)], name: &str) -> String {
+    pairs
+        .iter()
+        .find(|pair| pair.0 == name)
+        .map_or_else(|| name.to_owned(), |(_, old)| old.clone())
+}
+
+fn certified_derive_name<'a>(
+    xs: &'a [(String, Expr)],
+    name: &'a str,
+    key: &[String],
+) -> Option<&'a str> {
+    for (k, e) in xs {
+        if key.contains(k) && !matches!(&e.term, Term::Field(old) if old == k) {
+            return None;
+        }
+    }
+    if let Some((_, e)) = xs.iter().find(|a| a.0 == name) {
+        let Term::Field(old) = &e.term else {
+            return None;
+        };
+        Some(old.as_str())
+    } else {
+        Some(name)
+    }
+}
+
 fn certified_path(
     p: &Program,
     domain: usize,
@@ -190,16 +230,7 @@ fn certified_path(
     }
     let res = (|| {
         let q = p.plans.get(i)?;
-        let f = q.0.field(name).ok()?;
-        if key.is_empty()
-            || key.iter().any(|x| q.0.field(x).is_err())
-            || !f.grain.origins.iter().all(|o| o.plan == domain)
-            || !f
-                .grain
-                .origins
-                .iter()
-                .any(|o| same_key(key, &o.determinant))
-        {
+        if !has_certified_origin(q, domain, name, key) {
             return None;
         }
         match &q.1 {
@@ -211,26 +242,14 @@ fn certified_path(
                         .is_some_and(|s| s.keys.iter().any(|k| same_key(key, k))))
                 .then(|| (domain, key.to_vec()))
             }
-            Op::Union(a, b) => {
-                if *a >= i || *b >= i {
-                    return None;
-                }
+            Op::Union(a, b) if *a < i && *b < i => {
                 let left = certified_path(p, domain, fuel - 1, *a, name, key, memo)?;
                 let right = certified_path(p, domain, fuel - 1, *b, name, key, memo)?;
                 (left == right).then_some(left)
             }
-            Op::Rename(j, pairs) => {
-                if *j >= i {
-                    return None;
-                }
-                let map_old = |x: &str| {
-                    pairs
-                        .iter()
-                        .find(|pair| pair.0 == x)
-                        .map_or_else(|| x.to_owned(), |(_, old)| old.clone())
-                };
-                let next_name = map_old(name);
-                let next_key: Vec<String> = key.iter().map(|x| map_old(x)).collect();
+            Op::Rename(j, pairs) if *j < i => {
+                let next_name = map_rename_old(pairs, name);
+                let next_key: Vec<String> = key.iter().map(|x| map_rename_old(pairs, x)).collect();
                 certified_path(p, domain, fuel - 1, *j, &next_name, &next_key, memo)
             }
             Op::Join(kind, a, b, ns) => {
@@ -242,28 +261,11 @@ fn certified_path(
                 } else {
                     *b
                 };
-                if parent >= i {
-                    return None;
-                }
-                certified_path(p, domain, fuel - 1, parent, name, key, memo)
+                (parent < i)
+                    .then(|| certified_path(p, domain, fuel - 1, parent, name, key, memo))?
             }
-            Op::Derive(j, xs) => {
-                if *j >= i {
-                    return None;
-                }
-                for (k, e) in xs {
-                    if key.contains(k) && !matches!(&e.term, Term::Field(old) if old == k) {
-                        return None;
-                    }
-                }
-                let next_name = if let Some((_, e)) = xs.iter().find(|a| a.0 == name) {
-                    let Term::Field(old) = &e.term else {
-                        return None;
-                    };
-                    old.as_str()
-                } else {
-                    name
-                };
+            Op::Derive(j, xs) if *j < i => {
+                let next_name = certified_derive_name(xs, name, key)?;
                 certified_path(p, domain, fuel - 1, *j, next_name, key, memo)
             }
             Op::Redact(j, ns)

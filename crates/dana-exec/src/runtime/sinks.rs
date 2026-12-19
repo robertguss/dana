@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
+#[path = "sinks_commit.rs"]
+mod commit;
+
+pub use commit::{CommitFailure, CommittedEffect, PendingCommits};
+
 use crate::db::DbBinding;
 use crate::db::postgres::upsert::PostgresUpsertTx;
 use crate::db::sqlite::SqliteUpsertTx;
 use crate::formats::compress::{CompressionKind, StreamEncoder};
 use crate::formats::csv_write::{push_csv_field, write_csv_batch, write_csv_header};
-use crate::formats::fs_safe::{HostFs, require_owner_only};
+use crate::formats::fs_safe::HostFs;
 use crate::formats::json_io::{write_json_array_batch, write_jsonl_batch};
 use crate::formats::parquet::ParquetCompression;
 use crate::formats::parquet::writer::ParquetWriter;
@@ -13,8 +18,6 @@ use crate::formats::{
     ExactKeySet, FileFormat, detect_file_format, format_date_iso, format_decimal_canonical,
     format_duration_iso, format_float_canonical, format_timestamp_iso,
 };
-use crate::runtime::fault::{FaultDecision, FaultKind, check_fault};
-use crate::runtime::versions::sha256_file_nofollow;
 use crate::vm::LiveSinkWriter;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 use crate::vm::budget::{MemoryReservation, VmMemoryBudget, batch_bytes};
@@ -27,238 +30,10 @@ use dana_core::oracle::observer::{
 };
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
-
-pub enum CommittedEffect {
-    File {
-        tmp_path: PathBuf,
-        final_path: PathBuf,
-        private: bool,
-    },
-    Sqlite(SqliteUpsertTx),
-    SqliteDeferred {
-        db_path: PathBuf,
-        table: String,
-        lock: EntryLock,
-        fields: Vec<Field>,
-        keys: Vec<String>,
-        batches: Vec<ColumnBatch>,
-    },
-    Postgres(PostgresUpsertTx),
-    Stdout {
-        text: String,
-        withheld: bool,
-    },
-    Skipped,
-}
-
-pub struct PendingCommits {
-    created_tmps: Vec<PathBuf>,
-    effects: Vec<Option<CommittedEffect>>,
-    committed: bool,
-}
-
-pub struct CommitFailure {
-    pub sink: Option<String>,
-    pub detail: String,
-}
-
-impl PendingCommits {
-    #[must_use]
-    pub fn new(num_sinks: usize) -> Self {
-        let mut effects = Vec::with_capacity(num_sinks);
-        for _ in 0..num_sinks {
-            effects.push(None);
-        }
-        Self {
-            created_tmps: Vec::new(),
-            effects,
-            committed: false,
-        }
-    }
-
-    pub fn register_tmp(&mut self, tmp: PathBuf) {
-        self.created_tmps.push(tmp);
-    }
-
-    pub fn set_effect(&mut self, sink_idx: usize, eff: CommittedEffect) {
-        if let Some(slot) = self.effects.get_mut(sink_idx) {
-            *slot = Some(eff);
-        }
-    }
-
-    pub fn rollback_and_cleanup(&mut self) {
-        self.effects.clear();
-        for p in self.created_tmps.drain(..) {
-            let _ = fs::remove_file(&p);
-        }
-    }
-
-    pub fn staged_file_digests(&self) -> Result<Vec<Option<String>>, String> {
-        let mut out = Vec::with_capacity(self.effects.len());
-        for maybe_eff in &self.effects {
-            let digest = match maybe_eff {
-                Some(CommittedEffect::File { tmp_path, .. }) => {
-                    Some(sha256_file_nofollow(tmp_path)?.0)
-                }
-                _ => None,
-            };
-            out.push(digest);
-        }
-        Ok(out)
-    }
-
-    pub fn commit_all_with_hook<F>(
-        mut self,
-        sink_names: &[String],
-        requires_export: bool,
-        mut stdout_writer: Option<&mut dyn Write>,
-        mut on_sink_committed: F,
-    ) -> Result<String, CommitFailure>
-    where
-        F: FnMut(usize) -> Result<(), String>,
-    {
-        let mut out = String::new();
-        let mut has_visible_stdout = false;
-        let mut deferred_stdout: Vec<(usize, String, bool)> = Vec::new();
-        let effects = std::mem::take(&mut self.effects);
-        for (idx, maybe_eff) in effects.into_iter().enumerate() {
-            let sink = sink_names.get(idx).cloned();
-            let Some(eff) = maybe_eff else {
-                self.rollback_and_cleanup();
-                return Err(CommitFailure {
-                    sink,
-                    detail: "internal runtime error: incomplete sink commit state".into(),
-                });
-            };
-            match eff {
-                CommittedEffect::File {
-                    tmp_path,
-                    final_path,
-                    private,
-                } => {
-                    if let Err(e) = commit_file_atomic(&tmp_path, &final_path, private) {
-                        self.rollback_and_cleanup();
-                        return Err(CommitFailure { sink, detail: e });
-                    }
-                    self.created_tmps.retain(|p| p != &tmp_path);
-                }
-                CommittedEffect::Sqlite(tx) => {
-                    if let Err(e) = tx.commit() {
-                        self.rollback_and_cleanup();
-                        return Err(CommitFailure { sink, detail: e });
-                    }
-                }
-                CommittedEffect::SqliteDeferred {
-                    db_path,
-                    table,
-                    lock,
-                    fields,
-                    keys,
-                    batches,
-                } => {
-                    let write_res = (|| {
-                        let mut tx = SqliteUpsertTx::begin(
-                            &db_path,
-                            dana_core::host::lock::DbEngine::Sqlite,
-                            &table,
-                            &lock,
-                            &fields,
-                            &keys,
-                        )?;
-                        for batch in &batches {
-                            tx.write_batch(batch)?;
-                        }
-                        tx.commit()
-                    })();
-                    if let Err(e) = write_res {
-                        self.rollback_and_cleanup();
-                        return Err(CommitFailure { sink, detail: e });
-                    }
-                }
-                CommittedEffect::Postgres(tx) => {
-                    if let Err(e) = tx.commit() {
-                        self.rollback_and_cleanup();
-                        return Err(CommitFailure { sink, detail: e });
-                    }
-                }
-                CommittedEffect::Stdout { text, withheld } => {
-                    deferred_stdout.push((idx, text, withheld));
-                    continue;
-                }
-                CommittedEffect::Skipped => continue,
-            }
-            if let Err(e) = on_sink_committed(idx) {
-                self.rollback_and_cleanup();
-                return Err(CommitFailure { sink, detail: e });
-            }
-        }
-        for (idx, text, withheld) in deferred_stdout {
-            let sink = sink_names.get(idx).cloned();
-            if !withheld {
-                has_visible_stdout = true;
-                if let Some(w) = stdout_writer.as_deref_mut() {
-                    if let Err(e) = w.write_all(text.as_bytes()).and_then(|_| w.flush()) {
-                        self.rollback_and_cleanup();
-                        return Err(CommitFailure {
-                            sink,
-                            detail: format!("stdout write error: {e}"),
-                        });
-                    }
-                } else {
-                    out.push_str(&text);
-                }
-            }
-            if let Err(e) = on_sink_committed(idx) {
-                self.rollback_and_cleanup();
-                return Err(CommitFailure { sink, detail: e });
-            }
-        }
-        self.committed = true;
-        self.created_tmps.clear();
-        if requires_export && !has_visible_stdout {
-            Ok("ok\n".to_owned())
-        } else {
-            Ok(out)
-        }
-    }
-}
-
-impl Drop for PendingCommits {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.rollback_and_cleanup();
-        }
-    }
-}
-
-fn commit_file_atomic(tmp_path: &Path, final_path: &Path, private: bool) -> Result<(), String> {
-    let meta = fs::symlink_metadata(tmp_path).map_err(|e| {
-        format!(
-            "failed to inspect staged file '{}': {e}",
-            tmp_path.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!("staged file '{}' invalid", tmp_path.display()));
-    }
-    if private {
-        require_owner_only(&meta, tmp_path, "private staged file")?;
-    }
-    if let FaultDecision::Fail(msg) = check_fault(FaultKind::CommitRename) {
-        return Err(msg);
-    }
-    fs::rename(tmp_path, final_path).map_err(|e| {
-        format!(
-            "failed to commit '{}' -> '{}': {e}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })
-}
 
 enum FileEncoderState {
     Delimited {
@@ -526,45 +301,21 @@ fn open_file_writer(
 
 impl LiveSinkWriter for RuntimeSinkWriter {
     fn write_batch(&mut self, batch: &ColumnBatch) -> Result<(), VmError> {
+        for col in &batch.cols {
+            assert_eq!(col.len(), batch.len);
+        }
         if batch.is_empty() {
             return Ok(());
         }
         match &mut self.inner {
             SinkTargetWriter::File {
                 fields, encoder, ..
-            } => {
-                let enc = encoder
-                    .as_mut()
-                    .ok_or_else(|| VmError::Host("file sink already closed".into()))?;
-                match enc {
-                    FileEncoderState::Delimited {
-                        writer,
-                        delimiter,
-                        sanitize_formulas,
-                    } => write_csv_batch(writer, fields, batch, *delimiter, *sanitize_formulas)
-                        .map_err(|e| VmError::Host(format!("CSV write error: {e}"))),
-                    FileEncoderState::JsonArray { writer, first_row } => {
-                        write_json_array_batch(writer, fields, batch, first_row)
-                            .map_err(|e| VmError::Host(format!("JSON write error: {e}")))
-                    }
-                    FileEncoderState::Jsonl { writer } => write_jsonl_batch(writer, fields, batch)
-                        .map_err(|e| VmError::Host(format!("JSONL write error: {e}"))),
-                    FileEncoderState::Parquet { writer } => writer
-                        .write_batch(batch)
-                        .map_err(|e| VmError::Host(format!("Parquet write error: {e}"))),
-                }
-            }
+            } => write_file_batch(fields, encoder.as_mut(), batch),
             SinkTargetWriter::Sqlite { tx } => {
                 let active = tx
                     .as_mut()
                     .ok_or_else(|| VmError::Host("SQLite sink already closed".into()))?;
-                active.write_batch(batch).map_err(|e| {
-                    if e == "duplicate key in db_upsert input" {
-                        VmError::Code(dana_core::ir::Code::Duplicate)
-                    } else {
-                        VmError::Host(e)
-                    }
-                })
+                active.write_batch(batch).map_err(map_upsert_err)
             }
             SinkTargetWriter::SqliteDeferred {
                 fields,
@@ -573,37 +324,12 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 batches,
                 mem,
                 ..
-            } => {
-                if batch.cols.len() != fields.len() {
-                    return Err(VmError::Host(format!(
-                        "db_upsert batch column count mismatch: expected {}, got {}",
-                        fields.len(),
-                        batch.cols.len()
-                    )));
-                }
-                for row in 0..batch.len {
-                    let Some(added) =
-                        seen_keys.insert_batch_row_tracked(&batch.cols, key_indices, row)
-                    else {
-                        return Err(VmError::Code(dana_core::ir::Code::Duplicate));
-                    };
-                    mem.reserve(added)?;
-                }
-                mem.reserve(batch_bytes(batch))?;
-                batches.push(batch.clone());
-                Ok(())
-            }
+            } => write_sqlite_deferred_batch(fields, key_indices, seen_keys, batches, mem, batch),
             SinkTargetWriter::Postgres { tx } => {
                 let active = tx
                     .as_mut()
                     .ok_or_else(|| VmError::Host("PostgreSQL sink already closed".into()))?;
-                active.write_batch(batch).map_err(|e| {
-                    if e == "duplicate key in db_upsert input" {
-                        VmError::Code(dana_core::ir::Code::Duplicate)
-                    } else {
-                        VmError::Host(e)
-                    }
-                })
+                active.write_batch(batch).map_err(map_upsert_err)
             }
             SinkTargetWriter::Stdout {
                 fields,
@@ -616,25 +342,7 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 if *withhold_stdout || *visibility == TableVisibility::Withhold {
                     return Ok(());
                 }
-                let mut row_str = String::with_capacity(128);
-                for r in 0..batch.len {
-                    row_str.clear();
-                    for (ci, (col, field)) in batch.cols.iter().zip(fields.iter()).enumerate() {
-                        if ci > 0 {
-                            row_str.push(',');
-                        }
-                        push_observer_csv_cell(&mut row_str, col, r, field);
-                    }
-                    row_str.push('\n');
-                    if *visibility == TableVisibility::CanonicalSort {
-                        mem.reserve(row_str.len() + std::mem::size_of::<String>())?;
-                        rows_buf.push(row_str.clone());
-                    } else {
-                        mem.reserve(row_str.len())?;
-                        buf.push_str(&row_str);
-                    }
-                }
-                Ok(())
+                write_stdout_batch(fields, *visibility, rows_buf, buf, mem, batch)
             }
             SinkTargetWriter::Skipped => Ok(()),
         }
@@ -721,6 +429,94 @@ impl LiveSinkWriter for RuntimeSinkWriter {
         self.pending.borrow_mut().set_effect(self.sink_idx, eff);
         Ok(())
     }
+}
+
+fn map_upsert_err(e: String) -> VmError {
+    if e == "duplicate key in db_upsert input" {
+        VmError::Code(dana_core::ir::Code::Duplicate)
+    } else {
+        VmError::Host(e)
+    }
+}
+
+fn write_file_batch(
+    fields: &[Field],
+    encoder: Option<&mut FileEncoderState>,
+    batch: &ColumnBatch,
+) -> Result<(), VmError> {
+    let enc = encoder.ok_or_else(|| VmError::Host("file sink already closed".into()))?;
+    match enc {
+        FileEncoderState::Delimited {
+            writer,
+            delimiter,
+            sanitize_formulas,
+        } => write_csv_batch(writer, fields, batch, *delimiter, *sanitize_formulas)
+            .map_err(|e| VmError::Host(format!("CSV write error: {e}"))),
+        FileEncoderState::JsonArray { writer, first_row } => {
+            write_json_array_batch(writer, fields, batch, first_row)
+                .map_err(|e| VmError::Host(format!("JSON write error: {e}")))
+        }
+        FileEncoderState::Jsonl { writer } => write_jsonl_batch(writer, fields, batch)
+            .map_err(|e| VmError::Host(format!("JSONL write error: {e}"))),
+        FileEncoderState::Parquet { writer } => writer
+            .write_batch(batch)
+            .map_err(|e| VmError::Host(format!("Parquet write error: {e}"))),
+    }
+}
+
+fn write_sqlite_deferred_batch(
+    fields: &[Field],
+    key_indices: &[usize],
+    seen_keys: &mut ExactKeySet,
+    batches: &mut Vec<ColumnBatch>,
+    mem: &mut MemoryReservation,
+    batch: &ColumnBatch,
+) -> Result<(), VmError> {
+    if batch.cols.len() != fields.len() {
+        return Err(VmError::Host(format!(
+            "db_upsert batch column count mismatch: expected {}, got {}",
+            fields.len(),
+            batch.cols.len()
+        )));
+    }
+    for row in 0..batch.len {
+        let Some(added) = seen_keys.insert_batch_row_tracked(&batch.cols, key_indices, row) else {
+            return Err(VmError::Code(dana_core::ir::Code::Duplicate));
+        };
+        mem.reserve(added)?;
+    }
+    mem.reserve(batch_bytes(batch))?;
+    batches.push(batch.clone());
+    Ok(())
+}
+
+fn write_stdout_batch(
+    fields: &[Field],
+    visibility: TableVisibility,
+    rows_buf: &mut Vec<String>,
+    buf: &mut String,
+    mem: &mut MemoryReservation,
+    batch: &ColumnBatch,
+) -> Result<(), VmError> {
+    let mut row_str = String::with_capacity(128);
+    for r in 0..batch.len {
+        row_str.clear();
+        for (ci, (col, field)) in batch.cols.iter().zip(fields.iter()).enumerate() {
+            if ci > 0 {
+                row_str.push(',');
+            }
+            push_observer_csv_cell(&mut row_str, col, r, field);
+        }
+        row_str.push('\n');
+        if visibility == TableVisibility::CanonicalSort {
+            mem.reserve(row_str.len() + std::mem::size_of::<String>())?;
+            rows_buf.push(row_str.clone());
+        } else {
+            mem.reserve(row_str.len())?;
+            buf.push_str(&row_str);
+        }
+    }
+    Ok(())
 }
 
 fn finalize_file_encoder(enc: FileEncoderState) -> Result<File, String> {

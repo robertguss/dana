@@ -11,6 +11,11 @@ use std::rc::Rc;
 pub const DEFAULT_MAX_MEMORY_MB: usize = 512;
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = DEFAULT_MAX_MEMORY_MB * 1024 * 1024;
 
+const _: () = {
+    assert!(DEFAULT_MAX_MEMORY_MB >= 1);
+    assert!(DEFAULT_MAX_MEMORY_BYTES == DEFAULT_MAX_MEMORY_MB * 1024 * 1024);
+};
+
 #[derive(Clone, Debug)]
 pub struct VmMemoryBudget {
     used: Rc<Cell<usize>>,
@@ -76,6 +81,7 @@ impl VmMemoryBudget {
             )));
         }
         self.used.set(next);
+        assert!(self.used.get() <= self.limit_bytes);
         Ok(())
     }
 
@@ -85,6 +91,7 @@ impl VmMemoryBudget {
         }
         let cur = self.used.get();
         self.used.set(cur.saturating_sub(bytes));
+        assert!(self.used.get() <= self.limit_bytes);
     }
 
     #[must_use]
@@ -106,6 +113,7 @@ impl MemoryReservation {
     pub fn reserve(&mut self, bytes: usize) -> Result<(), VmError> {
         self.budget.try_reserve(bytes)?;
         self.reserved = self.reserved.saturating_add(bytes);
+        assert!(self.reserved <= self.budget.used_bytes());
         Ok(())
     }
 

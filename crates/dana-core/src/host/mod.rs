@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod lock;
 pub mod lock_fmt;
+mod lock_parse;
 pub mod policy;
 
 use std::fmt;

@@ -65,16 +65,12 @@ fn reannotate_op_exprs(op: &mut Op, fields: &[Field]) -> Result<(), crate::ir::C
     Ok(())
 }
 
-pub fn apply_releases(
-    lowered: LoweredProgram,
+fn canonical_grants(
     policy: &Policy,
-) -> Result<CheckedProgram, Diagnostic> {
-    let mut program = lowered.program;
-    let digest = sha256(&crate::ir::encode(&program));
-    let digest_hex = hex(&digest);
-
+    program: &Program,
+) -> Result<Vec<crate::ir::Grant>, Diagnostic> {
     let mut grants_vec = policy
-        .to_grants_for_program(&program)
+        .to_grants_for_program(program)
         .map_err(|msg| Diagnostic::new("E0203", None, msg))?;
     for g in &mut grants_vec {
         match g {
@@ -88,23 +84,88 @@ pub fn apply_releases(
         }
     }
     grants_vec.sort_by_cached_key(Wire::render);
+    Ok(grants_vec)
+}
 
+fn collect_plan_consumers(program: &Program) -> Vec<BTreeSet<String>> {
     let mut plan_consumers: Vec<BTreeSet<String>> = vec![BTreeSet::new(); program.plans.len()];
     for s in &program.sinks {
-        for step in plan_ancestors(&program, s.plan) {
+        for step in plan_ancestors(program, s.plan) {
             if let Some(slot) = plan_consumers.get_mut(step) {
                 slot.insert(s.name.clone());
             }
         }
     }
+    plan_consumers
+}
 
+fn resolve_release_target(
+    program: &Program,
+    plan_consumers: &[BTreeSet<String>],
+    target: &ReleaseTarget,
+) -> Result<(usize, Option<String>), Diagnostic> {
+    match target {
+        ReleaseTarget::SinkPlan { sink, plan } => {
+            if !program.sinks.iter().any(|s| s.name == *sink) {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    None,
+                    format!("allow release references unknown sink '{sink}'"),
+                ));
+            }
+            if *plan >= program.plans.len() {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    None,
+                    format!("allow release references out-of-range plan p{plan}"),
+                ));
+            }
+            if !plan_consumers[*plan].contains(sink) {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    None,
+                    format!("allow release sink '{sink}' does not consume plan p{plan}"),
+                ));
+            }
+            Ok((*plan, Some(sink.clone())))
+        }
+        ReleaseTarget::UnattachedPlan(plan) => {
+            if *plan >= program.plans.len() {
+                return Err(Diagnostic::new(
+                    "E0201",
+                    None,
+                    format!("allow release references out-of-range plan p{plan}"),
+                ));
+            }
+            if !plan_consumers[*plan].is_empty() {
+                let sinks: Vec<&str> = plan_consumers[*plan].iter().map(String::as_str).collect();
+                return Err(Diagnostic::new(
+                    "E0201",
+                    None,
+                    format!(
+                        "allow release for plan p{plan} must target every consuming sink [{}] using 'sink <name> plan {plan}'",
+                        sinks.join(", ")
+                    ),
+                ));
+            }
+            Ok((*plan, None))
+        }
+    }
+}
+
+fn collect_active_releases<'a>(
+    program: &Program,
+    meta: &PlanMeta,
+    policy: &'a Policy,
+    digest_hex: &str,
+    plan_consumers: &[BTreeSet<String>],
+) -> Result<BTreeMap<usize, (&'a str, &'a ReleaseGrant)>, Diagnostic> {
     struct PlanReleaseEntry<'a> {
         sink: Option<String>,
         reason: &'a str,
         grant: &'a ReleaseGrant,
     }
-
-    let mut per_plan_entries: BTreeMap<usize, Vec<PlanReleaseEntry<'_>>> = BTreeMap::new();
+    let mut per_plan_entries: BTreeMap<usize, Vec<PlanReleaseEntry<'a>>> = BTreeMap::new();
     for (key, grant) in &policy.releases {
         if key.digest != digest_hex {
             continue;
@@ -126,58 +187,11 @@ pub fn apply_releases(
                 "coarser domain release is only valid for suppression",
             ));
         }
-        let (plan_idx, sink_opt) = match &key.target {
-            ReleaseTarget::SinkPlan { sink, plan } => {
-                if !program.sinks.iter().any(|s| s.name == *sink) {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        None,
-                        format!("allow release references unknown sink '{sink}'"),
-                    ));
-                }
-                if *plan >= program.plans.len() {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        None,
-                        format!("allow release references out-of-range plan p{plan}"),
-                    ));
-                }
-                if !plan_consumers[*plan].contains(sink) {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        None,
-                        format!("allow release sink '{sink}' does not consume plan p{plan}"),
-                    ));
-                }
-                (*plan, Some(sink.clone()))
-            }
-            ReleaseTarget::UnattachedPlan(plan) => {
-                if *plan >= program.plans.len() {
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        None,
-                        format!("allow release references out-of-range plan p{plan}"),
-                    ));
-                }
-                if !plan_consumers[*plan].is_empty() {
-                    let sinks: Vec<&str> =
-                        plan_consumers[*plan].iter().map(String::as_str).collect();
-                    return Err(Diagnostic::new(
-                        "E0201",
-                        None,
-                        format!(
-                            "allow release for plan p{plan} must target every consuming sink [{}] using 'sink <name> plan {plan}'",
-                            sinks.join(", ")
-                        ),
-                    ));
-                }
-                (*plan, None)
-            }
-        };
+        let (plan_idx, sink_opt) = resolve_release_target(program, plan_consumers, &key.target)?;
         if release_reason(&program.plans[plan_idx].1) != Some(key.reason.as_str()) {
             return Err(Diagnostic::new(
                 "E0201",
-                lowered.meta.plan_spans.get(plan_idx).copied(),
+                meta.plan_spans.get(plan_idx).copied(),
                 format!(
                     "allow release for plan p{plan_idx} has unmatched reason '{}'",
                     key.reason
@@ -194,7 +208,7 @@ pub fn apply_releases(
             });
     }
 
-    let mut active_by_plan: BTreeMap<usize, (&str, &ReleaseGrant)> = BTreeMap::new();
+    let mut active_by_plan: BTreeMap<usize, (&'a str, &'a ReleaseGrant)> = BTreeMap::new();
     for (&plan_idx, entries) in &per_plan_entries {
         let first_reason = entries[0].reason;
         let first_grant = entries[0].grant;
@@ -203,7 +217,7 @@ pub fn apply_releases(
             if entry.reason != first_reason || entry.grant != first_grant {
                 return Err(Diagnostic::new(
                     "E0201",
-                    lowered.meta.plan_spans.get(plan_idx).copied(),
+                    meta.plan_spans.get(plan_idx).copied(),
                     format!("conflicting allow release directives for shared plan p{plan_idx}"),
                 ));
             }
@@ -215,7 +229,7 @@ pub fn apply_releases(
             if !approved_sinks.contains(required_sink) {
                 return Err(Diagnostic::new(
                     "E0201",
-                    lowered.meta.plan_spans.get(plan_idx).copied(),
+                    meta.plan_spans.get(plan_idx).copied(),
                     format!(
                         "allow release for shared plan p{plan_idx} does not cover consuming sink '{required_sink}'"
                     ),
@@ -224,6 +238,71 @@ pub fn apply_releases(
         }
         active_by_plan.insert(plan_idx, (first_reason, first_grant));
     }
+    Ok(active_by_plan)
+}
+
+fn probe_node_release(
+    program: &Program,
+    i: usize,
+    op: &Op,
+    reason: &str,
+    grant: &ReleaseGrant,
+    ctx: &Context,
+) -> (Vec<String>, Vec<String>) {
+    let mut node_coarser: Vec<String> = Vec::new();
+    if matches!(op, Op::Groups(..)) {
+        for col in &grant.coarser {
+            let mut probe_c = node_coarser.clone();
+            probe_c.push(col.clone());
+            probe_c.sort_by_cached_key(Wire::render);
+            let accepted = grant.tags.iter().any(|tag| {
+                let mut probe_ctx = ctx.clone();
+                probe_ctx
+                    .approvals
+                    .push((i, reason.to_owned(), vec![tag.clone()]));
+                probe_ctx.coarser.push((i, probe_c.clone()));
+                plan::infer_with(program, i, op, Some(&probe_ctx)).is_ok()
+            });
+            if accepted {
+                node_coarser = probe_c;
+            }
+        }
+    }
+    let mut node_tags: Vec<String> = Vec::new();
+    for tag in &grant.tags {
+        let mut probe_t = node_tags.clone();
+        probe_t.push(tag.clone());
+        probe_t.sort_by_cached_key(Wire::render);
+        let mut probe_ctx = ctx.clone();
+        probe_ctx
+            .approvals
+            .push((i, reason.to_owned(), probe_t.clone()));
+        if !node_coarser.is_empty() {
+            probe_ctx.coarser.push((i, node_coarser.clone()));
+        }
+        if plan::infer_with(program, i, op, Some(&probe_ctx)).is_ok() {
+            node_tags = probe_t;
+        }
+    }
+    (node_tags, node_coarser)
+}
+
+pub fn apply_releases(
+    lowered: LoweredProgram,
+    policy: &Policy,
+) -> Result<CheckedProgram, Diagnostic> {
+    let mut program = lowered.program;
+    let digest = sha256(&crate::ir::encode(&program));
+    let digest_hex = hex(&digest);
+    let grants_vec = canonical_grants(policy, &program)?;
+    let plan_consumers = collect_plan_consumers(&program);
+    let active_by_plan = collect_active_releases(
+        &program,
+        &lowered.meta,
+        policy,
+        &digest_hex,
+        &plan_consumers,
+    )?;
 
     let mut ctx = Context {
         minimum: policy.min_group_size,
@@ -244,49 +323,9 @@ pub fn apply_releases(
                     Diagnostic::new("E0201", span, "plan expression re-annotation failed")
                 })?;
             }
-
             if let Some(&(reason, grant)) = active_by_plan.get(&i) {
-                let mut node_coarser: Vec<String> = Vec::new();
-                if matches!(op, Op::Groups(..)) {
-                    for col in &grant.coarser {
-                        let mut probe_c = node_coarser.clone();
-                        probe_c.push(col.clone());
-                        probe_c.sort_by_cached_key(Wire::render);
-                        let mut accepted = false;
-                        for tag in &grant.tags {
-                            let mut probe_ctx = ctx.clone();
-                            probe_ctx
-                                .approvals
-                                .push((i, reason.to_owned(), vec![tag.clone()]));
-                            probe_ctx.coarser.push((i, probe_c.clone()));
-                            if plan::infer_with(&program, i, &op, Some(&probe_ctx)).is_ok() {
-                                accepted = true;
-                                break;
-                            }
-                        }
-                        if accepted {
-                            node_coarser = probe_c;
-                        }
-                    }
-                }
-
-                let mut node_tags: Vec<String> = Vec::new();
-                for tag in &grant.tags {
-                    let mut probe_t = node_tags.clone();
-                    probe_t.push(tag.clone());
-                    probe_t.sort_by_cached_key(Wire::render);
-                    let mut probe_ctx = ctx.clone();
-                    probe_ctx
-                        .approvals
-                        .push((i, reason.to_owned(), probe_t.clone()));
-                    if !node_coarser.is_empty() {
-                        probe_ctx.coarser.push((i, node_coarser.clone()));
-                    }
-                    if plan::infer_with(&program, i, &op, Some(&probe_ctx)).is_ok() {
-                        node_tags = probe_t;
-                    }
-                }
-
+                let (node_tags, node_coarser) =
+                    probe_node_release(&program, i, &op, reason, grant, &ctx);
                 let exercised_tags: BTreeSet<String> = node_tags.iter().cloned().collect();
                 let exercised_coarser: BTreeSet<String> = node_coarser.iter().cloned().collect();
                 if exercised_tags != grant.tags || exercised_coarser != grant.coarser {
@@ -298,13 +337,11 @@ pub fn apply_releases(
                         &digest_hex,
                     ));
                 }
-
                 ctx.approvals.push((i, reason.to_owned(), node_tags));
                 if !node_coarser.is_empty() {
                     ctx.coarser.push((i, node_coarser));
                 }
             }
-
             let ty = plan::infer_detailed(&program, i, &op, Some(&ctx)).map_err(|err| {
                 plan_diagnostic(&op, i, &plan_consumers[i], span, &ctx, &digest_hex, &err)
             })?;

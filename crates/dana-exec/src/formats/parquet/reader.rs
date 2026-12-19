@@ -1,17 +1,15 @@
 #![forbid(unsafe_code)]
 
+use super::decode::{DecodedCell, LeafSpec, pull_column_cells, validate_column_mapping};
 use crate::formats::{AdmissionState, RowOutcome, StreamSinks, source_extra_columns};
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::budget::VmMemoryBudget;
 use crate::vm::stream::IntoPushFlow;
 use dana_core::ir::{Base, ExtraColumns, Payload, Source};
-use parquet::basic::{
-    ConvertedType, DecimalType, IntType, LogicalType, Repetition, TimeUnit, TimestampType,
-    Type as PhysicalType,
-};
+use parquet::basic::Repetition;
 use parquet::column::reader::ColumnReader;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::reader::{ChunkReader, FileReader, SerializedFileReader};
+use parquet::file::reader::{ChunkReader, FileReader, RowGroupReader, SerializedFileReader};
 use parquet::schema::types::Type as SchemaType;
 use postgres::types::private::BytesMut;
 use std::collections::BTreeMap;
@@ -56,36 +54,6 @@ pub fn read_parquet_metadata<R: ChunkReader + 'static>(
     Ok(pq.metadata().clone())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColDecodeSpec {
-    Int64Signed,
-    Int64Unsigned,
-    Int32Signed,
-    Int32Unsigned,
-    DecimalFixed(usize, i32),
-    DecimalVar(i32),
-    DecimalI64(i32),
-    DecimalI32(i32),
-    Float64,
-    Float32,
-    Bool,
-    Text,
-    Bytes,
-    Date,
-    TimestampMicros,
-    TimestampMillis,
-    TimestampNanos,
-    Duration,
-}
-
-#[derive(Clone, Debug)]
-struct LeafSpec {
-    col_idx: usize,
-    name: String,
-    nullable_in_file: bool,
-    decode: ColDecodeSpec,
-}
-
 enum TopLevelKind<'a> {
     Leaf {
         col_idx: usize,
@@ -104,195 +72,6 @@ fn count_leaves(node: &SchemaType) -> usize {
         1
     } else {
         node.get_fields().iter().map(|f| count_leaves(f)).sum()
-    }
-}
-
-fn validate_column_mapping(node: &SchemaType, base: Base) -> Result<ColDecodeSpec, String> {
-    if node.is_group() {
-        return Err(format!(
-            "nested or repeated Parquet column '{}' is unsupported",
-            node.name()
-        ));
-    }
-    let info = node.get_basic_info();
-    if info.has_repetition() && info.repetition() == Repetition::REPEATED {
-        return Err(format!(
-            "nested or repeated Parquet column '{}' is unsupported",
-            node.name()
-        ));
-    }
-    let pt = node.get_physical_type();
-    let lt = info.logical_type_ref();
-    let ct = info.converted_type();
-    let name = node.name();
-
-    match base {
-        Base::Int => match (pt, lt, ct) {
-            (
-                PhysicalType::INT64,
-                None
-                | Some(LogicalType::Integer(IntType {
-                    bit_width: 64,
-                    is_signed: true,
-                })),
-                ConvertedType::NONE | ConvertedType::INT_64,
-            ) => Ok(ColDecodeSpec::Int64Signed),
-            (
-                PhysicalType::INT64,
-                Some(LogicalType::Integer(IntType {
-                    bit_width: 64,
-                    is_signed: false,
-                })),
-                _,
-            )
-            | (PhysicalType::INT64, None, ConvertedType::UINT_64) => {
-                Ok(ColDecodeSpec::Int64Unsigned)
-            }
-            (
-                PhysicalType::INT32,
-                None
-                | Some(LogicalType::Integer(IntType {
-                    bit_width: 8 | 16 | 32,
-                    is_signed: true,
-                })),
-                ConvertedType::NONE
-                | ConvertedType::INT_8
-                | ConvertedType::INT_16
-                | ConvertedType::INT_32,
-            ) => Ok(ColDecodeSpec::Int32Signed),
-            (
-                PhysicalType::INT32,
-                Some(LogicalType::Integer(IntType {
-                    bit_width: 8 | 16 | 32,
-                    is_signed: false,
-                })),
-                _,
-            )
-            | (
-                PhysicalType::INT32,
-                None,
-                ConvertedType::UINT_8 | ConvertedType::UINT_16 | ConvertedType::UINT_32,
-            ) => Ok(ColDecodeSpec::Int32Unsigned),
-            _ => Err(format!("Parquet column '{name}' is incompatible with Int")),
-        },
-        Base::Decimal => {
-            let (scale, prec) = match lt {
-                Some(LogicalType::Decimal(DecimalType { scale, precision })) => {
-                    (*scale, *precision)
-                }
-                None if ct == ConvertedType::DECIMAL => (node.get_scale(), node.get_precision()),
-                _ => {
-                    return Err(format!(
-                        "Parquet column '{name}' missing DECIMAL logical type"
-                    ));
-                }
-            };
-            if !(0..=18).contains(&scale) || prec <= 0 {
-                return Err(format!(
-                    "Parquet decimal column '{name}' scale {scale} precision {prec} out of Dana range"
-                ));
-            }
-            match pt {
-                PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-                    let raw_len = match node {
-                        SchemaType::PrimitiveType { type_length, .. } => *type_length,
-                        SchemaType::GroupType { .. } => 0,
-                    };
-                    let len = usize::try_from(raw_len)
-                        .map_err(|_| "invalid decimal type_length".to_owned())?;
-                    if !(1..=16).contains(&len) {
-                        return Err(format!(
-                            "Parquet decimal fixed length {len} exceeds 16 bytes"
-                        ));
-                    }
-                    Ok(ColDecodeSpec::DecimalFixed(len, scale))
-                }
-                PhysicalType::BYTE_ARRAY => Ok(ColDecodeSpec::DecimalVar(scale)),
-                PhysicalType::INT64 => Ok(ColDecodeSpec::DecimalI64(scale)),
-                PhysicalType::INT32 => Ok(ColDecodeSpec::DecimalI32(scale)),
-                _ => Err(format!(
-                    "unsupported physical type for Parquet Decimal '{name}'"
-                )),
-            }
-        }
-        Base::Float => match (pt, lt, ct) {
-            (PhysicalType::DOUBLE, None, ConvertedType::NONE) => Ok(ColDecodeSpec::Float64),
-            (PhysicalType::FLOAT, None, ConvertedType::NONE) => Ok(ColDecodeSpec::Float32),
-            _ => Err(format!(
-                "Parquet column '{name}' is incompatible with Float"
-            )),
-        },
-        Base::Bool => match (pt, lt, ct) {
-            (PhysicalType::BOOLEAN, None, ConvertedType::NONE) => Ok(ColDecodeSpec::Bool),
-            _ => Err(format!("Parquet column '{name}' is incompatible with Bool")),
-        },
-        Base::Text => match (pt, lt, ct) {
-            (PhysicalType::BYTE_ARRAY, Some(LogicalType::String), _)
-            | (PhysicalType::BYTE_ARRAY, None, ConvertedType::UTF8) => Ok(ColDecodeSpec::Text),
-            _ => Err(format!(
-                "Parquet column '{name}' missing STRING/UTF8 annotation for Text"
-            )),
-        },
-        Base::Bytes => match (pt, lt, ct) {
-            (PhysicalType::BYTE_ARRAY, None, ConvertedType::NONE) => Ok(ColDecodeSpec::Bytes),
-            _ => Err(format!(
-                "Parquet column '{name}' is incompatible with Bytes"
-            )),
-        },
-        Base::Date => match (pt, lt, ct) {
-            (PhysicalType::INT32, Some(LogicalType::Date), _)
-            | (PhysicalType::INT32, None, ConvertedType::DATE) => Ok(ColDecodeSpec::Date),
-            _ => Err(format!("Parquet column '{name}' missing DATE annotation")),
-        },
-        Base::Timestamp => match (pt, lt, ct) {
-            (
-                PhysicalType::INT64,
-                Some(LogicalType::Timestamp(TimestampType {
-                    unit: TimeUnit::MICROS,
-                    ..
-                })),
-                _,
-            )
-            | (PhysicalType::INT64, None, ConvertedType::TIMESTAMP_MICROS) => {
-                Ok(ColDecodeSpec::TimestampMicros)
-            }
-            (
-                PhysicalType::INT64,
-                Some(LogicalType::Timestamp(TimestampType {
-                    unit: TimeUnit::MILLIS,
-                    ..
-                })),
-                _,
-            )
-            | (PhysicalType::INT64, None, ConvertedType::TIMESTAMP_MILLIS) => {
-                Ok(ColDecodeSpec::TimestampMillis)
-            }
-            (
-                PhysicalType::INT64,
-                Some(LogicalType::Timestamp(TimestampType {
-                    unit: TimeUnit::NANOS,
-                    ..
-                })),
-                _,
-            ) => Ok(ColDecodeSpec::TimestampNanos),
-            _ => Err(format!(
-                "Parquet column '{name}' missing TIMESTAMP annotation"
-            )),
-        },
-        Base::Duration => match (pt, lt, ct) {
-            (
-                PhysicalType::INT64,
-                None
-                | Some(LogicalType::Integer(IntType {
-                    bit_width: 64,
-                    is_signed: true,
-                })),
-                ConvertedType::NONE | ConvertedType::INT_64,
-            ) => Ok(ColDecodeSpec::Duration),
-            _ => Err(format!(
-                "Parquet column '{name}' is incompatible with Duration"
-            )),
-        },
     }
 }
 
@@ -367,246 +146,27 @@ fn build_schema_plan(
     Ok(ParquetSchemaPlan { specs, has_extra })
 }
 
-#[derive(Clone, Debug)]
-enum DecodedCell {
-    Val(Payload),
-    BadDecode,
-}
-
-fn pull_column_cells(
-    reader: &mut ColumnReader,
-    spec: &LeafSpec,
-    count: usize,
-    out: &mut Vec<DecodedCell>,
+fn verify_quarantined_rg_pages(
+    rg: &dyn RowGroupReader,
+    specs: &[LeafSpec],
+    rg_rows: usize,
 ) -> Result<(), String> {
-    out.clear();
-    if count == 0 {
-        return Ok(());
-    }
-    let mut defs: Vec<i16> = if spec.nullable_in_file {
-        Vec::with_capacity(count)
-    } else {
-        Vec::new()
-    };
-
-    macro_rules! read_typed {
-        ($cr:expr, $vals:expr) => {{
-            let def_opt = if spec.nullable_in_file {
-                Some(&mut defs)
-            } else {
-                None
-            };
-            let (records, _n_vals, _n_levels) = $cr
-                .read_records(count, def_opt, None, &mut $vals)
-                .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
-            if records != count {
-                return Err(format!(
-                    "Parquet decode error on '{}': expected {count} values, got {records}",
-                    spec.name
-                ));
+    for spec in specs {
+        let mut pr = rg
+            .get_column_page_reader(spec.col_idx)
+            .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
+        let mut seen_vals = 0usize;
+        while let Some(page) = pr
+            .get_next_page()
+            .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?
+        {
+            if !matches!(page, parquet::column::page::Page::DictionaryPage { .. }) {
+                seen_vals += page.num_values() as usize;
             }
-        }};
-    }
-
-    macro_rules! map_cells {
-        ($vals:expr, $conv:expr) => {{
-            let mut vi = 0usize;
-            for r in 0..count {
-                if spec.nullable_in_file && defs.get(r).copied().unwrap_or(0) == 0 {
-                    out.push(DecodedCell::Val(Payload::None));
-                } else {
-                    let v = $vals.get(vi).ok_or_else(|| {
-                        format!(
-                            "Parquet decode error on '{}': missing non-null value",
-                            spec.name
-                        )
-                    })?;
-                    vi += 1;
-                    out.push($conv(v)?);
-                }
-            }
-        }};
-    }
-
-    match (reader, spec.decode) {
-        (ColumnReader::Int64ColumnReader(cr), ColDecodeSpec::Int64Signed) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i64| Ok::<_, String>(DecodedCell::Val(
-                Payload::Int(*v)
-            )));
         }
-        (ColumnReader::Int64ColumnReader(cr), ColDecodeSpec::Int64Unsigned) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i64| {
-                let u = *v as u64;
-                Ok::<_, String>(match i64::try_from(u) {
-                    Ok(n) => DecodedCell::Val(Payload::Int(n)),
-                    Err(_) => DecodedCell::BadDecode,
-                })
-            });
-        }
-        (ColumnReader::Int32ColumnReader(cr), ColDecodeSpec::Int32Signed) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i32| Ok::<_, String>(DecodedCell::Val(
-                Payload::Int(i64::from(*v))
-            )));
-        }
-        (ColumnReader::Int32ColumnReader(cr), ColDecodeSpec::Int32Unsigned) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i32| Ok::<_, String>(DecodedCell::Val(
-                Payload::Int(i64::from(*v as u32))
-            )));
-        }
-        (
-            ColumnReader::FixedLenByteArrayColumnReader(cr),
-            ColDecodeSpec::DecimalFixed(len, scale),
-        ) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &parquet::data_type::FixedLenByteArray| {
-                let raw = v.data();
-                if raw.len() != len {
-                    return Err(format!(
-                        "Parquet decode error on '{}': fixed decimal length mismatch",
-                        spec.name
-                    ));
-                }
-                let d = scale_be_decimal(raw, scale, &spec.name)?;
-                Ok::<_, String>(DecodedCell::Val(Payload::Decimal(d)))
-            });
-        }
-        (ColumnReader::ByteArrayColumnReader(cr), ColDecodeSpec::DecimalVar(scale)) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &parquet::data_type::ByteArray| {
-                let d = scale_be_decimal(v.data(), scale, &spec.name)?;
-                Ok::<_, String>(DecodedCell::Val(Payload::Decimal(d)))
-            });
-        }
-        (ColumnReader::Int64ColumnReader(cr), ColDecodeSpec::DecimalI64(scale)) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i64| {
-                let d = scale_i128_decimal(i128::from(*v), scale, &spec.name)?;
-                Ok::<_, String>(DecodedCell::Val(Payload::Decimal(d)))
-            });
-        }
-        (ColumnReader::Int32ColumnReader(cr), ColDecodeSpec::DecimalI32(scale)) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i32| {
-                let d = scale_i128_decimal(i128::from(*v), scale, &spec.name)?;
-                Ok::<_, String>(DecodedCell::Val(Payload::Decimal(d)))
-            });
-        }
-        (ColumnReader::DoubleColumnReader(cr), ColDecodeSpec::Float64) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &f64| {
-                if !v.is_finite() {
-                    return Err(format!(
-                        "Parquet decode error on '{}': non-finite f64 in Parquet Float column",
-                        spec.name
-                    ));
-                }
-                let bits = if *v == 0.0 { 0 } else { v.to_bits() };
-                Ok::<_, String>(DecodedCell::Val(Payload::Float(bits)))
-            });
-        }
-        (ColumnReader::FloatColumnReader(cr), ColDecodeSpec::Float32) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &f32| {
-                let f = f64::from(*v);
-                if !f.is_finite() {
-                    return Err(format!(
-                        "Parquet decode error on '{}': non-finite f32 in Parquet Float column",
-                        spec.name
-                    ));
-                }
-                let bits = if f == 0.0 { 0 } else { f.to_bits() };
-                Ok::<_, String>(DecodedCell::Val(Payload::Float(bits)))
-            });
-        }
-        (ColumnReader::BoolColumnReader(cr), ColDecodeSpec::Bool) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &bool| Ok::<_, String>(DecodedCell::Val(
-                Payload::Bool(*v)
-            )));
-        }
-        (ColumnReader::ByteArrayColumnReader(cr), ColDecodeSpec::Text) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &parquet::data_type::ByteArray| {
-                let s = std::str::from_utf8(v.data()).map_err(|e| {
-                    format!(
-                        "Parquet decode error on '{}': invalid UTF-8 in Parquet Text: {e}",
-                        spec.name
-                    )
-                })?;
-                Ok::<_, String>(DecodedCell::Val(Payload::Text(s.to_owned())))
-            });
-        }
-        (ColumnReader::ByteArrayColumnReader(cr), ColDecodeSpec::Bytes) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &parquet::data_type::ByteArray| {
-                Ok::<_, String>(DecodedCell::Val(Payload::Bytes(v.data().to_vec())))
-            });
-        }
-        (ColumnReader::Int32ColumnReader(cr), ColDecodeSpec::Date) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i32| Ok::<_, String>(DecodedCell::Val(
-                Payload::Date(*v)
-            )));
-        }
-        (ColumnReader::Int64ColumnReader(cr), ColDecodeSpec::TimestampMicros) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i64| Ok::<_, String>(DecodedCell::Val(
-                Payload::Timestamp(*v)
-            )));
-        }
-        (ColumnReader::Int64ColumnReader(cr), ColDecodeSpec::TimestampMillis) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i64| {
-                let us = v.checked_mul(1_000).ok_or_else(|| {
-                    format!(
-                        "Parquet decode error on '{}': Parquet timestamp overflow",
-                        spec.name
-                    )
-                })?;
-                Ok::<_, String>(DecodedCell::Val(Payload::Timestamp(us)))
-            });
-        }
-        (ColumnReader::Int64ColumnReader(cr), ColDecodeSpec::TimestampNanos) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i64| {
-                if v.rem_euclid(1_000) != 0 {
-                    Ok::<_, String>(DecodedCell::BadDecode)
-                } else {
-                    Ok(DecodedCell::Val(Payload::Timestamp(v.div_euclid(1_000))))
-                }
-            });
-        }
-        (ColumnReader::Int64ColumnReader(cr), ColDecodeSpec::Duration) => {
-            let mut vals = Vec::with_capacity(count);
-            read_typed!(cr, vals);
-            map_cells!(vals, |v: &i64| Ok::<_, String>(DecodedCell::Val(
-                Payload::Duration(*v)
-            )));
-        }
-        _ => {
+        if seen_vals != rg_rows {
             return Err(format!(
-                "Parquet decode error on '{}': physical column reader mismatch",
+                "Parquet decode error on '{}': page value count mismatch ({seen_vals} != {rg_rows})",
                 spec.name
             ));
         }
@@ -614,25 +174,24 @@ fn pull_column_cells(
     Ok(())
 }
 
-fn scale_be_decimal(raw: &[u8], scale: i32, col_name: &str) -> Result<i128, String> {
-    if raw.is_empty() || raw.len() > 16 {
-        return Err(format!(
-            "Parquet decode error on '{col_name}': Parquet decimal byte length out of range 1..=16"
-        ));
+fn fill_row_from_batches<'a>(
+    col_batches: &[Vec<DecodedCell>],
+    row_idx: usize,
+    source: &'a Source,
+    row_buf: &mut [Payload],
+) -> Option<&'a str> {
+    let mut bad_col: Option<&'a str> = None;
+    for (ci, col) in col_batches.iter().enumerate() {
+        match &col[row_idx] {
+            DecodedCell::Val(p) => row_buf[ci] = p.clone(),
+            DecodedCell::BadDecode => {
+                if bad_col.is_none() {
+                    bad_col = Some(source.columns[ci].name.as_str());
+                }
+            }
+        }
     }
-    let sign_ext = if (raw[0] & 0x80) != 0 { 0xFF } else { 0x00 };
-    let mut arr = [sign_ext; 16];
-    arr[16 - raw.len()..].copy_from_slice(raw);
-    scale_i128_decimal(i128::from_be_bytes(arr), scale, col_name)
-}
-
-fn scale_i128_decimal(val: i128, scale: i32, col_name: &str) -> Result<i128, String> {
-    let factor = 10i128.pow((18 - scale) as u32);
-    val.checked_mul(factor)
-        .filter(|&n| n != i128::MIN)
-        .ok_or_else(|| {
-            format!("Parquet decode error on '{col_name}': Parquet decimal out of Dana domain")
-        })
+    bad_col
 }
 
 pub fn stream_parquet_source<R: ChunkReader + 'static, FOk, FBad, ROk>(
@@ -700,26 +259,7 @@ where
             continue;
         }
         if quarantine_all_extra {
-            for spec in &plan.specs {
-                let mut pr = rg
-                    .get_column_page_reader(spec.col_idx)
-                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?;
-                let mut seen_vals = 0usize;
-                while let Some(page) = pr
-                    .get_next_page()
-                    .map_err(|e| format!("Parquet decode error on '{}': {e}", spec.name))?
-                {
-                    if !matches!(page, parquet::column::page::Page::DictionaryPage { .. }) {
-                        seen_vals += page.num_values() as usize;
-                    }
-                }
-                if seen_vals != rg_rows {
-                    return Err(format!(
-                        "Parquet decode error on '{}': page value count mismatch ({seen_vals} != {rg_rows})",
-                        spec.name
-                    ));
-                }
-            }
+            verify_quarantined_rg_pages(rg.as_ref(), &plan.specs, rg_rows)?;
             for _ in 0..rg_rows {
                 rec_line += 1;
                 admit.push_shape_error(rec_line, sinks.on_bad)?;
@@ -743,18 +283,8 @@ where
             }
             for r in 0..take {
                 rec_line += 1;
-                let mut bad_col: Option<&str> = None;
-                for (ci, col) in col_batches.iter().enumerate() {
-                    match &col[r] {
-                        DecodedCell::Val(p) => row_buf[ci] = p.clone(),
-                        DecodedCell::BadDecode => {
-                            if bad_col.is_none() {
-                                bad_col = Some(source.columns[ci].name.as_str());
-                            }
-                        }
-                    }
-                }
-                if let Some(col_name) = bad_col {
+                if let Some(col_name) = fill_row_from_batches(&col_batches, r, source, &mut row_buf)
+                {
                     admit.push_decode_error(rec_line, col_name, sinks.on_bad)?;
                 } else if admit.admit_decoded_row(rec_line, &row_buf, sinks.on_ok, sinks.on_bad)?
                     == RowOutcome::Done

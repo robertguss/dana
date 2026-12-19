@@ -380,23 +380,79 @@ fn subst_flow(
     Ok(())
 }
 
+enum SubstStep<'a> {
+    Visit(&'a mut Expr),
+    Bind(String),
+    Unbind(String),
+}
+
+fn push_subst_children<'a>(kind: &'a mut ExprKind, stack: &mut Vec<SubstStep<'a>>) {
+    match kind {
+        ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Field(_) | ExprKind::Var(_) => {}
+        ExprKind::Let(ident, val, body) => {
+            let name = ident.name.clone();
+            stack.push(SubstStep::Unbind(name.clone()));
+            stack.push(SubstStep::Visit(body.as_mut()));
+            stack.push(SubstStep::Bind(name));
+            stack.push(SubstStep::Visit(val.as_mut()));
+        }
+        ExprKind::Call(_, args) => {
+            for arg in args.iter_mut().rev() {
+                stack.push(SubstStep::Visit(arg));
+            }
+        }
+        ExprKind::Paren(x)
+        | ExprKind::Bucket(x, _)
+        | ExprKind::Coarsen(x)
+        | ExprKind::ValidateToken(x)
+        | ExprKind::ValidatePattern(x, _)
+        | ExprKind::ToDecimal(x)
+        | ExprKind::ToInt(x)
+        | ExprKind::ToFloat(x)
+        | ExprKind::TryParse(_, x)
+        | ExprKind::Un(_, x) => stack.push(SubstStep::Visit(x.as_mut())),
+        ExprKind::If(c, a, b) => {
+            stack.push(SubstStep::Visit(b.as_mut()));
+            stack.push(SubstStep::Visit(a.as_mut()));
+            stack.push(SubstStep::Visit(c.as_mut()));
+        }
+        ExprKind::Interpolate(_, parts) => {
+            for (x, _) in parts.iter_mut().rev() {
+                stack.push(SubstStep::Visit(x));
+            }
+        }
+        ExprKind::Method(x, m) => {
+            match m {
+                MethodKind::Contains(arg)
+                | MethodKind::StartsWith(arg)
+                | MethodKind::EndsWith(arg) => stack.push(SubstStep::Visit(arg.as_mut())),
+                MethodKind::Replace(a, b) | MethodKind::Slice(a, b) | MethodKind::Split(a, b) => {
+                    stack.push(SubstStep::Visit(b.as_mut()));
+                    stack.push(SubstStep::Visit(a.as_mut()));
+                }
+                _ => {}
+            }
+            stack.push(SubstStep::Visit(x.as_mut()));
+        }
+        ExprKind::Bin(_, a, b) => {
+            stack.push(SubstStep::Visit(b.as_mut()));
+            stack.push(SubstStep::Visit(a.as_mut()));
+        }
+    }
+}
+
 fn subst_expr(
     root: &mut Expr,
     shadowed: &BTreeSet<&str>,
     bound: &BTreeMap<String, Value>,
     used: &mut usize,
 ) -> Result<(), Diagnostic> {
-    enum Step<'a> {
-        Visit(&'a mut Expr),
-        Bind(String),
-        Unbind(String),
-    }
     let mut locals: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stack = vec![Step::Visit(root)];
+    let mut stack = vec![SubstStep::Visit(root)];
     while let Some(step) = stack.pop() {
         match step {
-            Step::Bind(name) => *locals.entry(name).or_insert(0) += 1,
-            Step::Unbind(name) => {
+            SubstStep::Bind(name) => *locals.entry(name).or_insert(0) += 1,
+            SubstStep::Unbind(name) => {
                 if let Some(cnt) = locals.get_mut(&name) {
                     if *cnt <= 1 {
                         locals.remove(&name);
@@ -405,7 +461,7 @@ fn subst_expr(
                     }
                 }
             }
-            Step::Visit(expr) => {
+            SubstStep::Visit(expr) => {
                 if let ExprKind::Var(name) = &expr.kind {
                     if !shadowed.contains(name.as_str())
                         && !locals.contains_key(name.as_str())
@@ -421,63 +477,7 @@ fn subst_expr(
                     }
                     continue;
                 }
-                match &mut expr.kind {
-                    ExprKind::Lit(_)
-                    | ExprKind::Const(_)
-                    | ExprKind::Field(_)
-                    | ExprKind::Var(_) => {}
-                    ExprKind::Let(ident, val, body) => {
-                        let name = ident.name.clone();
-                        stack.push(Step::Unbind(name.clone()));
-                        stack.push(Step::Visit(body.as_mut()));
-                        stack.push(Step::Bind(name));
-                        stack.push(Step::Visit(val.as_mut()));
-                    }
-                    ExprKind::Call(_, args) => {
-                        for arg in args.iter_mut().rev() {
-                            stack.push(Step::Visit(arg));
-                        }
-                    }
-                    ExprKind::Paren(x)
-                    | ExprKind::Bucket(x, _)
-                    | ExprKind::Coarsen(x)
-                    | ExprKind::ValidateToken(x)
-                    | ExprKind::ValidatePattern(x, _)
-                    | ExprKind::ToDecimal(x)
-                    | ExprKind::ToInt(x)
-                    | ExprKind::ToFloat(x)
-                    | ExprKind::TryParse(_, x)
-                    | ExprKind::Un(_, x) => stack.push(Step::Visit(x.as_mut())),
-                    ExprKind::If(c, a, b) => {
-                        stack.push(Step::Visit(b.as_mut()));
-                        stack.push(Step::Visit(a.as_mut()));
-                        stack.push(Step::Visit(c.as_mut()));
-                    }
-                    ExprKind::Interpolate(_, parts) => {
-                        for (x, _) in parts.iter_mut().rev() {
-                            stack.push(Step::Visit(x));
-                        }
-                    }
-                    ExprKind::Method(x, m) => {
-                        match m {
-                            MethodKind::Contains(arg)
-                            | MethodKind::StartsWith(arg)
-                            | MethodKind::EndsWith(arg) => stack.push(Step::Visit(arg.as_mut())),
-                            MethodKind::Replace(a, b)
-                            | MethodKind::Slice(a, b)
-                            | MethodKind::Split(a, b) => {
-                                stack.push(Step::Visit(b.as_mut()));
-                                stack.push(Step::Visit(a.as_mut()));
-                            }
-                            _ => {}
-                        }
-                        stack.push(Step::Visit(x.as_mut()));
-                    }
-                    ExprKind::Bin(_, a, b) => {
-                        stack.push(Step::Visit(b.as_mut()));
-                        stack.push(Step::Visit(a.as_mut()));
-                    }
-                }
+                push_subst_children(&mut expr.kind, &mut stack);
             }
         }
     }

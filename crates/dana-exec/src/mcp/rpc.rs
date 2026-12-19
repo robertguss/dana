@@ -72,91 +72,25 @@ pub fn handle_rpc_line(cfg: &McpConfig, line: &str) -> Option<Json> {
     let id = parsed.obj_get("id").cloned();
     let is_notification = id.is_none();
     let resp_id = id.unwrap_or(Json::Null);
-    match &resp_id {
-        Json::Null => {}
-        Json::String(s) if s.len() <= MAX_ID_STRING_BYTES => {}
-        Json::Number(n) if n.len() <= MAX_ID_NUMBER_BYTES => {}
-        Json::String(_) | Json::Number(_) => {
-            return Some(jsonrpc_error(
-                &Json::Null,
-                -32600,
-                "JSON-RPC id exceeds maximum length",
-            ));
-        }
-        _ => {
-            return Some(jsonrpc_error(
-                &Json::Null,
-                -32600,
-                "JSON-RPC id must be string, number, or null",
-            ));
-        }
+    if let Err(err) = validate_rpc_id(&resp_id) {
+        return Some(err);
     }
-
-    let valid_ver = matches!(
-        parsed.obj_get("jsonrpc"),
-        Some(Json::String(v)) if v == "2.0"
-    );
-    if !valid_ver {
-        return Some(jsonrpc_error(
-            &resp_id,
-            -32600,
-            "jsonrpc version must be \"2.0\"",
-        ));
-    }
-
-    let Some(Json::String(method)) = parsed.obj_get("method") else {
-        return Some(jsonrpc_error(
-            &resp_id,
-            -32600,
-            "missing string 'method' field",
-        ));
+    let method = match validate_rpc_envelope(&parsed, entries, &resp_id) {
+        Ok(method) => method,
+        Err(err) => return Some(err),
     };
-
-    for (k, _) in entries {
-        if !matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params") {
-            return Some(jsonrpc_error(
-                &resp_id,
-                -32600,
-                "unexpected top-level field in JSON-RPC request",
-            ));
-        }
-    }
-
-    let params = parsed.obj_get("params");
 
     if is_notification {
         return None;
     }
 
-    let outcome = match method.as_str() {
+    let params = parsed.obj_get("params");
+    let outcome = match method {
         "notifications/initialized" | "notifications/cancelled" => {
             Err((-32601, "notification method must not include 'id'".into()))
         }
         "initialize" => {
-            if let Err(err) = require_optional_object_params(params, "initialize") {
-                Err(err)
-            } else {
-                Ok(Json::Object(vec![
-                    (
-                        "protocolVersion".into(),
-                        Json::String(PROTOCOL_VERSION.into()),
-                    ),
-                    (
-                        "capabilities".into(),
-                        Json::Object(vec![("tools".into(), Json::Object(vec![]))]),
-                    ),
-                    (
-                        "serverInfo".into(),
-                        Json::Object(vec![
-                            ("name".into(), Json::String("dana-mcp".into())),
-                            (
-                                "version".into(),
-                                Json::String(env!("CARGO_PKG_VERSION").into()),
-                            ),
-                        ]),
-                    ),
-                ]))
-            }
+            require_optional_object_params(params, "initialize").map(|()| initialize_result())
         }
         "ping" => require_empty_object_params(params, "ping").map(|()| Json::Object(vec![])),
         "tools/list" => require_empty_object_params(params, "tools/list")
@@ -175,6 +109,84 @@ pub fn handle_rpc_line(cfg: &McpConfig, line: &str) -> Option<Json> {
             Some(jsonrpc_error(&resp_id, code, &clean))
         }
     }
+}
+
+fn validate_rpc_id(resp_id: &Json) -> Result<(), Json> {
+    match resp_id {
+        Json::Null => Ok(()),
+        Json::String(s) if s.len() <= MAX_ID_STRING_BYTES => Ok(()),
+        Json::Number(n) if n.len() <= MAX_ID_NUMBER_BYTES => Ok(()),
+        Json::String(_) | Json::Number(_) => Err(jsonrpc_error(
+            &Json::Null,
+            -32600,
+            "JSON-RPC id exceeds maximum length",
+        )),
+        _ => Err(jsonrpc_error(
+            &Json::Null,
+            -32600,
+            "JSON-RPC id must be string, number, or null",
+        )),
+    }
+}
+
+fn validate_rpc_envelope<'a>(
+    parsed: &'a Json,
+    entries: &[(String, Json)],
+    resp_id: &Json,
+) -> Result<&'a str, Json> {
+    let valid_ver = matches!(
+        parsed.obj_get("jsonrpc"),
+        Some(Json::String(v)) if v == "2.0"
+    );
+    if !valid_ver {
+        return Err(jsonrpc_error(
+            resp_id,
+            -32600,
+            "jsonrpc version must be \"2.0\"",
+        ));
+    }
+
+    let Some(Json::String(method)) = parsed.obj_get("method") else {
+        return Err(jsonrpc_error(
+            resp_id,
+            -32600,
+            "missing string 'method' field",
+        ));
+    };
+
+    for (k, _) in entries {
+        if !matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params") {
+            return Err(jsonrpc_error(
+                resp_id,
+                -32600,
+                "unexpected top-level field in JSON-RPC request",
+            ));
+        }
+    }
+    Ok(method.as_str())
+}
+
+fn initialize_result() -> Json {
+    Json::Object(vec![
+        (
+            "protocolVersion".into(),
+            Json::String(PROTOCOL_VERSION.into()),
+        ),
+        (
+            "capabilities".into(),
+            Json::Object(vec![("tools".into(), Json::Object(vec![]))]),
+        ),
+        (
+            "serverInfo".into(),
+            Json::Object(vec![
+                ("name".into(), Json::String("dana-mcp".into())),
+                (
+                    "version".into(),
+                    Json::String(env!("CARGO_PKG_VERSION").into()),
+                ),
+            ]),
+        ),
+    ])
 }
 
 fn require_optional_object_params(

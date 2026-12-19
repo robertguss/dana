@@ -4,6 +4,11 @@ use dana_core::ir::{Base, Field, Payload, ScalarTy, Value};
 
 pub const DEFAULT_BATCH_SIZE: usize = 2048;
 
+const _: () = {
+    assert!(DEFAULT_BATCH_SIZE > 0);
+    assert!(DEFAULT_BATCH_SIZE <= 65_536);
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NullBitmap {
     words: Vec<u64>,
@@ -472,6 +477,9 @@ impl ColumnBatch {
 
     #[must_use]
     pub fn from_cols(cols: Vec<Column>, len: usize) -> Self {
+        for col in &cols {
+            assert_eq!(col.len(), len);
+        }
         Self { cols, len }
     }
 

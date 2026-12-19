@@ -131,10 +131,7 @@ pub fn parse_mcp_args(rest: &[String]) -> Result<McpConfig, String> {
     parse_mcp_config(rest, None)
 }
 
-fn parse_mcp_config(
-    rest: &[String],
-    mut worker: Option<worker::CompileWorker>,
-) -> Result<McpConfig, String> {
+fn reject_forbidden_mcp_env() -> Result<(), String> {
     for (k, _) in env::vars_os() {
         let key = k.to_string_lossy();
         if key.starts_with("DANA_SECRET_") {
@@ -167,67 +164,78 @@ fn parse_mcp_config(
             );
         }
     }
+    Ok(())
+}
+
+const FORBIDDEN_MCP_FLAGS: [(&str, &str); 13] = [
+    (
+        "--allow-export",
+        "--allow-export is forbidden on 'dana mcp'",
+    ),
+    (
+        "--allow-preview",
+        "--allow-preview is forbidden on 'dana mcp'",
+    ),
+    (
+        "--show-constants",
+        "--show-constants is forbidden on 'dana mcp'",
+    ),
+    (
+        "--root",
+        "--root is forbidden on 'dana mcp' (zero live data access)",
+    ),
+    (
+        "--db",
+        "--db is forbidden on 'dana mcp' (zero live data access)",
+    ),
+    (
+        "--secret-file",
+        "--secret-file is forbidden on 'dana mcp' (zero live secret access)",
+    ),
+    (
+        "--ledger",
+        "--ledger is forbidden on 'dana mcp' (zero ledger access)",
+    ),
+    (
+        "--resume",
+        "--resume is forbidden on 'dana mcp' (zero ledger access)",
+    ),
+    (
+        "--idempotency-key",
+        "--idempotency-key is forbidden on 'dana mcp' (zero ledger access)",
+    ),
+    (
+        "--expected-policy-sha256",
+        "--expected-policy-sha256 is forbidden on 'dana mcp'",
+    ),
+    (
+        "--expected-lock-sha256",
+        "--expected-lock-sha256 is forbidden on 'dana mcp'",
+    ),
+    (
+        "--input-manifest",
+        "--input-manifest is forbidden on 'dana mcp' (zero live data access)",
+    ),
+    (
+        "--max-memory-mb",
+        "--max-memory-mb is forbidden on 'dana mcp'",
+    ),
+];
+
+fn reject_forbidden_mcp_flags(rest: &[String]) -> Result<(), String> {
     for arg in rest {
-        for (flag, reason) in [
-            (
-                "--allow-export",
-                "--allow-export is forbidden on 'dana mcp'",
-            ),
-            (
-                "--allow-preview",
-                "--allow-preview is forbidden on 'dana mcp'",
-            ),
-            (
-                "--show-constants",
-                "--show-constants is forbidden on 'dana mcp'",
-            ),
-            (
-                "--root",
-                "--root is forbidden on 'dana mcp' (zero live data access)",
-            ),
-            (
-                "--db",
-                "--db is forbidden on 'dana mcp' (zero live data access)",
-            ),
-            (
-                "--secret-file",
-                "--secret-file is forbidden on 'dana mcp' (zero live secret access)",
-            ),
-            (
-                "--ledger",
-                "--ledger is forbidden on 'dana mcp' (zero ledger access)",
-            ),
-            (
-                "--resume",
-                "--resume is forbidden on 'dana mcp' (zero ledger access)",
-            ),
-            (
-                "--idempotency-key",
-                "--idempotency-key is forbidden on 'dana mcp' (zero ledger access)",
-            ),
-            (
-                "--expected-policy-sha256",
-                "--expected-policy-sha256 is forbidden on 'dana mcp'",
-            ),
-            (
-                "--expected-lock-sha256",
-                "--expected-lock-sha256 is forbidden on 'dana mcp'",
-            ),
-            (
-                "--input-manifest",
-                "--input-manifest is forbidden on 'dana mcp' (zero live data access)",
-            ),
-            (
-                "--max-memory-mb",
-                "--max-memory-mb is forbidden on 'dana mcp'",
-            ),
-        ] {
+        for (flag, reason) in FORBIDDEN_MCP_FLAGS {
             if arg == flag || arg.starts_with(&format!("{flag}=")) {
                 return Err(reason.into());
             }
         }
     }
+    Ok(())
+}
 
+fn parse_mcp_cli_flags(
+    rest: &[String],
+) -> Result<(PathBuf, Vec<PathBuf>, Option<PathBuf>), String> {
     let mut workspace: Option<PathBuf> = None;
     let mut policy_paths: Vec<PathBuf> = Vec::new();
     let mut lock_path: Option<PathBuf> = None;
@@ -275,6 +283,16 @@ fn parse_mcp_config(
     let workspace_dir = workspace.ok_or_else(|| {
         "usage: dana mcp --workspace DIR [--policy PATH]... [--lock PATH]".to_owned()
     })?;
+    Ok((workspace_dir, policy_paths, lock_path))
+}
+
+fn parse_mcp_config(
+    rest: &[String],
+    mut worker: Option<worker::CompileWorker>,
+) -> Result<McpConfig, String> {
+    reject_forbidden_mcp_env()?;
+    reject_forbidden_mcp_flags(rest)?;
+    let (workspace_dir, policy_paths, lock_path) = parse_mcp_cli_flags(rest)?;
 
     let (effective_policy_paths, effective_lock_path) =
         effective_metadata_paths(&policy_paths, lock_path)?;

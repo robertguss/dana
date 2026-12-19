@@ -3,6 +3,10 @@ use super::TokenKind;
 
 impl TokenKind {
     pub fn is_non_key_name(&self) -> bool {
+        self.is_non_key_name_a_m() || self.is_non_key_name_n_z()
+    }
+
+    fn is_non_key_name_a_m(&self) -> bool {
         matches!(
             self,
             Self::Id(_)
@@ -60,7 +64,13 @@ impl TokenKind {
                 | Self::Min
                 | Self::Mode
                 | Self::Month
-                | Self::Names
+        )
+    }
+
+    fn is_non_key_name_n_z(&self) -> bool {
+        matches!(
+            self,
+            Self::Names
                 | Self::OkKw
                 | Self::On
                 | Self::OrderBy
@@ -152,6 +162,32 @@ impl TokenKind {
 }
 
 pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
+    match word.as_bytes().first().copied()? {
+        b'A'..=b'Z' => keyword_token_upper(word),
+        b'a'..=b'm' => keyword_token_a_m(word),
+        b'n'..=b'z' => keyword_token_n_z(word),
+        _ => None,
+    }
+}
+
+fn keyword_token_upper(word: &str) -> Option<TokenKind> {
+    use TokenKind::*;
+    Some(match word {
+        "Bool" => TyBool,
+        "Bytes" => TyBytes,
+        "Date" => TyDate,
+        "Decimal" => TyDecimal,
+        "Duration" => TyDuration,
+        "Float" => TyFloat,
+        "Int" => TyInt,
+        "Table" => TableType,
+        "Text" => TyText,
+        "Timestamp" => TyTimestamp,
+        _ => return None,
+    })
+}
+
+fn keyword_token_a_m(word: &str) -> Option<TokenKind> {
     use TokenKind::*;
     Some(match word {
         "abs" => Abs,
@@ -162,9 +198,7 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "asc" => Asc,
         "assert" => Assert,
         "bad" => Bad,
-        "Bool" => TyBool,
         "bucket" => Bucket,
-        "Bytes" => TyBytes,
         "ceil" => Ceil,
         "coarsen" => Coarsen,
         "columns" => Columns,
@@ -173,11 +207,9 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "count_distinct" => CountDistinct,
         "count_if" => CountIf,
         "date" => DatePart,
-        "Date" => TyDate,
         "day" => Day,
         "db" => Db,
         "db_upsert" => DbUpsert,
-        "Decimal" => TyDecimal,
         "declassify" => Declassify,
         "dedupe_by" => DedupeBy,
         "derive" => Derive,
@@ -186,7 +218,6 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "distinct_by" => DistinctBy,
         "dow" => Dow,
         "drop" => Drop,
-        "Duration" => TyDuration,
         "else" => Else,
         "empty" => Empty,
         "ends_with" => EndsWith,
@@ -196,7 +227,6 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "fake_secret" => FakeSecret,
         "false" => False,
         "file" => FileKw,
-        "Float" => TyFloat,
         "floor" => Floor,
         "fn" => Fn,
         "from" => From,
@@ -206,7 +236,6 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "ignore" => Ignore,
         "import" => Import,
         "in" => In,
-        "Int" => TyInt,
         "join_many" => JoinMany,
         "join_many_to_one" => JoinManyToOne,
         "join_one" => JoinOne,
@@ -227,6 +256,13 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "min" => Min,
         "mode" => Mode,
         "month" => Month,
+        _ => return None,
+    })
+}
+
+fn keyword_token_n_z(word: &str) -> Option<TokenKind> {
+    use TokenKind::*;
+    Some(match word {
         "names" => Names,
         "none" => NoneKw,
         "not" => Not,
@@ -272,11 +308,8 @@ pub(crate) fn keyword_token(word: &str) -> Option<TokenKind> {
         "suppress_small_cells" => SuppressSmallCells,
         "suppress_small_groups" => SuppressSmallGroups,
         "table" => Table,
-        "Table" => TableType,
         "tag" => Tag,
         "test" => Test,
-        "Text" => TyText,
-        "Timestamp" => TyTimestamp,
         "to_decimal" => ToDecimal,
         "to_float" => ToFloat,
         "to_int" => ToInt,

@@ -13,11 +13,11 @@ Enforced automatically by [`tests/audit_sources.py`](../tests/audit_sources.py) 
 3. **Operating errors vs. programmer bugs**:
    - Invalid user `.dana` source, hostile CSV/JSONL/Parquet input, policy/lock violations, I/O faults, and memory-cap exhaustion are **operating errors**: return structured `Diagnostic` or `Result::Err` cleanly without panicking.
    - `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, and `allow_attributes` are denied workspace-wide.
-4. **Split assertions (no compound `assert!(a && b)`)**: In `crates/*/src/`, every `assert!` / `debug_assert!` must check one condition at a time (`assert!(a); assert!(b);`) so invariant violations pinpoint the exact clause.
-5. **Deterministic core (`dana-core`)**: `std::collections::HashMap` and `HashSet` are forbidden in `crates/dana-core/src/`; use `BTreeMap` and `BTreeSet` for deterministic iteration and canonical IR serialization.
-6. **Bounded files and zero code comments**: Every `.rs`, `.lean`, `.py`, `.c`, `.h`, and `.y` file is `<= 800` lines and contains zero inline code comments; rationale and safety evidence live in Markdown (`docs/`).
-
-*(Note: A mechanical function-length cap such as Rain's `<= 70` lines is intentionally tracked separately so it can be adopted via a focused refactoring pass rather than mixed into simulator work.)*
+4. **Split assertions & paired invariants**: In `crates/*/src/`, every `assert!` / `debug_assert!` checks one condition at a time (`assert!(a); assert!(b);` — no compound `assert!(a && b)`). Compile-time `const { assert!(...); }` blocks lock core constants (`SCALE`, `DEFAULT_BATCH_SIZE`, `MAX_LEDGER_BYTES`, `MAX_PREVIEW_ROWS`, `MIN_LITERAL_SECRET_LEN`, `FaultKind::COUNT`), and paired runtime assertions check producer/consumer boundaries (`ColumnBatch`, `VmMemoryBudget`, `LedgerState`, `execute_live_program`).
+5. **Hard function-length cap (`<= 100` raw lines)**: Every Rust `fn` in `crates/*/src/` is mechanically enforced to `<= 100` lines by `tests/audit_sources.py` with zero allowlist. Split large passes by keeping control flow (`match`/`if`) centralized in the parent and pushing pure computation into cohesive leaf helpers ("push `if`s up and `for`s down").
+6. **Explicit bounds on loops and recursive passes**: All graph/DAG walks and CSPRNG rejection loops carry explicit upper bounds (`0..=plans.len()`, `MAX_CONSUMER_DEPTH`, `1024` rejection attempts), and AST/IR recursive passes carry explicit depth/expansion budgets.
+7. **Deterministic core (`dana-core`)**: `std::collections::HashMap` and `HashSet` are forbidden in `crates/dana-core/src/`; use `BTreeMap` and `BTreeSet` for deterministic iteration and canonical IR serialization.
+8. **Bounded files and zero code comments**: Every `.rs`, `.lean`, `.py`, `.c`, `.h`, and `.y` file is `<= 800` lines and contains zero inline code comments; rationale and safety evidence live in Markdown (`docs/`).
 
 ---
 

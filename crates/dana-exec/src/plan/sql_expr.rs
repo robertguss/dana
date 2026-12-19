@@ -226,226 +226,214 @@ impl SqlGen {
 
     pub fn compile_expr(&mut self, expr: &Expr) -> Result<String, String> {
         match &expr.term {
-            Term::Lit(v) => {
-                if self.dialect == SqlDialect::Postgres && v.0.base == Base::Duration {
-                    return Err("Duration literal stays in VM on PostgreSQL".to_owned());
-                }
-                if v.1 == Payload::None {
-                    let pg_ty = match v.0.base {
-                        Base::Int => "bigint",
-                        Base::Decimal => "numeric",
-                        Base::Float => "double precision",
-                        Base::Bool => "boolean",
-                        Base::Text => "text",
-                        Base::Bytes => "bytea",
-                        Base::Date => "date",
-                        Base::Timestamp => "timestamptz",
-                        Base::Duration => {
-                            return Err("Duration literal stays in VM on PostgreSQL".to_owned());
-                        }
-                    };
-                    return Ok(format!("CAST(NULL AS {pg_ty})"));
-                }
-                Ok(self.bind(SqlParam::from_payload(&v.1), v.0, true))
-            }
-            Term::Field(name) => {
-                let q = quote_sql_ident(name)?;
-                if self.dialect == SqlDialect::Postgres {
-                    match self.col_kind(name) {
-                        Some(PgColKind::Uuid) => return Ok(format!("CAST({q} AS TEXT)")),
-                        Some(PgColKind::NaiveTimestamp) => {
-                            return Ok(format!("({q} AT TIME ZONE 'UTC')"));
-                        }
-                        None => {}
-                    }
-                }
-                Ok(q)
-            }
+            Term::Lit(v) => self.compile_lit(v),
+            Term::Field(name) => self.compile_field(name),
             Term::If(c, a, b) => {
                 let sc = self.compile_expr(c)?;
                 let sa = self.compile_expr(a)?;
                 let sb = self.compile_expr(b)?;
                 Ok(format!("(CASE WHEN ({sc}) THEN ({sa}) ELSE ({sb}) END)"))
             }
-            Term::Un(op, a) => {
-                let sa = self.compile_expr(a)?;
-                match op {
-                    Unary::Not => Ok(format!("(NOT ({sa}))")),
-                    Unary::Neg
-                        if a.ty.base == Base::Int && self.dialect == SqlDialect::Postgres =>
-                    {
-                        Ok(format!("(-(CAST(({sa}) AS BIGINT)))"))
-                    }
-                    Unary::Neg if a.ty.base != Base::Duration => Ok(format!("(-({sa}))")),
-                    Unary::Neg => Err("Duration negation not pushable".to_owned()),
-                    Unary::Trim => Ok(format!("BTRIM(({sa}), E' \\t\\r\\n')")),
-                    Unary::Lower => Ok(format!(
-                        "TRANSLATE(({sa}), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
-                    )),
-                    Unary::Empty => Ok(format!("(({sa}) = '')")),
-                    Unary::Coarsen => Ok(format!("(date_trunc('month', ({sa})::timestamp)::date)")),
-                    Unary::ToDecimal => Ok(format!("(({sa})::numeric)")),
-                    Unary::ToFloat => Ok(format!("(({sa})::double precision)")),
-                    Unary::ToInt
-                    | Unary::ValidateToken
-                    | Unary::ValidatePattern(_)
-                    | Unary::Upper
-                    | Unary::Len
-                    | Unary::Year
-                    | Unary::Month
-                    | Unary::Day
-                    | Unary::Hour
-                    | Unary::Dow
-                    | Unary::ToDate
-                    | Unary::Abs
-                    | Unary::Floor
-                    | Unary::Ceil
-                    | Unary::TryParseInt
-                    | Unary::TryParseDecimal
-                    | Unary::TryParseFloat
-                    | Unary::TryParseBool
-                    | Unary::TryParseDate
-                    | Unary::TryParseTimestamp => Err("unary operator not pushable".to_owned()),
-                }
-            }
-            Term::Bin(op, a, b) => match op {
-                Binary::Eq => {
-                    if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
-                        return Ok(native);
-                    }
-                    if let Term::Lit(v) = &b.term
-                        && v.1 == Payload::None
-                    {
-                        let sa = self.compile_expr(a)?;
-                        return Ok(format!("(({sa}) IS NULL)"));
-                    }
-                    if let Term::Lit(v) = &a.term
-                        && v.1 == Payload::None
-                    {
-                        let sb = self.compile_expr(b)?;
-                        return Ok(format!("(({sb}) IS NULL)"));
-                    }
-                    let sa = self.expr_with_collate(a)?;
-                    let sb = self.expr_with_collate(b)?;
-                    if !a.ty.nullable && !b.ty.nullable {
-                        return Ok(format!("(({sa}) = ({sb}))"));
-                    }
-                    if self.dialect == SqlDialect::Postgres {
-                        if matches!(a.term, Term::Field(_))
-                            && matches!(&b.term, Term::Lit(v) if v.1 != Payload::None)
-                        {
-                            return Ok(format!("(({sa}) IS NOT NULL AND ({sa}) = ({sb}))"));
-                        }
-                        if matches!(b.term, Term::Field(_))
-                            && matches!(&a.term, Term::Lit(v) if v.1 != Payload::None)
-                        {
-                            return Ok(format!("(({sb}) IS NOT NULL AND ({sa}) = ({sb}))"));
-                        }
-                    }
-                    Ok(format!("(({sa}) IS NOT DISTINCT FROM ({sb}))"))
-                }
-                Binary::Ne => {
-                    if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
-                        return Ok(native);
-                    }
-                    if let Term::Lit(v) = &b.term
-                        && v.1 == Payload::None
-                    {
-                        let sa = self.compile_expr(a)?;
-                        return Ok(format!("(({sa}) IS NOT NULL)"));
-                    }
-                    if let Term::Lit(v) = &a.term
-                        && v.1 == Payload::None
-                    {
-                        let sb = self.compile_expr(b)?;
-                        return Ok(format!("(({sb}) IS NOT NULL)"));
-                    }
-                    let sa = self.expr_with_collate(a)?;
-                    let sb = self.expr_with_collate(b)?;
-                    if !a.ty.nullable && !b.ty.nullable {
-                        return Ok(format!("(({sa}) <> ({sb}))"));
-                    }
-                    if self.dialect == SqlDialect::Postgres {
-                        if matches!(a.term, Term::Field(_))
-                            && matches!(&b.term, Term::Lit(v) if v.1 != Payload::None)
-                        {
-                            return Ok(format!("(({sa}) IS NULL OR ({sa}) <> ({sb}))"));
-                        }
-                        if matches!(b.term, Term::Field(_))
-                            && matches!(&a.term, Term::Lit(v) if v.1 != Payload::None)
-                        {
-                            return Ok(format!("(({sb}) IS NULL OR ({sa}) <> ({sb}))"));
-                        }
-                    }
-                    Ok(format!("(({sa}) IS DISTINCT FROM ({sb}))"))
-                }
-                Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
-                    if let Some(native) = self.try_compile_pg_native_cmp(*op, a, b)? {
-                        return Ok(native);
-                    }
-                    let sa = self.expr_with_collate(a)?;
-                    let sb = self.expr_with_collate(b)?;
-                    let sym = cmp_sym(*op);
-                    Ok(format!("(({sa}) {sym} ({sb}))"))
-                }
-                Binary::And => {
-                    let sa = self.compile_expr(a)?;
-                    let sb = self.compile_expr(b)?;
-                    if !a.ty.nullable && !b.ty.nullable && !expr_can_fail(b, self.dialect) {
-                        Ok(format!("(({sa}) AND ({sb}))"))
-                    } else {
-                        Ok(format!("(CASE WHEN ({sa}) THEN ({sb}) ELSE FALSE END)"))
-                    }
-                }
-                Binary::Or => {
-                    let sa = self.compile_expr(a)?;
-                    let sb = self.compile_expr(b)?;
-                    if !a.ty.nullable && !b.ty.nullable && !expr_can_fail(b, self.dialect) {
-                        Ok(format!("(({sa}) OR ({sb}))"))
-                    } else {
-                        Ok(format!("(CASE WHEN ({sa}) THEN TRUE ELSE ({sb}) END)"))
-                    }
-                }
-                Binary::Default => {
-                    let sa = self.compile_expr(a)?;
-                    let sb = self.compile_expr(b)?;
-                    Ok(format!("COALESCE(({sa}), ({sb}))"))
-                }
-                Binary::Contains => {
-                    let sa = self.compile_expr(a)?;
-                    let sb = self.compile_expr(b)?;
-                    Ok(format!("(strpos(({sa}), ({sb})) > 0)"))
-                }
-                Binary::Add | Binary::Sub | Binary::Mul | Binary::Div => {
-                    if !matches!(a.ty.base, Base::Int | Base::Decimal | Base::Float)
-                        || a.ty.base != b.ty.base
-                    {
-                        return Err("temporal arithmetic not pushable".to_owned());
-                    }
-                    let sa = self.compile_expr(a)?;
-                    let sb = self.compile_expr(b)?;
-                    let sym = match op {
-                        Binary::Add => "+",
-                        Binary::Sub => "-",
-                        Binary::Mul => "*",
-                        Binary::Div => "/",
-                        _ => "+",
-                    };
-                    if self.dialect == SqlDialect::Postgres && a.ty.base == Base::Int {
-                        Ok(format!(
-                            "(CAST(({sa}) AS BIGINT) {sym} CAST(({sb}) AS BIGINT))"
-                        ))
-                    } else {
-                        Ok(format!("(({sa}) {sym} ({sb}))"))
-                    }
-                }
-                Binary::Mod | Binary::StartsWith | Binary::EndsWith => {
-                    Err("binary operator not pushable".to_owned())
-                }
-            },
+            Term::Un(op, a) => self.compile_unary(op, a),
+            Term::Bin(op, a, b) => self.compile_binary(*op, a, b),
             Term::Ter(..) | Term::Interpolate(..) | Term::Bucket(..) | Term::Round(..) => {
                 Err("expression not pushable to SQL".to_owned())
             }
+        }
+    }
+
+    fn compile_lit(&mut self, v: &dana_core::ir::Value) -> Result<String, String> {
+        if self.dialect == SqlDialect::Postgres && v.0.base == Base::Duration {
+            return Err("Duration literal stays in VM on PostgreSQL".to_owned());
+        }
+        if v.1 == Payload::None {
+            let pg_ty = match v.0.base {
+                Base::Int => "bigint",
+                Base::Decimal => "numeric",
+                Base::Float => "double precision",
+                Base::Bool => "boolean",
+                Base::Text => "text",
+                Base::Bytes => "bytea",
+                Base::Date => "date",
+                Base::Timestamp => "timestamptz",
+                Base::Duration => {
+                    return Err("Duration literal stays in VM on PostgreSQL".to_owned());
+                }
+            };
+            return Ok(format!("CAST(NULL AS {pg_ty})"));
+        }
+        Ok(self.bind(SqlParam::from_payload(&v.1), v.0, true))
+    }
+
+    fn compile_field(&self, name: &str) -> Result<String, String> {
+        let q = quote_sql_ident(name)?;
+        if self.dialect == SqlDialect::Postgres {
+            match self.col_kind(name) {
+                Some(PgColKind::Uuid) => return Ok(format!("CAST({q} AS TEXT)")),
+                Some(PgColKind::NaiveTimestamp) => {
+                    return Ok(format!("({q} AT TIME ZONE 'UTC')"));
+                }
+                None => {}
+            }
+        }
+        Ok(q)
+    }
+
+    fn compile_unary(&mut self, op: &Unary, a: &Expr) -> Result<String, String> {
+        let sa = self.compile_expr(a)?;
+        match op {
+            Unary::Not => Ok(format!("(NOT ({sa}))")),
+            Unary::Neg if a.ty.base == Base::Int && self.dialect == SqlDialect::Postgres => {
+                Ok(format!("(-(CAST(({sa}) AS BIGINT)))"))
+            }
+            Unary::Neg if a.ty.base != Base::Duration => Ok(format!("(-({sa}))")),
+            Unary::Neg => Err("Duration negation not pushable".to_owned()),
+            Unary::Trim => Ok(format!("BTRIM(({sa}), E' \\t\\r\\n')")),
+            Unary::Lower => Ok(format!(
+                "TRANSLATE(({sa}), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
+            )),
+            Unary::Empty => Ok(format!("(({sa}) = '')")),
+            Unary::Coarsen => Ok(format!("(date_trunc('month', ({sa})::timestamp)::date)")),
+            Unary::ToDecimal => Ok(format!("(({sa})::numeric)")),
+            Unary::ToFloat => Ok(format!("(({sa})::double precision)")),
+            Unary::ToInt
+            | Unary::ValidateToken
+            | Unary::ValidatePattern(_)
+            | Unary::Upper
+            | Unary::Len
+            | Unary::Year
+            | Unary::Month
+            | Unary::Day
+            | Unary::Hour
+            | Unary::Dow
+            | Unary::ToDate
+            | Unary::Abs
+            | Unary::Floor
+            | Unary::Ceil
+            | Unary::TryParseInt
+            | Unary::TryParseDecimal
+            | Unary::TryParseFloat
+            | Unary::TryParseBool
+            | Unary::TryParseDate
+            | Unary::TryParseTimestamp => Err("unary operator not pushable".to_owned()),
+        }
+    }
+
+    fn compile_eq_ne(&mut self, op: Binary, a: &Expr, b: &Expr) -> Result<String, String> {
+        if let Some(native) = self.try_compile_pg_native_cmp(op, a, b)? {
+            return Ok(native);
+        }
+        let is_eq = op == Binary::Eq;
+        let null_pred = if is_eq { "IS NULL" } else { "IS NOT NULL" };
+        if let Term::Lit(v) = &b.term
+            && v.1 == Payload::None
+        {
+            let sa = self.compile_expr(a)?;
+            return Ok(format!("(({sa}) {null_pred})"));
+        }
+        if let Term::Lit(v) = &a.term
+            && v.1 == Payload::None
+        {
+            let sb = self.compile_expr(b)?;
+            return Ok(format!("(({sb}) {null_pred})"));
+        }
+        let sa = self.expr_with_collate(a)?;
+        let sb = self.expr_with_collate(b)?;
+        let cmp = if is_eq { "=" } else { "<>" };
+        if !a.ty.nullable && !b.ty.nullable {
+            return Ok(format!("(({sa}) {cmp} ({sb}))"));
+        }
+        if self.dialect == SqlDialect::Postgres {
+            let (guard, joiner) = if is_eq {
+                ("IS NOT NULL", "AND")
+            } else {
+                ("IS NULL", "OR")
+            };
+            if matches!(a.term, Term::Field(_))
+                && matches!(&b.term, Term::Lit(v) if v.1 != Payload::None)
+            {
+                return Ok(format!("(({sa}) {guard} {joiner} ({sa}) {cmp} ({sb}))"));
+            }
+            if matches!(b.term, Term::Field(_))
+                && matches!(&a.term, Term::Lit(v) if v.1 != Payload::None)
+            {
+                return Ok(format!("(({sb}) {guard} {joiner} ({sa}) {cmp} ({sb}))"));
+            }
+        }
+        let distinct = if is_eq {
+            "IS NOT DISTINCT FROM"
+        } else {
+            "IS DISTINCT FROM"
+        };
+        Ok(format!("(({sa}) {distinct} ({sb}))"))
+    }
+
+    fn compile_binary(&mut self, op: Binary, a: &Expr, b: &Expr) -> Result<String, String> {
+        match op {
+            Binary::Eq | Binary::Ne => self.compile_eq_ne(op, a, b),
+            Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
+                if let Some(native) = self.try_compile_pg_native_cmp(op, a, b)? {
+                    return Ok(native);
+                }
+                let sa = self.expr_with_collate(a)?;
+                let sb = self.expr_with_collate(b)?;
+                let sym = cmp_sym(op);
+                Ok(format!("(({sa}) {sym} ({sb}))"))
+            }
+            Binary::And => {
+                let sa = self.compile_expr(a)?;
+                let sb = self.compile_expr(b)?;
+                if !a.ty.nullable && !b.ty.nullable && !expr_can_fail(b, self.dialect) {
+                    Ok(format!("(({sa}) AND ({sb}))"))
+                } else {
+                    Ok(format!("(CASE WHEN ({sa}) THEN ({sb}) ELSE FALSE END)"))
+                }
+            }
+            Binary::Or => {
+                let sa = self.compile_expr(a)?;
+                let sb = self.compile_expr(b)?;
+                if !a.ty.nullable && !b.ty.nullable && !expr_can_fail(b, self.dialect) {
+                    Ok(format!("(({sa}) OR ({sb}))"))
+                } else {
+                    Ok(format!("(CASE WHEN ({sa}) THEN TRUE ELSE ({sb}) END)"))
+                }
+            }
+            Binary::Default => {
+                let sa = self.compile_expr(a)?;
+                let sb = self.compile_expr(b)?;
+                Ok(format!("COALESCE(({sa}), ({sb}))"))
+            }
+            Binary::Contains => {
+                let sa = self.compile_expr(a)?;
+                let sb = self.compile_expr(b)?;
+                Ok(format!("(strpos(({sa}), ({sb})) > 0)"))
+            }
+            Binary::Add | Binary::Sub | Binary::Mul | Binary::Div => self.compile_arith(op, a, b),
+            Binary::Mod | Binary::StartsWith | Binary::EndsWith => {
+                Err("binary operator not pushable".to_owned())
+            }
+        }
+    }
+
+    fn compile_arith(&mut self, op: Binary, a: &Expr, b: &Expr) -> Result<String, String> {
+        if !matches!(a.ty.base, Base::Int | Base::Decimal | Base::Float) || a.ty.base != b.ty.base {
+            return Err("temporal arithmetic not pushable".to_owned());
+        }
+        let sa = self.compile_expr(a)?;
+        let sb = self.compile_expr(b)?;
+        let sym = match op {
+            Binary::Add => "+",
+            Binary::Sub => "-",
+            Binary::Mul => "*",
+            Binary::Div => "/",
+            _ => "+",
+        };
+        if self.dialect == SqlDialect::Postgres && a.ty.base == Base::Int {
+            Ok(format!(
+                "(CAST(({sa}) AS BIGINT) {sym} CAST(({sb}) AS BIGINT))"
+            ))
+        } else {
+            Ok(format!("(({sa}) {sym} ({sb}))"))
         }
     }
 

@@ -187,6 +187,178 @@ pub enum DbBinding {
     PostgresUri(Box<PostgresUri>),
 }
 
+struct ParsedPgQuery {
+    sslmode: SslMode,
+    sslrootcert: Option<String>,
+    sslcert: Option<String>,
+    sslkey_path: Option<PathBuf>,
+    channel_binding: PgChannelBinding,
+    search_path: Option<String>,
+    connect_timeout_secs: Option<u64>,
+    io_timeout_secs: Option<u64>,
+    password_file: Option<PathBuf>,
+}
+
+fn require_non_empty_pg_param(val: String, name: &str) -> Result<String, String> {
+    if val.is_empty() {
+        return Err(format!("empty {name} in PostgreSQL URI"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_pg_timeout(val: &str, name: &str) -> Result<u64, String> {
+    let secs = val
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {name} in PostgreSQL URI"))?;
+    if secs == 0 {
+        return Err(format!("{name} must be at least 1 second"));
+    }
+    Ok(secs)
+}
+
+fn parse_pg_query_params(
+    query_part: Option<&str>,
+    user: &mut String,
+    database: &mut String,
+) -> Result<ParsedPgQuery, String> {
+    let mut parsed = ParsedPgQuery {
+        sslmode: SslMode::VerifyFull,
+        sslrootcert: None,
+        sslcert: None,
+        sslkey_path: None,
+        channel_binding: PgChannelBinding::Prefer,
+        search_path: None,
+        connect_timeout_secs: None,
+        io_timeout_secs: None,
+        password_file: None,
+    };
+    let Some(q) = query_part else {
+        return Ok(parsed);
+    };
+    let mut seen_params: BTreeSet<String> = BTreeSet::new();
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k_raw)?;
+        let val = percent_decode(v_raw)?;
+        if !seen_params.insert(key.clone()) {
+            return Err(format!("duplicate PostgreSQL URI parameter '{key}'"));
+        }
+        match key.as_str() {
+            "sslmode" => parsed.sslmode = SslMode::parse(&val)?,
+            "sslrootcert" => {
+                parsed.sslrootcert = Some(require_non_empty_pg_param(val, "sslrootcert")?);
+            }
+            "sslcert" => {
+                parsed.sslcert = Some(require_non_empty_pg_param(val, "sslcert")?);
+            }
+            "sslkey" => {
+                parsed.sslkey_path =
+                    Some(PathBuf::from(require_non_empty_pg_param(val, "sslkey")?));
+            }
+            "channel_binding" => parsed.channel_binding = PgChannelBinding::parse(&val)?,
+            "connect_timeout" => {
+                parsed.connect_timeout_secs =
+                    Some(parse_positive_pg_timeout(&val, "connect_timeout")?);
+            }
+            "io_timeout" => {
+                parsed.io_timeout_secs = Some(parse_positive_pg_timeout(&val, "io_timeout")?);
+            }
+            "search_path" => {
+                parsed.search_path = Some(require_non_empty_pg_param(val, "search_path")?);
+            }
+            "user" => {
+                let val = require_non_empty_pg_param(val, "user")?;
+                if !user.is_empty() && *user != val {
+                    return Err("conflicting user in PostgreSQL URI authority and query".into());
+                }
+                *user = val;
+            }
+            "dbname" => {
+                let val = require_non_empty_pg_param(val, "dbname")?;
+                if !database.is_empty() && *database != val {
+                    return Err("conflicting database in PostgreSQL URI path and query".into());
+                }
+                *database = val;
+            }
+            "password_file" => {
+                parsed.password_file = Some(PathBuf::from(require_non_empty_pg_param(
+                    val,
+                    "password_file",
+                )?));
+            }
+            "password" => {
+                return Err(
+                    "password query parameter is unsupported in PostgreSQL URI; use password_file"
+                        .into(),
+                );
+            }
+            other => {
+                return Err(format!("unsupported PostgreSQL URI parameter '{other}'"));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn validate_pg_tls_options(q: &ParsedPgQuery) -> Result<(), String> {
+    if q.sslrootcert.is_some() && !matches!(q.sslmode, SslMode::VerifyCa | SslMode::VerifyFull) {
+        return Err(
+            "sslrootcert requires sslmode=verify-ca or sslmode=verify-full in PostgreSQL URI"
+                .into(),
+        );
+    }
+    if q.sslcert.is_some() != q.sslkey_path.is_some() {
+        return Err("sslcert and sslkey must both be specified for PostgreSQL mTLS".into());
+    }
+    if q.sslcert.is_some() && q.sslmode == SslMode::Disable {
+        return Err("sslcert/sslkey cannot be used with sslmode=disable".into());
+    }
+    Ok(())
+}
+
+struct LoadedPgSecrets {
+    sslkey: Option<Rc<SecretBuf>>,
+    sslkey_file_identity: Option<(PathBuf, FileIdentity)>,
+    password_file_identity: Option<(PathBuf, FileIdentity)>,
+}
+
+fn load_pg_uri_secret_files(
+    sslkey_path: Option<PathBuf>,
+    password_file: Option<PathBuf>,
+    password: &mut Option<Rc<SecretBuf>>,
+) -> Result<LoadedPgSecrets, String> {
+    let mut sslkey: Option<Rc<SecretBuf>> = None;
+    let mut sslkey_file_identity = None;
+    if let Some(kp) = sslkey_path {
+        let (raw_key, id) = read_private_secret_file(&kp)?;
+        let canon = fs::canonicalize(&kp).unwrap_or(kp);
+        sslkey_file_identity = Some((canon, id));
+        sslkey = Some(Rc::new(SecretBuf::new(raw_key)));
+    }
+
+    let mut password_file_identity = None;
+    if let Some(pf) = password_file {
+        if password.is_some() {
+            return Err("PostgreSQL URI specifies both inline password and password_file".into());
+        }
+        let (mut raw_pw, id) = read_private_secret_file(&pf)?;
+        let canon = fs::canonicalize(&pf).unwrap_or(pf);
+        password_file_identity = Some((canon, id));
+        while matches!(raw_pw.last(), Some(b'\n' | b'\r')) {
+            raw_pw.pop();
+        }
+        *password = Some(Rc::new(SecretBuf::new(raw_pw)));
+    }
+    Ok(LoadedPgSecrets {
+        sslkey,
+        sslkey_file_identity,
+        password_file_identity,
+    })
+}
+
 pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
     let trimmed = raw.trim();
     if trimmed.contains('#') {
@@ -210,7 +382,6 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
         Some((a, p)) => (a, Some(p)),
         None => (before_query, None),
     };
-
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
         None => (None, authority),
@@ -239,145 +410,9 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
         _ => String::new(),
     };
 
-    let mut sslmode = SslMode::VerifyFull;
-    let mut sslrootcert: Option<String> = None;
-    let mut sslcert: Option<String> = None;
-    let mut sslkey_path: Option<PathBuf> = None;
-    let mut channel_binding = PgChannelBinding::Prefer;
-    let mut search_path: Option<String> = None;
-    let mut connect_timeout_secs: Option<u64> = None;
-    let mut io_timeout_secs: Option<u64> = None;
-    let mut password_file: Option<PathBuf> = None;
-    let mut seen_params: BTreeSet<String> = BTreeSet::new();
-
-    if let Some(q) = query_part {
-        for pair in q.split('&') {
-            if pair.is_empty() {
-                continue;
-            }
-            let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = percent_decode(k_raw)?;
-            let val = percent_decode(v_raw)?;
-            if !seen_params.insert(key.clone()) {
-                return Err(format!("duplicate PostgreSQL URI parameter '{key}'"));
-            }
-            match key.as_str() {
-                "sslmode" => sslmode = SslMode::parse(&val)?,
-                "sslrootcert" => {
-                    if val.is_empty() {
-                        return Err("empty sslrootcert in PostgreSQL URI".into());
-                    }
-                    sslrootcert = Some(val);
-                }
-                "sslcert" => {
-                    if val.is_empty() {
-                        return Err("empty sslcert in PostgreSQL URI".into());
-                    }
-                    sslcert = Some(val);
-                }
-                "sslkey" => {
-                    if val.is_empty() {
-                        return Err("empty sslkey in PostgreSQL URI".into());
-                    }
-                    sslkey_path = Some(PathBuf::from(val));
-                }
-                "channel_binding" => channel_binding = PgChannelBinding::parse(&val)?,
-                "connect_timeout" => {
-                    let secs = val
-                        .parse::<u64>()
-                        .map_err(|_| "invalid connect_timeout in PostgreSQL URI".to_owned())?;
-                    if secs == 0 {
-                        return Err("connect_timeout must be at least 1 second".into());
-                    }
-                    connect_timeout_secs = Some(secs);
-                }
-                "io_timeout" => {
-                    let secs = val
-                        .parse::<u64>()
-                        .map_err(|_| "invalid io_timeout in PostgreSQL URI".to_owned())?;
-                    if secs == 0 {
-                        return Err("io_timeout must be at least 1 second".into());
-                    }
-                    io_timeout_secs = Some(secs);
-                }
-                "search_path" => {
-                    if val.is_empty() {
-                        return Err("empty search_path in PostgreSQL URI".into());
-                    }
-                    search_path = Some(val);
-                }
-                "user" => {
-                    if val.is_empty() {
-                        return Err("empty user in PostgreSQL URI".into());
-                    }
-                    if !user.is_empty() && user != val {
-                        return Err("conflicting user in PostgreSQL URI authority and query".into());
-                    }
-                    user = val;
-                }
-                "dbname" => {
-                    if val.is_empty() {
-                        return Err("empty dbname in PostgreSQL URI".into());
-                    }
-                    if !database.is_empty() && database != val {
-                        return Err("conflicting database in PostgreSQL URI path and query".into());
-                    }
-                    database = val;
-                }
-                "password_file" => {
-                    if val.is_empty() {
-                        return Err("empty password_file in PostgreSQL URI".into());
-                    }
-                    password_file = Some(PathBuf::from(val));
-                }
-                "password" => {
-                    return Err(
-                        "password query parameter is unsupported in PostgreSQL URI; use password_file"
-                            .into(),
-                    );
-                }
-                other => {
-                    return Err(format!("unsupported PostgreSQL URI parameter '{other}'"));
-                }
-            }
-        }
-    }
-
-    if sslrootcert.is_some() && !matches!(sslmode, SslMode::VerifyCa | SslMode::VerifyFull) {
-        return Err(
-            "sslrootcert requires sslmode=verify-ca or sslmode=verify-full in PostgreSQL URI"
-                .into(),
-        );
-    }
-    if sslcert.is_some() != sslkey_path.is_some() {
-        return Err("sslcert and sslkey must both be specified for PostgreSQL mTLS".into());
-    }
-    if sslcert.is_some() && sslmode == SslMode::Disable {
-        return Err("sslcert/sslkey cannot be used with sslmode=disable".into());
-    }
-
-    let mut sslkey: Option<Rc<SecretBuf>> = None;
-    let mut sslkey_file_identity = None;
-    if let Some(kp) = sslkey_path {
-        let (raw_key, id) = read_private_secret_file(&kp)?;
-        let canon = fs::canonicalize(&kp).unwrap_or(kp);
-        sslkey_file_identity = Some((canon, id));
-        sslkey = Some(Rc::new(SecretBuf::new(raw_key)));
-    }
-
-    let mut password_file_identity = None;
-    if let Some(pf) = password_file {
-        if password.is_some() {
-            return Err("PostgreSQL URI specifies both inline password and password_file".into());
-        }
-        let (mut raw_pw, id) = read_private_secret_file(&pf)?;
-        let canon = fs::canonicalize(&pf).unwrap_or(pf);
-        password_file_identity = Some((canon, id));
-        while matches!(raw_pw.last(), Some(b'\n' | b'\r')) {
-            raw_pw.pop();
-        }
-        password = Some(Rc::new(SecretBuf::new(raw_pw)));
-    }
+    let q = parse_pg_query_params(query_part, &mut user, &mut database)?;
+    validate_pg_tls_options(&q)?;
+    let secrets = load_pg_uri_secret_files(q.sslkey_path, q.password_file, &mut password)?;
 
     if user.is_empty() {
         user = std::env::var("PGUSER")
@@ -393,17 +428,17 @@ pub fn parse_postgres_uri(raw: &str) -> Result<PostgresUri, String> {
         port,
         user,
         password,
-        password_file_identity,
+        password_file_identity: secrets.password_file_identity,
         database,
-        sslmode,
-        sslrootcert,
-        sslcert,
-        sslkey,
-        sslkey_file_identity,
-        channel_binding,
-        search_path,
-        connect_timeout_secs,
-        io_timeout_secs,
+        sslmode: q.sslmode,
+        sslrootcert: q.sslrootcert,
+        sslcert: q.sslcert,
+        sslkey: secrets.sslkey,
+        sslkey_file_identity: secrets.sslkey_file_identity,
+        channel_binding: q.channel_binding,
+        search_path: q.search_path,
+        connect_timeout_secs: q.connect_timeout_secs,
+        io_timeout_secs: q.io_timeout_secs,
     })
 }
 

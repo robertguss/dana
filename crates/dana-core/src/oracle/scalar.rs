@@ -10,6 +10,14 @@ const MAX_DATE: i128 = 2_932_896;
 const MIN_TIMESTAMP: i128 = -62_135_596_800_000_000;
 const MAX_TIMESTAMP_EXCL: i128 = 253_402_300_800_000_000;
 
+const _: () = {
+    assert!(SCALE == 1_000_000_000_000_000_000);
+    assert!(SCALE % 100 == 0);
+    assert!(DAY == 86_400_000_000);
+    assert!(MIN_DATE < MAX_DATE);
+    assert!(MIN_TIMESTAMP < MAX_TIMESTAMP_EXCL);
+};
+
 fn year_start(y: i32) -> i32 {
     let n = y - 1;
     365 * n + n / 4 - n / 100 + n / 400 - 719162

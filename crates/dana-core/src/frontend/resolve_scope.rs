@@ -281,17 +281,119 @@ pub(crate) fn check_ref_scope(
     }
 }
 
+enum ScopeStep<'a> {
+    Expr(&'a Expr),
+    Bind(&'a str),
+    Unbind(&'a str),
+}
+
+fn check_expr_node<'a>(
+    ctx: &ResolveCtx<'_>,
+    e: &'a Expr,
+    vars: &BTreeSet<String>,
+    locals: &BTreeMap<&str, usize>,
+    fields: &FieldScope<'_>,
+    stack: &mut Vec<ScopeStep<'a>>,
+) -> Result<(), Diagnostic> {
+    match &e.kind {
+        ExprKind::Lit(_) | ExprKind::Const(_) => (),
+        ExprKind::Var(n) => {
+            if !vars.contains(n)
+                && !locals.contains_key(n.as_str())
+                && !ctx.param_map.contains_key(n)
+            {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(e.span),
+                    format!("unknown variable '{n}'"),
+                ));
+            }
+        }
+        ExprKind::Let(ident, val, body) => {
+            stack.push(ScopeStep::Unbind(ident.name.as_str()));
+            stack.push(ScopeStep::Expr(body));
+            stack.push(ScopeStep::Bind(ident.name.as_str()));
+            stack.push(ScopeStep::Expr(val));
+        }
+        ExprKind::Field(n) => match fields {
+            FieldScope::None => {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(e.span),
+                    format!("column selector '.{n}' is not allowed in scalar helper"),
+                ));
+            }
+            FieldScope::Exact(allowed) if !allowed.contains(n) => {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(e.span),
+                    format!("unknown column '.{n}' in scope"),
+                ));
+            }
+            FieldScope::Exact(_) | FieldScope::Row => (),
+        },
+        ExprKind::Call(n, args) => {
+            let Some(f) = ctx.get_fn(n) else {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(e.span),
+                    format!("unknown helper function '{n}'"),
+                ));
+            };
+            if f.params.len() != args.len() {
+                return Err(Diagnostic::new(
+                    "E0101",
+                    Some(e.span),
+                    format!(
+                        "helper '{n}' expects {} argument(s), got {}",
+                        f.params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            stack.extend(args.iter().rev().map(ScopeStep::Expr));
+        }
+        ExprKind::Paren(x)
+        | ExprKind::Bucket(x, _)
+        | ExprKind::Coarsen(x)
+        | ExprKind::ValidateToken(x)
+        | ExprKind::ValidatePattern(x, _)
+        | ExprKind::ToDecimal(x)
+        | ExprKind::ToInt(x)
+        | ExprKind::ToFloat(x)
+        | ExprKind::TryParse(_, x)
+        | ExprKind::Un(_, x) => stack.push(ScopeStep::Expr(x)),
+        ExprKind::Method(x, m) => {
+            match m {
+                MethodKind::Contains(arg)
+                | MethodKind::StartsWith(arg)
+                | MethodKind::EndsWith(arg) => stack.push(ScopeStep::Expr(arg)),
+                MethodKind::Replace(a, b) | MethodKind::Slice(a, b) | MethodKind::Split(a, b) => {
+                    stack.extend([ScopeStep::Expr(b), ScopeStep::Expr(a)]);
+                }
+                _ => (),
+            }
+            stack.push(ScopeStep::Expr(x));
+        }
+        ExprKind::If(c, a, b) => {
+            stack.extend([ScopeStep::Expr(b), ScopeStep::Expr(a), ScopeStep::Expr(c)]);
+        }
+        ExprKind::Interpolate(_, parts) => {
+            for (x, _) in parts.iter().rev() {
+                stack.push(ScopeStep::Expr(x));
+            }
+        }
+        ExprKind::Bin(_, a, b) => stack.extend([ScopeStep::Expr(b), ScopeStep::Expr(a)]),
+    }
+    Ok(())
+}
+
 pub(crate) fn check_expr_scope(
     ctx: &ResolveCtx<'_>,
     expr: &Expr,
     vars: &BTreeSet<String>,
     fields: FieldScope<'_>,
 ) -> Result<(), Diagnostic> {
-    enum ScopeStep<'a> {
-        Expr(&'a Expr),
-        Bind(&'a str),
-        Unbind(&'a str),
-    }
     let mut locals: BTreeMap<&str, usize> = BTreeMap::new();
     let mut stack = vec![ScopeStep::Expr(expr)];
     while let Some(step) = stack.pop() {
@@ -306,98 +408,7 @@ pub(crate) fn check_expr_scope(
                     }
                 }
             }
-            ScopeStep::Expr(e) => match &e.kind {
-                ExprKind::Lit(_) | ExprKind::Const(_) => (),
-                ExprKind::Var(n) => {
-                    if !vars.contains(n)
-                        && !locals.contains_key(n.as_str())
-                        && !ctx.param_map.contains_key(n)
-                    {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(e.span),
-                            format!("unknown variable '{n}'"),
-                        ));
-                    }
-                }
-                ExprKind::Let(ident, val, body) => {
-                    stack.push(ScopeStep::Unbind(ident.name.as_str()));
-                    stack.push(ScopeStep::Expr(body));
-                    stack.push(ScopeStep::Bind(ident.name.as_str()));
-                    stack.push(ScopeStep::Expr(val));
-                }
-                ExprKind::Field(n) => match fields {
-                    FieldScope::None => {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(e.span),
-                            format!("column selector '.{n}' is not allowed in scalar helper"),
-                        ));
-                    }
-                    FieldScope::Exact(allowed) if !allowed.contains(n) => {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(e.span),
-                            format!("unknown column '.{n}' in scope"),
-                        ));
-                    }
-                    FieldScope::Exact(_) | FieldScope::Row => (),
-                },
-                ExprKind::Call(n, args) => {
-                    let Some(f) = ctx.get_fn(n) else {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(e.span),
-                            format!("unknown helper function '{n}'"),
-                        ));
-                    };
-                    if f.params.len() != args.len() {
-                        return Err(Diagnostic::new(
-                            "E0101",
-                            Some(e.span),
-                            format!(
-                                "helper '{n}' expects {} argument(s), got {}",
-                                f.params.len(),
-                                args.len()
-                            ),
-                        ));
-                    }
-                    stack.extend(args.iter().rev().map(ScopeStep::Expr));
-                }
-                ExprKind::Paren(x)
-                | ExprKind::Bucket(x, _)
-                | ExprKind::Coarsen(x)
-                | ExprKind::ValidateToken(x)
-                | ExprKind::ValidatePattern(x, _)
-                | ExprKind::ToDecimal(x)
-                | ExprKind::ToInt(x)
-                | ExprKind::ToFloat(x)
-                | ExprKind::TryParse(_, x)
-                | ExprKind::Un(_, x) => stack.push(ScopeStep::Expr(x)),
-                ExprKind::Method(x, m) => {
-                    match m {
-                        MethodKind::Contains(arg)
-                        | MethodKind::StartsWith(arg)
-                        | MethodKind::EndsWith(arg) => stack.push(ScopeStep::Expr(arg)),
-                        MethodKind::Replace(a, b)
-                        | MethodKind::Slice(a, b)
-                        | MethodKind::Split(a, b) => {
-                            stack.extend([ScopeStep::Expr(b), ScopeStep::Expr(a)])
-                        }
-                        _ => (),
-                    }
-                    stack.push(ScopeStep::Expr(x));
-                }
-                ExprKind::If(c, a, b) => {
-                    stack.extend([ScopeStep::Expr(b), ScopeStep::Expr(a), ScopeStep::Expr(c)])
-                }
-                ExprKind::Interpolate(_, parts) => {
-                    for (x, _) in parts.iter().rev() {
-                        stack.push(ScopeStep::Expr(x));
-                    }
-                }
-                ExprKind::Bin(_, a, b) => stack.extend([ScopeStep::Expr(b), ScopeStep::Expr(a)]),
-            },
+            ScopeStep::Expr(e) => check_expr_node(ctx, e, vars, &locals, &fields, &mut stack)?,
         }
     }
     Ok(())

@@ -220,6 +220,151 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     lex_with_file(FileId(0), src)
 }
 
+fn lex_word(file: FileId, src: &str, bytes: &[u8], start: usize, pos: &mut usize) -> Token {
+    while *pos < bytes.len() && (is_letter(bytes[*pos]) || bytes[*pos].is_ascii_digit()) {
+        *pos += 1;
+    }
+    let word = &src[start..*pos];
+    let kind = keyword_token(word).unwrap_or_else(|| TokenKind::Id(word.to_owned()));
+    Token {
+        kind,
+        span: Span::in_file(file, start, *pos),
+        lexeme: word.to_owned(),
+    }
+}
+
+fn lex_number(
+    file: FileId,
+    src: &str,
+    bytes: &[u8],
+    start: usize,
+    first: u8,
+    pos: &mut usize,
+) -> Result<Token, Diagnostic> {
+    let span = |s: usize, e: usize| Span::in_file(file, s, e);
+    if first == b'0' && *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        return Err(Diagnostic::new(
+            "E0001",
+            Some(span(start, *pos + 1)),
+            "leading zero in integer literal",
+        ));
+    }
+    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
+    let mut is_dec = false;
+    let mut is_real = false;
+    if *pos + 1 < bytes.len() && bytes[*pos] == b'.' && bytes[*pos + 1].is_ascii_digit() {
+        let dot = *pos;
+        *pos += 1;
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if *pos - dot > 19 && bytes.get(*pos).copied() != Some(b'f') {
+            return Err(Diagnostic::new(
+                "E0001",
+                Some(span(start, *pos)),
+                "decimal literal exceeds 18 fractional digits",
+            ));
+        }
+        is_dec = true;
+    }
+    if *pos < bytes.len() && bytes[*pos] == b'f' {
+        *pos += 1;
+        is_real = true;
+    }
+    if *pos < bytes.len() && (is_letter(bytes[*pos]) || bytes[*pos].is_ascii_digit()) {
+        return Err(Diagnostic::new(
+            "E0001",
+            Some(span(start, *pos + 1)),
+            "invalid numeric literal suffix",
+        ));
+    }
+    let raw = &src[start..*pos];
+    let kind = if is_real {
+        TokenKind::Real(raw[..raw.len() - 1].to_owned())
+    } else if is_dec {
+        TokenKind::Dec(raw.to_owned())
+    } else if first == b'0' {
+        TokenKind::Zero
+    } else {
+        TokenKind::Pos(raw.to_owned())
+    };
+    Ok(Token {
+        kind,
+        span: span(start, *pos),
+        lexeme: raw.to_owned(),
+    })
+}
+
+fn lex_punct(
+    file: FileId,
+    src: &str,
+    bytes: &[u8],
+    start: usize,
+    b: u8,
+    pos: &mut usize,
+) -> Result<Token, Diagnostic> {
+    let span = |s: usize, e: usize| Span::in_file(file, s, e);
+    if b == b'-' && bytes.get(*pos) == Some(&b'-') && bytes.get(*pos + 1) == Some(&b'-') {
+        *pos += 2;
+        return Ok(Token {
+            kind: TokenKind::Dash,
+            span: span(start, *pos),
+            lexeme: "---".into(),
+        });
+    }
+    let two = bytes.get(*pos).map(|&b2| [b, b2]);
+    if let Some(pair_kind) = match two.as_ref() {
+        Some(b"|>") => Some(TokenKind::Pipe),
+        Some(b"->") => Some(TokenKind::Arrow),
+        Some(b"??") => Some(TokenKind::Coalesce),
+        Some(b"==") => Some(TokenKind::Eq),
+        Some(b"!=") => Some(TokenKind::Ne),
+        Some(b"<=") => Some(TokenKind::Le),
+        Some(b">=") => Some(TokenKind::Ge),
+        _ => None,
+    } {
+        *pos += 1;
+        return Ok(Token {
+            kind: pair_kind,
+            span: span(start, *pos),
+            lexeme: src[start..*pos].to_owned(),
+        });
+    }
+    let single = match b {
+        b'(' => TokenKind::LParen,
+        b')' => TokenKind::RParen,
+        b'[' => TokenKind::LBracket,
+        b']' => TokenKind::RBracket,
+        b'|' => TokenKind::Bar,
+        b':' => TokenKind::Colon,
+        b',' => TokenKind::Comma,
+        b'.' => TokenKind::Dot,
+        b'?' => TokenKind::Question,
+        b'=' => TokenKind::Assign,
+        b'<' => TokenKind::Lt,
+        b'>' => TokenKind::Gt,
+        b'+' => TokenKind::Plus,
+        b'*' => TokenKind::Star,
+        b'-' => TokenKind::Minus,
+        b'/' => TokenKind::Slash,
+        b'%' => TokenKind::Percent,
+        _ => {
+            return Err(Diagnostic::new(
+                "E0001",
+                Some(span(start, *pos)),
+                "unexpected character",
+            ));
+        }
+    };
+    Ok(Token {
+        kind: single,
+        span: span(start, *pos),
+        lexeme: src[start..*pos].to_owned(),
+    })
+}
+
 pub fn lex_with_file(file: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> {
     let span = |s: usize, e: usize| Span::in_file(file, s, e);
     for (idx, ch) in src.char_indices() {
@@ -248,198 +393,41 @@ pub fn lex_with_file(file: FileId, src: &str) -> Result<Vec<Token>, Diagnostic> 
         let b = bytes[pos];
         pos += 1;
 
-        if is_letter(b) {
-            while pos < bytes.len() && (is_letter(bytes[pos]) || bytes[pos].is_ascii_digit()) {
-                pos += 1;
-            }
-            let word = &src[start..pos];
-            let kind = keyword_token(word).unwrap_or_else(|| TokenKind::Id(word.to_owned()));
-            push_token(
-                &mut tokens,
-                Token {
-                    kind,
-                    span: span(start, pos),
-                    lexeme: word.to_owned(),
-                },
-            )?;
-            continue;
-        }
-
-        if b.is_ascii_digit() {
-            if b == b'0' && pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                return Err(Diagnostic::new(
-                    "E0001",
-                    Some(span(start, pos + 1)),
-                    "leading zero in integer literal",
-                ));
-            }
-            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                pos += 1;
-            }
-            let mut is_dec = false;
-            let mut is_real = false;
-            if pos + 1 < bytes.len() && bytes[pos] == b'.' && bytes[pos + 1].is_ascii_digit() {
-                let dot = pos;
-                pos += 1;
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-                if pos - dot > 19 && bytes.get(pos).copied() != Some(b'f') {
-                    return Err(Diagnostic::new(
-                        "E0001",
-                        Some(span(start, pos)),
-                        "decimal literal exceeds 18 fractional digits",
-                    ));
-                }
-                is_dec = true;
-            }
-            if pos < bytes.len() && bytes[pos] == b'f' {
-                pos += 1;
-                is_real = true;
-            }
-            if pos < bytes.len() && (is_letter(bytes[pos]) || bytes[pos].is_ascii_digit()) {
-                return Err(Diagnostic::new(
-                    "E0001",
-                    Some(span(start, pos + 1)),
-                    "invalid numeric literal suffix",
-                ));
-            }
-            let raw = &src[start..pos];
-            let kind = if is_real {
-                TokenKind::Real(raw[..raw.len() - 1].to_owned())
-            } else if is_dec {
-                TokenKind::Dec(raw.to_owned())
-            } else if b == b'0' {
-                TokenKind::Zero
-            } else {
-                TokenKind::Pos(raw.to_owned())
-            };
-            push_token(
-                &mut tokens,
-                Token {
-                    kind,
-                    span: span(start, pos),
-                    lexeme: raw.to_owned(),
-                },
-            )?;
-            continue;
-        }
-
-        if b == b'"' {
-            let tok = lex_string_part(file, src, &mut pos, start, false, depth, &mut holes)?;
-            push_token(&mut tokens, tok)?;
-            continue;
-        }
-
-        if b == b'{' {
+        let tok = if is_letter(b) {
+            lex_word(file, src, bytes, start, &mut pos)
+        } else if b.is_ascii_digit() {
+            lex_number(file, src, bytes, start, b, &mut pos)?
+        } else if b == b'"' {
+            lex_string_part(file, src, &mut pos, start, false, depth, &mut holes)?
+        } else if b == b'{' {
             depth += 1;
-            push_token(
-                &mut tokens,
-                Token {
-                    kind: TokenKind::LBrace,
-                    span: span(start, pos),
-                    lexeme: "{".into(),
-                },
-            )?;
-            continue;
-        }
-
-        if b == b'}' {
+            Token {
+                kind: TokenKind::LBrace,
+                span: span(start, pos),
+                lexeme: "{".into(),
+            }
+        } else if b == b'}' {
             if holes.last().copied() == Some(depth) {
                 holes.pop();
-                let tok = lex_string_part(file, src, &mut pos, start, true, depth, &mut holes)?;
-                push_token(&mut tokens, tok)?;
-                continue;
-            }
-            if depth == 0 {
+                lex_string_part(file, src, &mut pos, start, true, depth, &mut holes)?
+            } else if depth == 0 {
                 return Err(Diagnostic::new(
                     "E0001",
                     Some(span(start, pos)),
                     "unmatched '}'",
                 ));
-            }
-            depth -= 1;
-            push_token(
-                &mut tokens,
+            } else {
+                depth -= 1;
                 Token {
                     kind: TokenKind::RBrace,
                     span: span(start, pos),
                     lexeme: "}".into(),
-                },
-            )?;
-            continue;
-        }
-
-        if b == b'-' && bytes.get(pos) == Some(&b'-') && bytes.get(pos + 1) == Some(&b'-') {
-            pos += 2;
-            push_token(
-                &mut tokens,
-                Token {
-                    kind: TokenKind::Dash,
-                    span: span(start, pos),
-                    lexeme: "---".into(),
-                },
-            )?;
-            continue;
-        }
-
-        let two = bytes.get(pos).map(|&b2| [b, b2]);
-        if let Some(pair_kind) = match two.as_ref() {
-            Some(b"|>") => Some(TokenKind::Pipe),
-            Some(b"->") => Some(TokenKind::Arrow),
-            Some(b"??") => Some(TokenKind::Coalesce),
-            Some(b"==") => Some(TokenKind::Eq),
-            Some(b"!=") => Some(TokenKind::Ne),
-            Some(b"<=") => Some(TokenKind::Le),
-            Some(b">=") => Some(TokenKind::Ge),
-            _ => None,
-        } {
-            pos += 1;
-            push_token(
-                &mut tokens,
-                Token {
-                    kind: pair_kind,
-                    span: span(start, pos),
-                    lexeme: src[start..pos].to_owned(),
-                },
-            )?;
-            continue;
-        }
-
-        let single = match b {
-            b'(' => TokenKind::LParen,
-            b')' => TokenKind::RParen,
-            b'[' => TokenKind::LBracket,
-            b']' => TokenKind::RBracket,
-            b'|' => TokenKind::Bar,
-            b':' => TokenKind::Colon,
-            b',' => TokenKind::Comma,
-            b'.' => TokenKind::Dot,
-            b'?' => TokenKind::Question,
-            b'=' => TokenKind::Assign,
-            b'<' => TokenKind::Lt,
-            b'>' => TokenKind::Gt,
-            b'+' => TokenKind::Plus,
-            b'*' => TokenKind::Star,
-            b'-' => TokenKind::Minus,
-            b'/' => TokenKind::Slash,
-            b'%' => TokenKind::Percent,
-            _ => {
-                return Err(Diagnostic::new(
-                    "E0001",
-                    Some(span(start, pos)),
-                    "unexpected character",
-                ));
+                }
             }
+        } else {
+            lex_punct(file, src, bytes, start, b, &mut pos)?
         };
-        push_token(
-            &mut tokens,
-            Token {
-                kind: single,
-                span: span(start, pos),
-                lexeme: src[start..pos].to_owned(),
-            },
-        )?;
+        push_token(&mut tokens, tok)?;
     }
 
     if !holes.is_empty() {

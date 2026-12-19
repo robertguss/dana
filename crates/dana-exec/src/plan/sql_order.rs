@@ -296,14 +296,12 @@ pub(crate) fn prepend_sort_order(
 
 #[cfg(test)]
 mod tests {
-    use crate::plan::analyze_program;
+    use crate::plan::{PlanAnalysis, analyze_program};
     use dana_core::frontend::check_source;
     use dana_core::host::lock::parse_lock;
     use dana_core::host::policy::parse_policy;
 
-    #[test]
-    fn pg_index_pushdown_omits_row_number_materialized_and_read_bigint_cast()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn analyze_pg_index_fixture() -> Result<PlanAnalysis, Box<dyn std::error::Error>> {
         let lock = parse_lock(
             br#"database Pg postgres
 table "items" {
@@ -343,7 +341,55 @@ sink s6 = stdout from nullable_eq
 "#;
         let unit =
             check_source(src.as_bytes(), &policy, Some(&lock)).map_err(|d| d.render(Some(src)))?;
-        let plan = analyze_program(&unit.program, Some(&lock));
+        Ok(analyze_program(&unit.program, Some(&lock)))
+    }
+
+    fn assert_dedup_and_fallible_groups(
+        g4: &str,
+        g5: &str,
+        g6: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(!g4.contains("AS MATERIALIZED"), "dedup_after_where: {g4}");
+        let read_end = g4.find("), \"__dana$s").ok_or("missing read cte end")?;
+        let read_cte = &g4[..read_end];
+        assert!(
+            !read_cte.contains("ROW_NUMBER()"),
+            "base read must not have ROW_NUMBER: {read_cte}"
+        );
+        assert!(
+            g4[read_end..].contains("ROW_NUMBER() OVER (ORDER BY \"id\" ASC NULLS LAST)"),
+            "ROW_NUMBER must be emitted after Where: {g4}"
+        );
+
+        let read_end5 = g5.find("), \"__dana$s").ok_or("missing read cte end")?;
+        assert!(
+            !g5[..read_end5].contains("AS MATERIALIZED"),
+            "base read must not be materialized: {g5}"
+        );
+        assert!(
+            g5[read_end5..].contains("AS MATERIALIZED"),
+            "where before fallible derive must be materialized: {g5}"
+        );
+        assert!(
+            g5.contains("CAST((\"small_v\") AS BIGINT)"),
+            "int2 arithmetic must cast to BIGINT: {g5}"
+        );
+        assert!(
+            g5.contains("(-(CAST((\"small_v\") AS BIGINT)))"),
+            "int2 neg must cast to BIGINT: {g5}"
+        );
+
+        assert!(
+            g6.contains("IS NOT DISTINCT FROM"),
+            "nullable-vs-nullable equality must keep IS NOT DISTINCT FROM: {g6}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pg_index_pushdown_omits_row_number_materialized_and_read_bigint_cast()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plan = analyze_pg_index_fixture()?;
         assert_eq!(plan.groups.len(), 6);
 
         let g1 = &plan.groups[0].sql;
@@ -372,43 +418,10 @@ sink s6 = stdout from nullable_eq
             "ungrouped_agg: {g3}"
         );
 
-        let g4 = &plan.groups[3].sql;
-        assert!(!g4.contains("AS MATERIALIZED"), "dedup_after_where: {g4}");
-        let read_end = g4.find("), \"__dana$s").ok_or("missing read cte end")?;
-        let read_cte = &g4[..read_end];
-        assert!(
-            !read_cte.contains("ROW_NUMBER()"),
-            "base read must not have ROW_NUMBER: {read_cte}"
-        );
-        assert!(
-            g4[read_end..].contains("ROW_NUMBER() OVER (ORDER BY \"id\" ASC NULLS LAST)"),
-            "ROW_NUMBER must be emitted after Where: {g4}"
-        );
-
-        let g5 = &plan.groups[4].sql;
-        let read_end5 = g5.find("), \"__dana$s").ok_or("missing read cte end")?;
-        assert!(
-            !g5[..read_end5].contains("AS MATERIALIZED"),
-            "base read must not be materialized: {g5}"
-        );
-        assert!(
-            g5[read_end5..].contains("AS MATERIALIZED"),
-            "where before fallible derive must be materialized: {g5}"
-        );
-        assert!(
-            g5.contains("CAST((\"small_v\") AS BIGINT)"),
-            "int2 arithmetic must cast to BIGINT: {g5}"
-        );
-        assert!(
-            g5.contains("(-(CAST((\"small_v\") AS BIGINT)))"),
-            "int2 neg must cast to BIGINT: {g5}"
-        );
-
-        let g6 = &plan.groups[5].sql;
-        assert!(
-            g6.contains("IS NOT DISTINCT FROM"),
-            "nullable-vs-nullable equality must keep IS NOT DISTINCT FROM: {g6}"
-        );
-        Ok(())
+        assert_dedup_and_fallible_groups(
+            &plan.groups[3].sql,
+            &plan.groups[4].sql,
+            &plan.groups[5].sql,
+        )
     }
 }

@@ -16,7 +16,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-pub fn verify_destination_locks(
+fn check_sink_uniqueness_and_visibility(
     checked: &CheckedProgram,
     lock: Option<&SchemaLock>,
 ) -> Result<(), Diagnostic> {
@@ -59,6 +59,21 @@ pub fn verify_destination_locks(
                         format!("duplicate file sink destination '{path}'"),
                     ));
                 }
+                if let Some(lk) = lock
+                    && let Some(dest_lock) = lk
+                        .lookup_file_checked(path)
+                        .map_err(|msg| Diagnostic::new("E0203", dest_span, msg))?
+                    && !dest_lock_visible_to_grants(&checked.context, &tgt, dest_lock)
+                {
+                    return Err(Diagnostic::new(
+                        "E0203",
+                        dest_span,
+                        format!(
+                            "missing or insufficient allow write grant for sink '{}'",
+                            s.name
+                        ),
+                    ));
+                }
             }
             Destination::DbUpsert(conn, table, _) => {
                 let tgt = Target::Db(conn.clone(), table.clone());
@@ -69,12 +84,6 @@ pub fn verify_destination_locks(
                         format!("duplicate db_upsert destination {conn}.\"{table}\""),
                     ));
                 }
-            }
-        }
-
-        match &s.ty.0 {
-            Destination::DbUpsert(conn, table, _) => {
-                let tgt = Target::Db(conn.clone(), table.clone());
                 if let Some(dest_lock) = lock.and_then(|lk| lk.lookup_db(conn, table))
                     && !dest_lock_visible_to_grants(&checked.context, &tgt, dest_lock)
                 {
@@ -88,43 +97,18 @@ pub fn verify_destination_locks(
                     ));
                 }
             }
-            Destination::File(path, _, _) => {
-                if let Some(lk) = lock
-                    && let Some(dest_lock) = lk
-                        .lookup_file_checked(path)
-                        .map_err(|msg| Diagnostic::new("E0203", dest_span, msg))?
-                {
-                    let tgt = Target::File(path.clone());
-                    if !dest_lock_visible_to_grants(&checked.context, &tgt, dest_lock) {
-                        return Err(Diagnostic::new(
-                            "E0203",
-                            dest_span,
-                            format!(
-                                "missing or insufficient allow write grant for sink '{}'",
-                                s.name
-                            ),
-                        ));
-                    }
-                }
-            }
-            Destination::Stdout => {}
         }
     }
+    Ok(())
+}
 
-    let conflict = upsert_conflict_outcome(p, lock);
-    let job_ctrl = if crate::ir::integrity::control_trusted(p) && conflict.trust == Trust::Trusted {
-        Trust::Trusted
-    } else {
-        Trust::Untrusted
-    };
-    if !conflict.tags.is_empty() && !checked.context.export_enabled {
-        return Err(Diagnostic::new(
-            "E0203",
-            None,
-            "export denied: regulated job requires --allow-export",
-        ));
-    }
-
+fn verify_sinks_against_locks(
+    checked: &CheckedProgram,
+    lock: Option<&SchemaLock>,
+    conflict: &Label,
+    job_ctrl: Trust,
+) -> Result<(), Diagnostic> {
+    let p = &checked.program;
     for (idx, s) in p.sinks.iter().enumerate() {
         let span = checked.meta.sink_spans.get(idx).copied();
         let dest_span = checked
@@ -133,7 +117,7 @@ pub fn verify_destination_locks(
             .get(idx)
             .or_else(|| checked.meta.sink_spans.get(idx))
             .copied();
-        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan).join(&conflict);
+        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan).join(conflict);
         match &s.ty.0 {
             Destination::DbUpsert(conn, table, _) => {
                 if !conflict.tags.is_empty() {
@@ -187,6 +171,28 @@ pub fn verify_destination_locks(
         }
     }
     Ok(())
+}
+
+pub fn verify_destination_locks(
+    checked: &CheckedProgram,
+    lock: Option<&SchemaLock>,
+) -> Result<(), Diagnostic> {
+    check_sink_uniqueness_and_visibility(checked, lock)?;
+    let p = &checked.program;
+    let conflict = upsert_conflict_outcome(p, lock);
+    let job_ctrl = if crate::ir::integrity::control_trusted(p) && conflict.trust == Trust::Trusted {
+        Trust::Trusted
+    } else {
+        Trust::Untrusted
+    };
+    if !conflict.tags.is_empty() && !checked.context.export_enabled {
+        return Err(Diagnostic::new(
+            "E0203",
+            None,
+            "export denied: regulated job requires --allow-export",
+        ));
+    }
+    verify_sinks_against_locks(checked, lock, &conflict, job_ctrl)
 }
 
 fn check_conflict_sink_grants(
@@ -312,6 +318,93 @@ fn dest_lock_visible_to_grants(ctx: &Context, target: &Target, dest_lock: &Entry
     })
 }
 
+fn core_reject_diag(err: &CheckErr, span: Option<super::Span>) -> Diagnostic {
+    Diagnostic::new(
+        "E0203",
+        span,
+        format!(
+            "Core IR verification rejected program ({})",
+            err.clone().code().render()
+        ),
+    )
+}
+
+fn sink_check_diagnostic(checked: &CheckedProgram, i: usize, err: CheckErr) -> Diagnostic {
+    let sink = &checked.program.sinks[i];
+    let meta = &checked.meta;
+    let span = meta
+        .sink_dest_spans
+        .get(i)
+        .or_else(|| meta.sink_spans.get(i))
+        .copied();
+    match (err.clone(), &sink.ty.0) {
+        (CheckErr::FormulaFormat, Destination::File(path, ..)) => Diagnostic::new(
+            "E0202",
+            span,
+            format!("sanitize_formulas: true is only valid on delimited CSV/TSV files, got '{path}'"),
+        ),
+        (CheckErr::UntrustedText, Destination::File(path, ..)) => Diagnostic::new(
+            "E0202",
+            span,
+            format!("unsanitized delimited sink '{path}' cannot write untrusted Text values"),
+        )
+        .with_hint("set sanitize_formulas: true on the sink or discharge scalar tokens with validate_token(...)"),
+        (CheckErr::UntrustedControl, Destination::File(path, ..)) => Diagnostic::new(
+            "E0202",
+            span,
+            format!("unsanitized delimited sink '{path}' depends on untrusted control flow or unvalidated failures"),
+        )
+        .with_hint("add sanitize_formulas: true on the delimited file sink"),
+        (CheckErr::PrivateRequired, Destination::File(path, ..)) => Diagnostic::new(
+            "E0201",
+            span,
+            format!("protected file sink '{path}' requires private: true"),
+        ),
+        (CheckErr::SinkAllows, _) => Diagnostic::new(
+            "E0201",
+            span,
+            format!("sink '{}' output tags exceed its allows list", sink.name),
+        )
+        .with_hint(format!("current plan digest is {}", hex(&checked.digest))),
+        (CheckErr::WriteDenied, _) => Diagnostic::new(
+            "E0203",
+            span,
+            format!("missing or insufficient allow write grant for sink '{}'", sink.name),
+        ),
+        (CheckErr::ExportDenied, _) => {
+            if !checked.context.export_enabled {
+                Diagnostic::new(
+                    "E0203",
+                    span,
+                    "export denied: regulated job requires --allow-export",
+                )
+            } else {
+                Diagnostic::new(
+                    "E0203",
+                    span,
+                    format!("missing allow export grant for sink '{}'", sink.name),
+                )
+            }
+        }
+        (CheckErr::UpsertGrain, Destination::DbUpsert(conn, table, keys)) => {
+            let key_str = keys
+                .iter()
+                .map(|k| format!(".{k}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Diagnostic::new(
+                "E0204",
+                meta.sink_spans.get(i).copied(),
+                format!("db_upsert into {conn}.\"{table}\" requires input grain covering key({key_str})"),
+            )
+            .with_hint(format!(
+                "ensure upstream keys survive or apply dedupe_by({key_str}) before db_upsert"
+            ))
+        }
+        _ => core_reject_diag(&err, span),
+    }
+}
+
 pub(super) fn check_diagnostic(
     checked: &CheckedProgram,
     node: NodeId,
@@ -319,18 +412,8 @@ pub(super) fn check_diagnostic(
 ) -> Diagnostic {
     let p = &checked.program;
     let meta = &checked.meta;
-    let core = |span| {
-        Diagnostic::new(
-            "E0203",
-            span,
-            format!(
-                "Core IR verification rejected program ({})",
-                err.clone().code().render()
-            ),
-        )
-    };
     match node {
-        NodeId::Program => core(None),
+        NodeId::Program => core_reject_diag(&err, None),
         NodeId::Source(i) => {
             let span = meta.source_spans.get(i).copied();
             let source = &p.sources[i];
@@ -355,7 +438,7 @@ pub(super) fn check_diagnostic(
                     ),
                 )
                 .with_hint(format!("declare 'tag {tag}' at top level")),
-                _ => core(span),
+                _ => core_reject_diag(&err, span),
             }
         }
         NodeId::Plan(i) => {
@@ -380,59 +463,67 @@ pub(super) fn check_diagnostic(
             meta.test_spans.get(i).copied(),
             "invalid offline fixture bindings or assertions",
         ),
-        NodeId::Sink(i) => {
-            let sink = &p.sinks[i];
-            let span = meta
-                .sink_dest_spans
-                .get(i)
-                .or_else(|| meta.sink_spans.get(i))
-                .copied();
-            match (err.clone(), &sink.ty.0) {
-                (CheckErr::FormulaFormat, Destination::File(path, ..)) => Diagnostic::new(
-                    "E0202", span, format!("sanitize_formulas: true is only valid on delimited CSV/TSV files, got '{path}'"),
-                ),
-                (CheckErr::UntrustedText, Destination::File(path, ..)) => Diagnostic::new(
-                    "E0202", span, format!("unsanitized delimited sink '{path}' cannot write untrusted Text values"),
-                ).with_hint("set sanitize_formulas: true on the sink or discharge scalar tokens with validate_token(...)"),
-                (CheckErr::UntrustedControl, Destination::File(path, ..)) => Diagnostic::new(
-                    "E0202", span, format!("unsanitized delimited sink '{path}' depends on untrusted control flow or unvalidated failures"),
-                ).with_hint("add sanitize_formulas: true on the delimited file sink"),
-                (CheckErr::PrivateRequired, Destination::File(path, ..)) => Diagnostic::new(
-                    "E0201", span, format!("protected file sink '{path}' requires private: true"),
-                ),
-                (CheckErr::SinkAllows, _) => Diagnostic::new(
-                    "E0201", span, format!("sink '{}' output tags exceed its allows list", sink.name),
-                ).with_hint(format!("current plan digest is {}", hex(&checked.digest))),
-                (CheckErr::WriteDenied, _) => Diagnostic::new(
-                    "E0203", span, format!("missing or insufficient allow write grant for sink '{}'", sink.name),
-                ),
-                (CheckErr::ExportDenied, _) => {
-                    if !checked.context.export_enabled {
-                        Diagnostic::new(
-                            "E0203",
-                            span,
-                            "export denied: regulated job requires --allow-export",
-                        )
-                    } else {
-                        Diagnostic::new(
-                            "E0203",
-                            span,
-                            format!("missing allow export grant for sink '{}'", sink.name),
-                        )
-                    }
-                }
-                (CheckErr::UpsertGrain, Destination::DbUpsert(conn, table, keys)) => {
-                    let key_str = keys.iter().map(|k| format!(".{k}")).collect::<Vec<_>>().join(", ");
-                    Diagnostic::new(
-                        "E0204",
-                        meta.sink_spans.get(i).copied(),
-                        format!("db_upsert into {conn}.\"{table}\" requires input grain covering key({key_str})"),
-                    ).with_hint(format!("ensure upstream keys survive or apply dedupe_by({key_str}) before db_upsert"))
-                }
-                _ => core(span),
-            }
+        NodeId::Sink(i) => sink_check_diagnostic(checked, i, err),
+    }
+}
+
+fn check_db_upsert_floors(
+    conn: &str,
+    table: &str,
+    input: &crate::ir::TableTy,
+    outcome: &Label,
+    ctrl: Trust,
+    dest_lock: &EntryLock,
+    span: Option<super::Span>,
+) -> Result<(), Diagnostic> {
+    if !input.membership.join(outcome).within(&dest_lock.row) {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert input/outcome membership tags exceed {conn}.\"{table}\" row floor in schema.lock"
+            ),
+        ));
+    }
+    if input.membership.trust.max(ctrl) > dest_lock.row_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert cannot write untrusted membership or control flow into trusted {conn}.\"{table}\" row floor in schema.lock"
+            ),
+        ));
+    }
+    let mut order_floor = dest_lock.order.clone();
+    let ordering = dest_lock
+        .keys
+        .first()
+        .cloned()
+        .unwrap_or_else(|| dest_lock.columns.iter().map(|c| c.name.clone()).collect());
+    for col_name in ordering {
+        if let Some(c) = dest_lock.col(&col_name) {
+            order_floor.extend(c.tags.iter().cloned());
         }
     }
+    if !input.order.join(outcome).within(&order_floor) {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert input order tags exceed {conn}.\"{table}\" order floor in schema.lock"
+            ),
+        ));
+    }
+    if input.order.trust.max(ctrl) > dest_lock.order_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert cannot write untrusted order or control flow into trusted {conn}.\"{table}\" order floor in schema.lock"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn check_db_upsert_lock(
@@ -485,54 +576,7 @@ fn check_db_upsert_lock(
         ));
     }
 
-    if !input.membership.join(outcome).within(&dest_lock.row) {
-        return Err(Diagnostic::new(
-            "E0203",
-            span,
-            format!(
-                "db_upsert input/outcome membership tags exceed {conn}.\"{table}\" row floor in schema.lock"
-            ),
-        ));
-    }
-    if input.membership.trust.max(ctrl) > dest_lock.row_trust {
-        return Err(Diagnostic::new(
-            "E0203",
-            span,
-            format!(
-                "db_upsert cannot write untrusted membership or control flow into trusted {conn}.\"{table}\" row floor in schema.lock"
-            ),
-        ));
-    }
-
-    let mut order_floor = dest_lock.order.clone();
-    let ordering = dest_lock
-        .keys
-        .first()
-        .cloned()
-        .unwrap_or_else(|| dest_lock.columns.iter().map(|c| c.name.clone()).collect());
-    for col_name in ordering {
-        if let Some(c) = dest_lock.col(&col_name) {
-            order_floor.extend(c.tags.iter().cloned());
-        }
-    }
-    if !input.order.join(outcome).within(&order_floor) {
-        return Err(Diagnostic::new(
-            "E0203",
-            span,
-            format!(
-                "db_upsert input order tags exceed {conn}.\"{table}\" order floor in schema.lock"
-            ),
-        ));
-    }
-    if input.order.trust.max(ctrl) > dest_lock.order_trust {
-        return Err(Diagnostic::new(
-            "E0203",
-            span,
-            format!(
-                "db_upsert cannot write untrusted order or control flow into trusted {conn}.\"{table}\" order floor in schema.lock"
-            ),
-        ));
-    }
+    check_db_upsert_floors(conn, table, input, outcome, ctrl, dest_lock, span)?;
 
     if db_section.engine == DbEngine::Postgres {
         for f in &input.fields {

@@ -243,22 +243,27 @@ pub fn run_fixture(
     run_fixture_detailed(p, 0, test, replay, batch_size).map_err(|f| f.into_code())
 }
 
-pub fn run_fixture_detailed(
+fn runtime_failure(
+    test_idx: usize,
+    title: &str,
+    stage: &'static str,
+    assertion_idx: Option<usize>,
+    code: Code,
+) -> Box<TestFailure> {
+    Box::new(TestFailure {
+        test_idx,
+        title: title.to_owned(),
+        assertion_idx,
+        kind: TestFailureKind::Runtime { stage, code },
+    })
+}
+
+fn prepare_fixture_inputs(
     p: &Program,
     test_idx: usize,
     test: &Test,
     replay: Option<&Environment>,
-    batch_size: usize,
-) -> Result<(), Box<TestFailure>> {
-    let runtime_err = |stage: &'static str, assertion_idx: Option<usize>, code: Code| {
-        Box::new(TestFailure {
-            test_idx,
-            title: test.0.clone(),
-            assertion_idx,
-            kind: TestFailureKind::Runtime { stage, code },
-        })
-    };
-
+) -> Result<Vec<Option<[Rows; 2]>>, Box<TestFailure>> {
     let mut inputs = vec![None; p.sources.len()];
     let mut supplied = replay.map(|env| env.inputs.iter());
     for (index, source) in p.sources.iter().enumerate() {
@@ -269,20 +274,32 @@ pub fn run_fixture_detailed(
             continue;
         };
         let records: Vec<_> = table(expr_rows, &source.ty.1)
-            .map_err(|code| runtime_err("fixture", None, code))?
+            .map_err(|code| runtime_failure(test_idx, &test.0, "fixture", None, code))?
             .into_iter()
             .map(Record::Row)
             .collect();
         if let Some(supplied) = &mut supplied {
             let Some(Input::RowsInput(i, actual)) = supplied.next() else {
-                return Err(runtime_err("fixture", None, Code::Invalid));
+                return Err(runtime_failure(
+                    test_idx,
+                    &test.0,
+                    "fixture",
+                    None,
+                    Code::Invalid,
+                ));
             };
             if *i != index || *actual != records {
-                return Err(runtime_err("fixture", None, Code::Invalid));
+                return Err(runtime_failure(
+                    test_idx,
+                    &test.0,
+                    "fixture",
+                    None,
+                    Code::Invalid,
+                ));
             }
         }
         let admitted = admit(source, records.into_iter())
-            .map_err(|code| runtime_err("fixture", None, code))?;
+            .map_err(|code| runtime_failure(test_idx, &test.0, "fixture", None, code))?;
         inputs[index] = Some(admitted);
     }
     if supplied.is_some_and(|mut records| records.next().is_some())
@@ -292,9 +309,18 @@ pub fn run_fixture_detailed(
                 .any(|(_, n, rows)| !rows.iter().copied().eq(0..*n))
         })
     {
-        return Err(runtime_err("fixture", None, Code::Invalid));
+        return Err(runtime_failure(
+            test_idx,
+            &test.0,
+            "fixture",
+            None,
+            Code::Invalid,
+        ));
     }
+    Ok(inputs)
+}
 
+fn build_fixture_program(p: &Program, test: &Test) -> (Program, usize) {
     let needed = reachable(p, test);
     let mut fixture = Program {
         tags: p.tags.clone(),
@@ -312,25 +338,22 @@ pub fn run_fixture_detailed(
             Assertion::Equal(step, _) => Some(observation_sink(p, *step)),
             Assertion::Assert(_) => None,
         }));
-    let bindings = replay.map_or(FixtureBindings::Local(&test.1), FixtureBindings::Replay);
-    let outputs = collect_fixture_outputs(&fixture, &inputs, bindings, batch_size, true)
-        .map_err(|code| runtime_err("pipeline", None, code))?;
-    for (idx, (sink, rows)) in fixture
-        .sinks
-        .iter()
-        .zip(&outputs)
-        .take(sink_count)
-        .enumerate()
-    {
-        intent(idx, sink, rows).map_err(|code| runtime_err("sink", None, code))?;
-    }
+    (fixture, sink_count)
+}
 
-    let mut observed = outputs[sink_count..].iter();
+fn verify_fixture_assertions(
+    p: &Program,
+    test_idx: usize,
+    test: &Test,
+    observed: &[Rows],
+) -> Result<(), Box<TestFailure>> {
+    let mut observed = observed.iter();
     for (assertion_idx, assertion) in test.2.iter().enumerate() {
         match assertion {
             Assertion::Assert(e) => {
-                let val = eval_expr(e, &[], &[])
-                    .map_err(|code| runtime_err("assert", Some(assertion_idx), code))?;
+                let val = eval_expr(e, &[], &[]).map_err(|code| {
+                    runtime_failure(test_idx, &test.0, "assert", Some(assertion_idx), code)
+                })?;
                 if val.1 != Payload::Bool(true) {
                     return Err(Box::new(TestFailure {
                         test_idx,
@@ -341,11 +364,18 @@ pub fn run_fixture_detailed(
                 }
             }
             Assertion::Equal(step, rows) => {
-                let actual = observed
-                    .next()
-                    .ok_or_else(|| runtime_err("assert", Some(assertion_idx), Code::Invalid))?;
-                let expected = table(rows, &p.plans[*step].0)
-                    .map_err(|code| runtime_err("assert", Some(assertion_idx), code))?;
+                let actual = observed.next().ok_or_else(|| {
+                    runtime_failure(
+                        test_idx,
+                        &test.0,
+                        "assert",
+                        Some(assertion_idx),
+                        Code::Invalid,
+                    )
+                })?;
+                let expected = table(rows, &p.plans[*step].0).map_err(|code| {
+                    runtime_failure(test_idx, &test.0, "assert", Some(assertion_idx), code)
+                })?;
                 if actual != &expected {
                     let headers = p.plans[*step]
                         .0
@@ -369,6 +399,31 @@ pub fn run_fixture_detailed(
         }
     }
     Ok(())
+}
+
+pub fn run_fixture_detailed(
+    p: &Program,
+    test_idx: usize,
+    test: &Test,
+    replay: Option<&Environment>,
+    batch_size: usize,
+) -> Result<(), Box<TestFailure>> {
+    let inputs = prepare_fixture_inputs(p, test_idx, test, replay)?;
+    let (fixture, sink_count) = build_fixture_program(p, test);
+    let bindings = replay.map_or(FixtureBindings::Local(&test.1), FixtureBindings::Replay);
+    let outputs = collect_fixture_outputs(&fixture, &inputs, bindings, batch_size, true)
+        .map_err(|code| runtime_failure(test_idx, &test.0, "pipeline", None, code))?;
+    for (idx, (sink, rows)) in fixture
+        .sinks
+        .iter()
+        .zip(&outputs)
+        .take(sink_count)
+        .enumerate()
+    {
+        intent(idx, sink, rows)
+            .map_err(|code| runtime_failure(test_idx, &test.0, "sink", None, code))?;
+    }
+    verify_fixture_assertions(p, test_idx, test, &outputs[sink_count..])
 }
 
 pub fn run_tests(
